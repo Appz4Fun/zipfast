@@ -102,6 +102,31 @@ encrypted members' checks are keyed with the password (`MapChecks::keyed`).
   is WinZip AES when its method is 99 or it has an AES extra field, as the extractor decides; one without a valid
   extra field gets `cipher: None` and `mapping: None`.
 
+## Member checks
+
+`map.member_check(index, password)` (or `map.member_check_by_size(size, password)`, the first file of that unpacked
+size) returns a `MemberCheck`: the member's recorded CRC32 of its whole output, read from the headers alone, for
+checking output produced some other way (a payload completed from another copy's bytes, say).
+
+- `check.matches(plain_crc32)` takes the plain CRC32 of the decoded bytes. A RAR 5.0 member encrypted with `-p`
+  records its CRC32 keyed with the password (its encryption record's hash-key flag). The check derives the hash key
+  from `password` and the member's `CipherParams::Rar5` itself, and tweaks the CRC32 before comparing. The key never
+  leaves the check, and its `Debug` leaves it out.
+- `keyed()` says whether the value is keyed. `recorded_crc32()` is the value as stored. `others()` counts the files,
+  not directories, the map lists besides the member.
+- Plain checks: an unencrypted RAR 5.0 member, a RAR 5.0 `-hp` member (rar does not set the hash-key flag when the
+  headers are encrypted), every RAR 4.x member, `-p` included, and ZIP and 7z. A 7z member without its own digest
+  takes its folder's when it is the folder's only member. The password is ignored for these.
+- `MemberCheckError`:
+  - `NoSuchMember`: no member at that index, or no file of that size.
+  - `Incomplete`: the member's final piece is not mapped yet.
+  - `NoCrc32`: a directory, or a BLAKE2sp-only member.
+  - `PasswordRequired`: the check is keyed and no password was given.
+  - `WrongPassword`: the password check value does not match, or the iteration count is past the format's limit.
+  - `KeyUnavailable`: the check is keyed but no RAR 5.0 parameters are recorded.
+- A keyed member whose record has no password check value cannot tell a wrong password when the check is built.
+  Its check then never matches.
+
 ## Split ZIP sets
 
 An Info-ZIP split set is `name.z01`, `name.z02`, ..., `name.zNN` and the final `name.zip`, which holds the end of

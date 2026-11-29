@@ -49,6 +49,7 @@
 //! as the bytes allow, skips and later repairs holes, reports the bytes it needs ([`NeedBytes`]) and saves its state
 //! ([`FeedSnapshot`]). See `docs/feed-decoder.md`.
 
+mod check;
 mod derive;
 mod feed;
 mod last_volume;
@@ -61,6 +62,7 @@ pub(crate) mod zip;
 mod zip_byte_split;
 pub(crate) mod zip_split;
 
+pub use check::{MemberCheck, MemberCheckError};
 pub use derive::{
     DeriveRefusal, DerivedVolume, LastVolumeFit, LastVolumeLen, RAR5_END_HEADER_LEN, SplitKind, UniformRarSet,
     UniformSplit, derive_uniform_rar, derive_uniform_split, rar5_last_volume_len, seven_zip_archive_len,
