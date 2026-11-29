@@ -221,7 +221,7 @@ zipview by xbmc4lyfe.
 The project source uses the [Reciprocal Public License 1.5](LICENSE).
 See section 6 for source availability, notices, and attribution for
 deployed extensions. Dependencies retain their own licenses.
-The [previous GPL license](https://github.com/xbmc4lyfe/zipview/blob/2c3d73a06b29987cea1510e903e437a482076745/LICENSE)
+The [previous GPL license](https://github.com/Appz4Fun/zipview/blob/2c3d73a06b29987cea1510e903e437a482076745/LICENSE)
 continues to apply to copies obtained under those terms.
 
 [appnote]: https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT
