@@ -831,6 +831,11 @@ pub struct MapOptions {
     /// hold the budget or the allocator refuses, is streamed unchecked and reported after the fact (see
     /// [`ExtractFromError::PartBad`]). Default 256 MiB.
     pub part_hold_bytes: u64,
+    /// [`MemberReader`] only: read a member the map lists only in part (a map with `complete: false`, such as a
+    /// set whose last volume is lost) up to the end of its last listed piece, then end with
+    /// [`ExtractFromError::IncompleteMember`] at that output offset, instead of refusing at once. Every check the
+    /// listed parts carry still runs. Default false.
+    pub read_listed: bool,
 }
 
 impl MapOptions {
@@ -841,6 +846,7 @@ impl MapOptions {
             limits: ProgressiveLimits::default(),
             control: SessionControl::default(),
             part_hold_bytes: 256 << 20,
+            read_listed: false,
         }
     }
 

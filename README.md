@@ -84,6 +84,9 @@ See [workspace integration](docs/zipview-workspace.md) for Git dependencies, bui
   its exact length, the bytes after the last file's packed data (quick open data, end of archive header, padding) exactly
   as rar wrote them, and whether that is certain, so a rebuilt volume passes par2; see
   [RAR 5.0 volume tails](docs/rar5-volume-tail.md).
+- Rebuilding a lost RAR 4.x volume end (`zipfast::rar5::rebuild_rar4_volume_tail`): the 20-byte end of archive
+  block after the last file's data, with its CRC32 of the volume's bytes and its volume number, exactly as rar wrote
+  it; see [RAR 4.x volume tails](docs/rar4-volume-tail.md).
 - Rebuilding encrypted stored data (`zipfast::crypto::rebuild_cbc`): the exact AES-CBC ciphertext of a RAR 5.0, 7z or
   RAR 3.x/4.x encrypted stored member for a range of its plaintext, from the previous ciphertext block, checked
   against the intact bytes after it; see [rebuilding encrypted data](docs/cbc-rebuild.md).

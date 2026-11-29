@@ -88,6 +88,12 @@ out }`. The last one means the map (one with `complete: false`) lists the member
 map that stopped at a damaged header (`MapEnd::Damaged`) is incomplete in the same way: a member split across the
 damage is `IncompleteMember`, while members whose headers all came before it read normally.
 
+`MapOptions::read_listed` (default false) reads such a member instead, up to the end of its listed pieces, with every
+part check those pieces carry, and then ends with `IncompleteMember { out }` at the output offset reached: all the
+listed bytes of a stored member, the whole 16-byte blocks of a CBC one. A set whose last volume is lost reads this
+way up to the loss (see [the RAR 4.x tail rebuild](rar4-volume-tail.md#a-set-whose-last-volume-is-lost)). The
+refusal stays when nothing listed lies past `out_offset`.
+
 ## Passwords
 
 - RAR 5.0 with a password check value: a wrong password is `WrongPassword` as soon as the key is derived.
