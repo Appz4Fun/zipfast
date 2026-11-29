@@ -45,6 +45,9 @@ jobs:
             runs_on: [self-hosted, Linux, X64, ubuntu-latest]
           - os: macos-latest
             runs_on: [self-hosted, macOS, ARM64, macos-latest]
+    # Only PRs by xbmc4lyfe may run on the self-hosted macOS runners (defense in depth;
+    # the org fork-PR approval policy is the real gate).
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'xbmc4lyfe'
     runs-on: ${{ matrix.runs_on }}
     # Two full test runs (without and with persistent-partials) take 25-45 minutes on the hosted runners
     # (tests/persistent_partials.rs alone ran 21 minutes in one); at 30 the second was cancelled on main and on most
