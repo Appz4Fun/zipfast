@@ -510,6 +510,7 @@ impl ProgressiveSession {
         failure
     }
     fn terminate(&mut self, failure: ProgressiveFailure) -> ProgressiveResult<Option<ProgressiveEvent>> {
+        self.emit_settled(&failure.kind);
         let mut failure = self.scope(failure);
         if failure.context.expected.is_none() {
             failure.context.expected = Some(std::mem::take(&mut self.expected));
@@ -555,6 +556,38 @@ impl ProgressiveSession {
         } else {
             Err(failure)
         }
+    }
+    /// The packed input of the open member stopped for good (`kind`): before its decoder is dropped, everything it
+    /// has finally decoded goes to the stage ([`crate::rar5::member::MemberMachine::emit_settled`]), so the
+    /// provisional artifact's produced extent reaches the decoded position instead of the decoder's last periodic
+    /// emit (up to 4 MiB behind for RAR 5.0). Only failures of the input qualify: a failed decoder, a refusing sink,
+    /// a canceled session or a changed source emit nothing more. Best effort: a write failing here leaves the stage
+    /// with what it took and the original failure stands.
+    fn emit_settled(&mut self, kind: &FailureKind) {
+        let input_stopped = matches!(
+            kind,
+            FailureKind::MissingVolume
+                | FailureKind::Truncated
+                | FailureKind::DataHole
+                | FailureKind::HeaderHole
+                | FailureKind::IdleTimeout { .. }
+                | FailureKind::Input { .. }
+        );
+        if !input_stopped || self.stage.is_none() {
+            return;
+        }
+        let Some(machine) = self.machine.as_mut() else { return };
+        let mut sink = StageSink {
+            stage: self.stage.as_mut(),
+            usage: &self.usage,
+            control: &self.control,
+            produced: &mut self.produced,
+            link: None,
+            chunk: self.options.limits.read_chunk.min(1 << 20) as usize,
+            failure: None,
+            fill: HoleFill::Sparse,
+        };
+        let _ = machine.emit_settled(&mut sink);
     }
     /// Bytes to request from the driver: a parked read resumes with exactly its earlier length (a retained
     /// driver rejects any other), otherwise `full` bounded by the poll's remaining packed-work budget.
@@ -1633,6 +1666,7 @@ impl ProgressiveSession {
         Ok(if skip { Disposition::Skip(crate::extract::RarSkipReason::ExistingTarget) } else { Disposition::Write })
     }
     fn stop(&mut self, failure: ProgressiveFailure) -> ProgressiveResult<ProgressiveEvent> {
+        self.emit_settled(&failure.kind);
         let mut failure = self.scope(failure);
         if failure.context.expected.is_none() {
             self.usage.charge(Resource::MetadataBytes, self.expected.capacity() as u64)?;
