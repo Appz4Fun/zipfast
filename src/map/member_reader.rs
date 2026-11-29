@@ -196,7 +196,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(member: &MapMember, out_offset: u64) -> Result<Self, ExtractFromError> {
+    fn new(member: &MapMember, out_offset: u64, read_listed: bool) -> Result<Self, ExtractFromError> {
         match member.method {
             MapMethod::Compressed { id } => {
                 return Err(ExtractFromError::Unsupported(UnsupportedRead::Compressed { id }));
@@ -244,7 +244,8 @@ impl Plan {
         }
         // The pieces are contiguous in stream order; the last one has to reach the end of the read.
         let covered = member.pieces.last().map_or(0, |p| p.stream_offset + (p.packed.end - p.packed.start));
-        if covered < plan.stream.end {
+        // With `read_listed`, the read runs to the end of the listed pieces and stops there.
+        if covered < plan.stream.end && !(read_listed && covered > plan.stream.start) {
             return Err(ExtractFromError::IncompleteMember { out: plan.out_of(covered) });
         }
         if let OutputMapping::Counter { skip } = mapping
@@ -658,7 +659,7 @@ struct Core {
 impl Core {
     fn new(map: &MemberMap, index: usize, out_offset: u64, options: MapOptions) -> Result<Self, ExtractFromError> {
         let member = map.members.get(index).ok_or(ExtractFromError::NoSuchMember { index })?.clone();
-        let plan = Plan::new(&member, out_offset)?;
+        let plan = Plan::new(&member, out_offset, options.read_listed)?;
         if member.encrypted && !plan.stream.is_empty() && options.password.as_deref().is_none_or(str::is_empty) {
             return Err(ExtractFromError::PasswordRequired);
         }

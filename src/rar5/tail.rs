@@ -98,6 +98,9 @@ pub enum TailDoubt {
     QuickOpenMode,
     /// Bytes the caller supplied past [`RebuiltTail::offset`] differ from the rebuilt ones.
     DiffersFromSupplied,
+    /// RAR 4.x ([`super::rebuild_rar4_volume_tail`]): no intact sibling volume was given, so the end block's layout
+    /// is the one rar 3.0 and later write (data CRC, volume number, reserved bytes).
+    EndLayoutAssumed,
 }
 
 /// A file header found in the surviving bytes: where it starts and its bytes.

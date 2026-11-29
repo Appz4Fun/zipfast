@@ -27,6 +27,7 @@ pub mod reader;
 pub mod session;
 pub(crate) mod source;
 pub mod tail;
+mod tail4;
 #[doc(hidden)]
 pub mod testenc;
 pub mod unpack;
@@ -34,6 +35,7 @@ mod unrar_name;
 
 pub use head::{CachedHeader, HeadDoubt, HeadOptions, RebuiltHead, rebuild_volume_head};
 pub use tail::{QuickOpenMode, RebuiltTail, TailDoubt, quick_open_mode, rebuild_volume_tail, rebuild_volume_tail_with};
+pub use tail4::{Rar4TailOptions, rebuild_rar4_volume_tail};
 pub use unrar_name::{unrar_name, unrar_name_to_string};
 
 use crate::error::{Error, Result};
