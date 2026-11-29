@@ -24,7 +24,9 @@
 //! per-volume packed spans that must be fetched to produce it.
 //!
 //! A [`VolumeMap`] lists the headers of one RAR volume read on its own, at any position in its set and possibly cut
-//! short ([`MemberMap::from_volume`], [`VolumeMapBuilder`]).
+//! short ([`MemberMap::from_volume`], [`VolumeMapBuilder`]). [`MemberMap::from_volume_head`] takes a volume's first
+//! bytes only when they hold every part header it has, and [`derive_uniform_rar`] / [`derive_uniform_split`] give
+//! the layout of a set's middle volumes without reading them (`docs/uniform-volumes.md`).
 //!
 //! [`last_volume_identity`] reads a set's identity from its last volume alone, from its first and last bytes: the
 //! members that end there with their final sizes and checks, the volume's place in its set and the end record.
@@ -47,6 +49,7 @@
 //! as the bytes allow, skips and later repairs holes, reports the bytes it needs ([`NeedBytes`]) and saves its state
 //! ([`FeedSnapshot`]). See `docs/feed-decoder.md`.
 
+mod derive;
 mod feed;
 mod last_volume;
 mod lzma2;
@@ -58,6 +61,10 @@ pub(crate) mod zip;
 mod zip_byte_split;
 pub(crate) mod zip_split;
 
+pub use derive::{
+    DeriveRefusal, DerivedVolume, LastVolumeFit, LastVolumeLen, RAR5_END_HEADER_LEN, SplitKind, UniformRarSet,
+    UniformSplit, derive_uniform_rar, derive_uniform_split, rar5_last_volume_len, seven_zip_archive_len,
+};
 pub use feed::{
     ArticleBuffer, BufferFull, FeedDecoder, FeedError, FeedOptions, FeedSink, FeedSnapshot, FeedStats, FeedStatus,
     FeedThreads, FeedUnsupported, NeedBytes, NeedKind, PackedRead, PackedSource, SolidCarry, VolumeFiles,
