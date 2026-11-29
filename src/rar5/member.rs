@@ -815,6 +815,30 @@ impl MemberMachine {
         self.decoded_finished = true;
         Ok(())
     }
+    /// The member's packed data stopped for good (a missing volume, data ending inside the member, a source that
+    /// gave up) while it was open: hands `sink` everything the decoder has finally decoded, so a provisional artifact
+    /// covers it instead of lagging up to the decoder's emit interval behind. Only bytes no later symbol can change
+    /// go out: whole blocks a RAR 5.0 decoder took (the start of a block still coming in stays undecoded), and the
+    /// decoded output of a RAR 1.5-4 decoder; output a filter whose range is not yet whole holds back stays back, so
+    /// what comes out is a prefix of the true output. The checks see those bytes as they see any other, and are
+    /// never judged: the decoder is not to be fed again after this, and the member is not finished.
+    pub(crate) fn emit_settled(&mut self, sink: &mut dyn Sink) -> crate::progressive::ProgressiveResult<()> {
+        if self.failed || self.decoded_finished {
+            return Ok(());
+        }
+        let (Some(decoder), Some(checks)) = (&mut self.decoder, self.inner.as_mut()) else { return Ok(()) };
+        // a RAR 1.5-4 decoder's flush leaves it unusable, and neither one is to see more input past the stop
+        self.failed = true;
+        let mut sink = CheckingSink { checks, sink };
+        let result = match decoder {
+            MemberDecoder::Rar5(d) => d
+                .flush_now(&mut sink)
+                .map_err(|e| batch::decoder_failure(e, self.context.scope(), self.context.password)),
+            // without track_starts, every decoded byte not held for a filter goes out
+            MemberDecoder::Rar4(d) => d.flush_decoded(&mut sink).map_err(|e| e.detailed(self.context.scope())),
+        };
+        result.map_err(super::framing::progressive_fault)
+    }
     pub(crate) fn into_part_hashes(self) -> (crate::crc32::Hasher, Option<crate::blake2sp::Blake2sp>) {
         (self.part_crc, self.part_blake)
     }

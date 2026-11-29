@@ -62,6 +62,17 @@ both the artifact and the separate cleanup error. Delivered artifacts are never
 reclaimed by cancellation or session drop. A stopped member carries its retained
 prefix under the same aftermath policy. Cleanup failure makes that stop terminal.
 
+When the packed input of an open compressed member stops for good (`MissingVolume`,
+`Truncated`, `DataHole`, `HeaderHole`, `IdleTimeout` or an `Input` failure), the
+session first writes everything the decoder has finally decoded, so the artifact's
+`produced_extent()` reaches the decoded position rather than the decoder's last
+periodic emit (RAR 5.0 emits every 4 MiB). For RAR 5.0 that is every whole block
+taken; the start of a block still coming in stays undecoded. For RAR 1.5-4 it is
+every decoded byte. Output from the start of a filter whose range is not yet whole
+is held back. The prefix is the true output, and it stays provisional: no checksum
+is judged against it. A failed decoder, a refusing sink or a canceled session
+writes nothing more.
+
 ## Test, Skip, metadata and solid policy
 
 `extract::Mode::Test` uses the same framing, cipher, decoder and declared
