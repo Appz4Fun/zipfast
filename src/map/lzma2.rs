@@ -30,6 +30,9 @@
 //! be copied straight from the packed bytes ([`Lzma2Index::plan`]), and an LZMA chunk is decoded from the last
 //! dictionary reset before it ([`Lzma2Decoder`], [`Lzma2Index::read_range`]). See `docs/member-map.md`.
 
+mod aes;
+pub(crate) use aes::is_aes_lzma2;
+
 use super::{MapFolder, MapInput, MemberMap, MemoryInput, Opened, PackedSpan, SourceInput, read_range};
 use crate::progressive::{FailureKind, ProgressiveFailure, RangeSource, SessionControl, VolumeRequest, VolumeSource};
 use std::{
@@ -239,6 +242,9 @@ pub enum Lzma2Error {
     NotLzma2Folder,
     /// The builder already returned its result.
     AlreadyFinished,
+    /// The 7zAES key could not be derived from the password and the folder's parameters (an iteration count past
+    /// what 7-Zip allows).
+    KeyDerivation,
 }
 
 impl std::fmt::Display for Lzma2Error {
@@ -248,6 +254,7 @@ impl std::fmt::Display for Lzma2Error {
             Self::Aborted { volume } => write!(f, "source aborted at volume {volume}"),
             Self::NotLzma2Folder => write!(f, "not a 7z folder with an LZMA2 coder over a packed stream"),
             Self::AlreadyFinished => write!(f, "LZMA2 index already returned"),
+            Self::KeyDerivation => write!(f, "the 7zAES key could not be derived"),
         }
     }
 }

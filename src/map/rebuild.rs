@@ -580,8 +580,10 @@ impl<'m> ContainerRebuilder<'m> {
                 let compressed = ByteState::Missing(Missing::Compressed(layer));
                 match plan {
                     Some(plan) if part.stream.start < plan.fetch_from => {
-                        let chunk_headers =
-                            matches!(plan.start, Start::Lzma2 { framing: Lzma2Framing::HeaderWalk, .. });
+                        let chunk_headers = matches!(
+                            plan.start,
+                            Start::Lzma2 { framing: Lzma2Framing::HeaderWalk | Lzma2Framing::DecryptedWalk, .. }
+                        );
                         let cut = part.packed.start + (plan.fetch_from.min(part.stream.end) - part.stream.start);
                         out.set(part.packed.start..cut, first, None, ByteState::Unneeded { chunk_headers });
                         if cut < part.packed.end {
