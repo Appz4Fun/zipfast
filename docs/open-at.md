@@ -119,9 +119,20 @@ the framing. So the plan's `framing` says how the chunk starts become known:
   volumes in memory. Pass the index to `complete_lzma2`. The bulk fetch starts at `fetch_from`. LZMA2 chunks carry at
   most 64 KiB of packed bytes, so the headers are that close: a download in larger pieces (Usenet articles, about
   750 KB) touches every piece before the target for the walk, even though it reads only a few bytes of each.
-- `Lzma2Framing::FromStart` (7zAES under LZMA2): headers are ciphertext, so the plan fetches the folder from its
-  start (`fetch_from` is 0) and `complete_lzma2` walks the decrypted bytes itself. A caller that decrypts header
-  blocks on its own can pass an index instead.
+- `Lzma2Framing::FromStart` (7zAES under LZMA2, the default): headers are ciphertext, so the plan fetches the folder
+  from its start (`fetch_from` is 0) and `complete_lzma2` walks the decrypted bytes itself. A caller that decrypts
+  header blocks on its own can pass an index instead.
+- `Lzma2Framing::DecryptedWalk` (7zAES under LZMA2 with `OpenAtOptions::decrypted_walk`): AES-CBC decrypts any 16-byte
+  block from that block and the one before it (the folder's IV for the first), so the headers are walked through the
+  password. `Lzma2IndexBuilder::for_folder_decrypted(source, folder, first_name, password, options)` does this over a
+  `VolumeSource`, and `MemberMap::lzma2_chunks_decrypted(folder, volumes, password, options)` over volumes in memory.
+  Each header costs the one or two blocks it lies in plus the block before them, at most 48 packed bytes. The bulk
+  fetch starts at `fetch_from`, a block boundary. When `fetch_from` is not 0, its first 16 bytes are the IV of the
+  rest: decrypt from there and complete with `packed_from = fetch_from + 16`. The key is derived once per walk;
+  `Lzma2Error::KeyDerivation` when it cannot be. 7zAES records no password check, so a wrong password decrypts the
+  first header to noise and the walk ends `Damaged`. On `tests/fixtures/7z/lzma2_aes_chunks.7z.*` (240 KB packed)
+  the walk read 528 bytes for 11 chunks, and restarts at four targets in its two members fetched 60 to 213 KB from just
+  before the target, where `FromStart` fetches all 240 KB.
 
 `complete_lzma2(&map, &plan, packed_from, packed, known_base, known, framing, &Lzma2DecodeOptions) -> Lzma2Resume`
 restarts at the last chunk at or before the target that resets the LZMA state or stores its bytes, among the chunk

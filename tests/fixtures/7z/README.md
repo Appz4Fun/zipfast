@@ -22,4 +22,8 @@ license. The password of the encrypted ones is `password`.
 -mmt=2 -ms=on`) from `a.txt` (1500 lines of text), `b.bin` (70000 random bytes) and `c.txt` (120 short lines). One
 solid LZMA2 folder, cut into 64 KiB blocks that each reset the dictionary, with stored chunks for the random member.
 
+`lzma2_aes_chunks.7z.001` to `.003` were written for this project by 7-Zip 26.06 (`7zz a -m0=lzma2:d=256k:c=64k
+-mmt=2 -ms=on -ppassword -v100k`) from `a.txt` (9,000 lines of Greek-letter words, 434,153 bytes) and `b.bin` (150,000
+pseudo-random bytes), both generated for the test. One solid 7zAES-over-LZMA2 folder in three volumes, headers plain.
+
 Copyright (c) 2010-2016 Hecks. Redistributed under the BSD-3-Clause license; the full notice and conditions are in [../LICENSE-rarinfo](../LICENSE-rarinfo).

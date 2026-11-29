@@ -334,10 +334,19 @@ Building:
 | a byte range of one `progressive::RangeSource`, pollable | `Lzma2IndexBuilder::new(source, range, options)`, then `poll_index(cx)` |
 | a 7z folder in memory | `map.lzma2_chunks(folder_index, volumes, options)` |
 | a 7z folder through a `progressive::VolumeSource`, pollable | `Lzma2IndexBuilder::for_folder(source, &map.folders[i], first_name, options)` |
+| a 7zAES-over-LZMA2 folder (7-Zip `-p`) in memory | `map.lzma2_chunks_decrypted(folder_index, volumes, password, options)` |
+| a 7zAES-over-LZMA2 folder through a `progressive::VolumeSource`, pollable | `Lzma2IndexBuilder::for_folder_decrypted(source, &map.folders[i], first_name, password, options)` |
 
 The pollable builder returns `Pending` on `RangeRead::NotYet` (or `VolumeAnswer::Wait`) and retries the parked read
 after the provider's wake; `chunks()` shows what is listed so far. It issues about one read per chunk, of at most
 6 bytes. A hole in a payload is never seen, so a damaged copy still indexes as long as its chunk headers are present.
+
+Under 7zAES the chunk headers are ciphertext. The `_decrypted` builders derive the key from the password and the
+folder's 7zAES parameters once, then decrypt each header from the one or two 16-byte blocks it lies in plus the block
+before them (the folder's IV for the first): at most 48 packed bytes per chunk, payloads still never read. They take
+only a folder of exactly a 7zAES coder feeding one LZMA2 coder (`NotLzma2Folder` otherwise) and return `KeyDerivation`
+when the key cannot be derived. 7zAES stores no password check, so a wrong password reads as noise and the walk ends
+`Damaged` at its first header.
 
 `Lzma2IndexOptions`: `max_chunks` (default 1 << 20, about 48 MiB of index covering at least 64 GiB of output),
 `expected_unpacked` (the folder builders default it to the coder's unpack size), and `start`: `StreamStart` (the
@@ -346,7 +355,8 @@ a chunk header known by other means, after a hole or a re-synchronization (below
 
 The walk never fails on the bytes: it ends and says where and why in `Lzma2Index::end`, keeping every chunk before
 that point. `Err(Lzma2Error)` is only for a source failure (`Source`), an aborted volume source (`Aborted`), a folder
-without an LZMA2 stage (`NotLzma2Folder`), or polling again (`AlreadyFinished`).
+without an LZMA2 stage (`NotLzma2Folder`), a 7zAES key that cannot be derived (`KeyDerivation`), or polling again
+(`AlreadyFinished`).
 
 | `Lzma2End` | meaning |
 |---|---|

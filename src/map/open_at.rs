@@ -254,6 +254,10 @@ pub struct OpenAtOptions {
     pub search: Option<u64>,
     /// RAR 5.0 compressed members: how the resumed decoder's window is filled. See [`Seed`].
     pub seed: Seed,
+    /// 7zAES over LZMA2: plan [`Lzma2Framing::DecryptedWalk`] (the caller walks the chunk headers through the
+    /// password, [`super::Lzma2IndexBuilder::for_folder_decrypted`]) instead of [`Lzma2Framing::FromStart`], so the
+    /// bulk fetch starts near the target instead of at the folder's start. Off by default.
+    pub decrypted_walk: bool,
 }
 
 /// How a RAR 5.0 handover fills the resumed decoder's window ([`OpenAtOptions::seed`]).
@@ -351,6 +355,12 @@ pub enum Lzma2Framing {
     /// folder's start (`fetch_from` is 0) and [`complete_lzma2`] walks the decrypted bytes. A caller decrypting
     /// header blocks itself may pass an index instead.
     FromStart,
+    /// 7zAES over LZMA2 with [`OpenAtOptions::decrypted_walk`]: walk the chunk headers from the stream's start through
+    /// the password ([`super::Lzma2IndexBuilder::for_folder_decrypted`] or [`MemberMap::lzma2_chunks_decrypted`]: each
+    /// header costs the one or two 16-byte blocks it lies in and the block before, at most 48 bytes), and pass the
+    /// index to [`complete_lzma2`]. The bulk fetch starts at `fetch_from`, a block boundary: when it is not 0 its first
+    /// 16 bytes are the IV of the rest, so decrypt from there and complete with `packed_from = fetch_from + 16`.
+    DecryptedWalk,
 }
 
 /// Plans opening member `member` of `map` at member output offset `offset`, from the map alone.
@@ -430,10 +440,14 @@ pub fn open_at(map: &MemberMap, member: usize, offset: u64, options: &OpenAtOpti
                     (folder_target as u128 * packed_len as u128 / folder.unpacked_size.max(1) as u128) as u64
                 })
                 .min(packed_len);
-            let (framing, fetch_from) = if restart.encrypted {
-                (Lzma2Framing::FromStart, 0)
+            let near = estimate.saturating_sub(options.search.unwrap_or(LZMA2_SEARCH));
+            let (framing, fetch_from) = if !restart.encrypted {
+                (Lzma2Framing::HeaderWalk, near)
+            } else if options.decrypted_walk && super::lzma2::is_aes_lzma2(folder) {
+                // the block before the first one fetched is its IV (at 0 the folder's IV is)
+                (Lzma2Framing::DecryptedWalk, (near & !15).saturating_sub(16))
             } else {
-                (Lzma2Framing::HeaderWalk, estimate.saturating_sub(options.search.unwrap_or(LZMA2_SEARCH)))
+                (Lzma2Framing::FromStart, 0)
             };
             let dictionary = lzma2_dictionary(dict_prop);
             let donor_from = folder_target.saturating_sub(dictionary.saturating_mul(2));
