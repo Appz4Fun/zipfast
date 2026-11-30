@@ -722,6 +722,22 @@ fn lzma(kind: CoderKind, properties: &[u8], input: &[u8], size: usize, usage: &U
 /// Decodes a header folder over its packed bytes. Ok(None) means the bytes do not decode (or decode to the wrong
 /// CRC): a wrong password when the folder is encrypted.
 fn decode_folder(folder: &Folder, packed: &[u8], key: Option<&[u8; 32]>, usage: &Usage) -> Parsed<Option<Vec<u8>>> {
+    let Some(data) = decode_folder_unchecked(folder, packed, key, usage)? else { return Ok(None) };
+    if let Some(crc) = folder.crc
+        && crate::crc32::hash(&data) != crc
+    {
+        return Ok(None);
+    }
+    Ok(Some(data))
+}
+
+/// [`decode_folder`] without the folder CRC check, for a caller that reports a mismatch itself.
+fn decode_folder_unchecked(
+    folder: &Folder,
+    packed: &[u8],
+    key: Option<&[u8; 32]>,
+    usage: &Usage,
+) -> Parsed<Option<Vec<u8>>> {
     let order = folder.chain().ok_or(Bad::Unsupported("7z header coder graph"))?;
     let mut data = packed.to_vec();
     for coder_index in order {
@@ -756,11 +772,6 @@ fn decode_folder(folder: &Folder, packed: &[u8], key: Option<&[u8; 32]>, usage: 
             },
             _ => return Err(Bad::Unsupported("7z header coder")),
         };
-    }
-    if let Some(crc) = folder.crc
-        && crate::crc32::hash(&data) != crc
-    {
-        return Ok(None);
     }
     Ok(Some(data))
 }
@@ -1191,24 +1202,26 @@ impl SevenZipWalker {
             }
         }
         let folder = &streams.folders[0];
-        let key = match folder.aes() {
-            None => None,
-            Some(aes) => {
-                let Some(CipherParams::SevenZipAes { num_cycles_power, salt, .. }) = aes_params(&aes.properties) else {
-                    return Err(malformed(volume, "7zAES properties"));
-                };
-                let password =
-                    options.password.as_deref().filter(|p| !p.is_empty()).ok_or(MapError::PasswordRequired)?;
-                let key = self.derive(password, &salt, num_cycles_power, options, volume)?;
-                self.header_key = Some((num_cycles_power, salt, key));
-                Some(key)
-            }
-        };
+        let key = self.folder_key(folder, options)?;
         match decode_folder(folder, packed, key.as_ref(), &self.usage).map_err(|e| e.into_map(volume))? {
             Some(decoded) => Ok(decoded),
             None if key.is_some() => Err(MapError::WrongPassword),
             None => Err(malformed(volume, "7z encoded header does not decode")),
         }
+    }
+
+    /// The key that decrypts an encoded header's folder, derived from the password in `options`, or None when the
+    /// folder is not encrypted. Kept as `header_key`.
+    fn folder_key(&mut self, folder: &Folder, options: &MapOptions) -> Result<Option<[u8; 32]>, MapError> {
+        let volume = self.header_volume();
+        let Some(aes) = folder.aes() else { return Ok(None) };
+        let Some(CipherParams::SevenZipAes { num_cycles_power, salt, .. }) = aes_params(&aes.properties) else {
+            return Err(malformed(volume, "7zAES properties"));
+        };
+        let password = options.password.as_deref().filter(|p| !p.is_empty()).ok_or(MapError::PasswordRequired)?;
+        let key = self.derive(password, &salt, num_cycles_power, options, volume)?;
+        self.header_key = Some((num_cycles_power, salt, key));
+        Ok(Some(key))
     }
 
     /// The key the encoded header was decrypted with, as (cycle power, salt, key); see `header_key`.
@@ -1736,6 +1749,81 @@ pub(crate) fn next_header_shape(
             })
         }
         id => Err(ShapeError::UnknownId(id)),
+    }
+}
+
+/// What [`parse_next_header`] found: the catalogue's size.
+pub(crate) struct ParsedNextHeader {
+    pub(crate) members: usize,
+    pub(crate) folders: usize,
+}
+
+/// Why [`parse_next_header`] failed.
+pub(crate) enum ParseNextError {
+    /// The walk's own failure: a malformed or unsupported header, a limit, a missing password.
+    Map(MapError),
+    /// The packed stream does not decode (with an encrypted header, possibly a wrong password).
+    Undecodable,
+    /// The decoded header does not match its folder's CRC (with an encrypted header, possibly a wrong password).
+    DecodedCrc { stored: u32, actual: u32 },
+    /// The decoded header is an encoded header again, whose packed stream was not given.
+    Nested,
+}
+
+impl From<MapError> for ParseNextError {
+    fn from(e: MapError) -> Self {
+        Self::Map(e)
+    }
+}
+
+/// Parses the next header `next`, found at archive offset `header_at` of a single-volume archive, as a walk does:
+/// a plain header into its folders and members; an encoded header first decoded from `packed`, its packed
+/// stream's bytes (with the password and under the limits of `options`). The caller has checked `next` against
+/// the signature header. The decoded header's CRC is checked when its folder states one; nothing else is read.
+pub(crate) fn parse_next_header(
+    header_at: u64,
+    next: &[u8],
+    packed: Option<&[u8]>,
+    options: &MapOptions,
+) -> Result<ParsedNextHeader, ParseNextError> {
+    let mut walker = SevenZipWalker::new(options, Usage::new(options.limits.clone()));
+    let end = header_at.checked_add(next.len() as u64).ok_or_else(|| malformed(0, "7z next header offset"))?;
+    walker.header_at = header_at;
+    walker.header_len = next.len() as u64;
+    walker.lens = vec![end];
+    let counted = |map: MemberMap| ParsedNextHeader { members: map.members.len(), folders: map.folders.len() };
+    if let Some(map) = walker.header(next, false)? {
+        return Ok(counted(map));
+    }
+    // An encoded header: `header` checked its layout and position and asked for its packed stream.
+    walker.job = None;
+    let Phase::Packed(streams) = std::mem::replace(&mut walker.phase, Phase::NextHeader) else {
+        return Err(malformed(0, "7z encoded header").into());
+    };
+    let packed = packed.ok_or_else(|| malformed(0, "7z encoded header's packed stream missing"))?;
+    if streams.pack_sizes.first() != Some(&(packed.len() as u64)) {
+        return Err(malformed(0, "7z encoded header's packed stream length").into());
+    }
+    if let Some(crc) = streams.pack_crcs.first().copied().flatten() {
+        let actual = crate::crc32::hash(packed);
+        if actual != crc {
+            return Err(checksum(0, crc, actual).into());
+        }
+    }
+    let folder = &streams.folders[0];
+    let key = walker.folder_key(folder, options)?;
+    let decoded = decode_folder_unchecked(folder, packed, key.as_ref(), &walker.usage)
+        .map_err(|e| e.into_map(0))?
+        .ok_or(ParseNextError::Undecodable)?;
+    if let Some(stored) = folder.crc {
+        let actual = crate::crc32::hash(&decoded);
+        if actual != stored {
+            return Err(ParseNextError::DecodedCrc { stored, actual });
+        }
+    }
+    match walker.header(&decoded, true)? {
+        Some(map) => Ok(counted(map)),
+        None => Err(ParseNextError::Nested),
     }
 }
 

@@ -21,9 +21,11 @@
 use std::path::PathBuf;
 
 use zipfast::map::{MapOptions, MemberMap};
+use zipfast::progressive::ProgressiveLimits;
 use zipfast::sevenzip::header::{
-    EncodedHeader, HeaderError, NextHeaderKind, SIGNATURE, START_HEADER_LEN, StartHeader, VolumeSpan,
-    borrow_next_header, volume_spans,
+    CatalogueError, EncodedHeader, HeaderError, NextHeaderKind, SIGNATURE, START_HEADER_LEN, StartHeader,
+    VerifiedNextHeader, VolumeSpan, borrow_next_header, verify_next_header, verify_next_header_with_password,
+    volume_spans,
 };
 
 const CAP: u64 = 64 << 20;
@@ -375,6 +377,336 @@ fn mutated_headers_never_panic() {
                 let forged = StartHeader { next_header_crc: zipfast::crc32::hash(&bad), ..start };
                 let _ = forged.check_next_header(&bad);
             }
+        }
+    }
+}
+
+// ---- verify_next_header ----
+
+/// A 7z NUMBER: one byte below 0x80, else 0xFF and the full eight little-endian bytes.
+fn number(v: u64) -> Vec<u8> {
+    if v < 0x80 {
+        vec![v as u8]
+    } else {
+        let mut b = vec![0xFF];
+        b.extend_from_slice(&v.to_le_bytes());
+        b
+    }
+}
+
+/// `archive` with its next header `inner` stored, through one Copy folder, as the packed stream of a new encoded
+/// header that states `unpacked_size` and, when given, `crc` for the decoded header. The member data is kept, so a
+/// plain `inner` from `archive` itself lists the same members. Returns the new archive.
+fn copy_encoded(archive: &[u8], inner: &[u8], unpacked_size: u64, crc: Option<u32>) -> Vec<u8> {
+    let start = StartHeader::parse(archive).unwrap();
+    let header_at = start.next_header().unwrap().start as usize;
+    let mut next = vec![0x17, 0x06];
+    next.extend(number(header_at as u64 - 32));
+    next.extend([0x01, 0x09]);
+    next.extend(number(inner.len() as u64));
+    next.extend([0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x01, 0x00, 0x0C]);
+    next.extend(number(unpacked_size));
+    if let Some(crc) = crc {
+        next.extend([0x0A, 0x01]);
+        next.extend(crc.to_le_bytes());
+    }
+    next.extend([0x00, 0x00]);
+    let gap = archive[32..header_at].iter().chain(inner).copied().collect::<Vec<u8>>();
+    archive_with(&gap, &next)
+}
+
+/// [`copy_encoded`] over `name`'s own plain header, with its true size and CRC.
+fn copy_encoded_fixture(name: &str) -> Vec<u8> {
+    let archive = fixture(name);
+    let (_, plain) = split(&archive);
+    copy_encoded(&archive, &plain, plain.len() as u64, Some(zipfast::crc32::hash(&plain)))
+}
+
+/// An archive's signature header, next header and (for an encoded header) packed stream.
+fn parts(archive: &[u8]) -> (StartHeader, Vec<u8>, Option<Vec<u8>>) {
+    let (start, next) = split(archive);
+    let packed = match start.check_next_header(&next).unwrap() {
+        NextHeaderKind::Encoded(e) => Some(archive[e.packed.start as usize..e.packed.end as usize].to_vec()),
+        _ => None,
+    };
+    (start, next, packed)
+}
+
+fn verify(archive: &[u8]) -> Result<VerifiedNextHeader, HeaderError> {
+    let (start, next, packed) = parts(archive);
+    verify_next_header(&start, &next, packed.as_deref(), ProgressiveLimits::default())
+}
+
+fn is_decode_failure(r: &Result<VerifiedNextHeader, HeaderError>) -> bool {
+    matches!(r, Err(HeaderError::HeaderUndecodable | HeaderError::DecodedHeaderCrc { .. }))
+}
+
+#[test]
+fn verify_passes_real_plain_and_encoded_headers() {
+    let cases = [
+        ("store_method.7z", fixture("store_method.7z"), false),
+        ("store_with_directories.7z", fixture("store_with_directories.7z"), false),
+        ("solid_lzma_multi.7z", fixture("solid_lzma_multi.7z"), false),
+        ("encrypted_files.7z", fixture("encrypted_files.7z"), false),
+        ("store_method_enc_headers.7z", fixture("store_method_enc_headers.7z"), true),
+        ("copy-encoded store_method.7z", copy_encoded_fixture("store_method.7z"), true),
+        ("copy-encoded solid_lzma_multi.7z", copy_encoded_fixture("solid_lzma_multi.7z"), true),
+    ];
+    for (name, archive, encoded) in cases {
+        let verified = verify(&archive).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let map = MemberMap::from_memory_with(&[&archive], MapOptions::new("a.7z")).unwrap();
+        assert!(map.complete, "{name}");
+        assert!(verified.members > 0, "{name}");
+        assert_eq!(verified.members, map.members.len(), "{name}");
+        assert_eq!(verified.folders, map.folders.len(), "{name}");
+        assert_eq!(matches!(verified.kind, NextHeaderKind::Encoded(_)), encoded, "{name}");
+        assert_eq!(matches!(verified.kind, NextHeaderKind::Plain), !encoded, "{name}");
+    }
+    // A packed stream given for a plain header is ignored; an empty archive verifies as empty.
+    let (start, next) = split(&fixture("store_method.7z"));
+    assert!(verify_next_header(&start, &next, Some(b"junk"), ProgressiveLimits::default()).is_ok());
+    let empty = StartHeader::parse(&start_bytes(0, 0, 0)).unwrap();
+    let verified = verify_next_header(&empty, &[], None, ProgressiveLimits::default()).unwrap();
+    assert_eq!((verified.kind, verified.members, verified.folders), (NextHeaderKind::Empty, 0, 0));
+}
+
+#[test]
+fn a_flipped_packed_byte_never_verifies() {
+    // An LZMA-packed header: the flip fails the decode or the decoded CRC, unless it lands in bytes the decoder
+    // never uses (the range coder's last bytes), when the decoded header is the true one: the CRC proves it, and
+    // the archive with those bytes lists the same members.
+    let archive = fixture("store_method_enc_headers.7z");
+    let original = MemberMap::from_memory_with(&[&archive], MapOptions::new("a.7z")).unwrap();
+    let (start, next, packed) = parts(&archive);
+    let NextHeaderKind::Encoded(encoded) = start.check_next_header(&next).unwrap() else { panic!("not encoded") };
+    let packed = packed.unwrap();
+    let mut refused = 0;
+    for at in 0..packed.len() {
+        let mut bad = packed.clone();
+        bad[at] ^= 0x01;
+        match verify_next_header(&start, &next, Some(&bad), ProgressiveLimits::default()) {
+            Ok(_) => {
+                let mut copy = archive.clone();
+                copy[encoded.packed.start as usize..encoded.packed.end as usize].copy_from_slice(&bad);
+                let map = MemberMap::from_memory_with(&[&copy], MapOptions::new("a.7z")).unwrap();
+                assert_eq!(map, original, "byte {at}");
+            }
+            r => {
+                assert!(is_decode_failure(&r), "byte {at}: {r:?}");
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused * 10 > packed.len() * 9, "{refused} of {}", packed.len());
+    // A Copy-packed header decodes whatever its bytes: only the decoded CRC catches the flip.
+    let archive = copy_encoded_fixture("store_method.7z");
+    let (start, next, packed) = parts(&archive);
+    let packed = packed.unwrap();
+    for at in 0..packed.len() {
+        let mut bad = packed.clone();
+        bad[at] ^= 0x01;
+        let r = verify_next_header(&start, &next, Some(&bad), ProgressiveLimits::default());
+        let actual = zipfast::crc32::hash(&bad);
+        assert_eq!(
+            r,
+            Err(HeaderError::DecodedHeaderCrc { stored: zipfast::crc32::hash(&packed), actual }),
+            "byte {at}"
+        );
+    }
+}
+
+#[test]
+fn a_wrong_decoded_crc_is_refused() {
+    let archive = fixture("store_method.7z");
+    let (_, plain) = split(&archive);
+    let crc = zipfast::crc32::hash(&plain);
+    let forged = copy_encoded(&archive, &plain, plain.len() as u64, Some(crc ^ 1));
+    assert_eq!(verify(&forged), Err(HeaderError::DecodedHeaderCrc { stored: crc ^ 1, actual: crc }));
+}
+
+#[test]
+fn a_header_with_a_forged_crc_and_a_bad_catalogue_is_refused() {
+    let archive = fixture("store_method.7z");
+    let (start, plain) = split(&archive);
+    let header_at = start.next_header().unwrap().start as usize;
+    // Cut short (the reader runs out), or a property id no header has where the end marker was.
+    let mut wrong_end = plain.clone();
+    *wrong_end.last_mut().unwrap() = 0x55;
+    for bad in [plain[..plain.len() - 1].to_vec(), plain[..plain.len() / 2].to_vec(), wrong_end] {
+        // Plain: the forged signature header vouches for the bad bytes, so only the catalogue parse refuses them.
+        let forged = archive_with(&archive[32..header_at], &bad);
+        let (start, next) = split(&forged);
+        assert_eq!(start.check_next_header(&next), Ok(NextHeaderKind::Plain));
+        let r = verify_next_header(&start, &next, None, ProgressiveLimits::default());
+        assert!(matches!(r, Err(HeaderError::Catalogue(CatalogueError::Malformed(_)))), "{r:?}");
+        // Encoded: the decoded CRC is right too.
+        let encoded = copy_encoded(&archive, &bad, bad.len() as u64, Some(zipfast::crc32::hash(&bad)));
+        let r = verify(&encoded);
+        assert!(matches!(r, Err(HeaderError::Catalogue(CatalogueError::Malformed(_)))), "{r:?}");
+    }
+    // An encoded header that decodes to another (valid) encoded header, whose packed stream is not given.
+    let once = copy_encoded_fixture("store_method.7z");
+    let (_, inner) = split(&once);
+    let nested = copy_encoded(&once, &inner, inner.len() as u64, Some(zipfast::crc32::hash(&inner)));
+    assert!(
+        matches!(verify(&nested), Err(HeaderError::Catalogue(CatalogueError::Unsupported(_)))),
+        "{:?}",
+        verify(&nested)
+    );
+}
+
+#[test]
+fn an_encoded_header_without_a_decoded_crc_is_refused() {
+    let archive = fixture("store_method.7z");
+    let (_, plain) = split(&archive);
+    let unproved = copy_encoded(&archive, &plain, plain.len() as u64, None);
+    // The walk itself accepts it (the CRC is optional in 7z), but nothing proves a borrowed packed stream.
+    let map = MemberMap::from_memory_with(&[&unproved], MapOptions::new("a.7z")).unwrap();
+    assert!(map.complete);
+    assert_eq!(verify(&unproved), Err(HeaderError::MissingDecodedCrc));
+}
+
+#[test]
+fn an_encoded_header_needs_its_packed_stream() {
+    let archive = fixture("store_method_enc_headers.7z");
+    let (start, next, packed) = parts(&archive);
+    let packed = packed.unwrap();
+    let limits = ProgressiveLimits::default;
+    assert_eq!(verify_next_header(&start, &next, None, limits()), Err(HeaderError::PackedMissing));
+    assert!(matches!(
+        verify_next_header(&start, &next, Some(&packed[1..]), limits()),
+        Err(HeaderError::PackedLength { .. })
+    ));
+    // The existing checks run first: a damaged next header, or a hand-built start header whose seal is broken.
+    let mut bad = next.clone();
+    bad[1] ^= 1;
+    assert!(matches!(
+        verify_next_header(&start, &bad, Some(&packed), limits()),
+        Err(HeaderError::NextHeaderCrc { .. })
+    ));
+    let forged = StartHeader { next_header_crc: zipfast::crc32::hash(&bad), ..start };
+    assert!(matches!(
+        verify_next_header(&forged, &bad, Some(&packed), limits()),
+        Err(HeaderError::StartHeaderCrc { .. })
+    ));
+    // A Copy folder stating more output than its packed stream holds does not decode.
+    let plain_archive = fixture("store_method.7z");
+    let (_, plain) = split(&plain_archive);
+    let short = copy_encoded(&plain_archive, &plain, plain.len() as u64 + 1, Some(zipfast::crc32::hash(&plain)));
+    assert_eq!(verify(&short), Err(HeaderError::HeaderUndecodable));
+}
+
+#[test]
+fn an_encrypted_header_needs_its_password() {
+    let archive = fixture("encrypted_headers.7z");
+    let (start, next, packed) = parts(&archive);
+    let packed = packed.as_deref();
+    let limits = ProgressiveLimits::default;
+    assert_eq!(verify_next_header(&start, &next, packed, limits()), Err(HeaderError::EncryptedHeader));
+    assert_eq!(
+        verify_next_header_with_password(&start, &next, packed, limits(), ""),
+        Err(HeaderError::EncryptedHeader)
+    );
+    let verified = verify_next_header_with_password(&start, &next, packed, limits(), "password").unwrap();
+    let map = MemberMap::from_memory_with(&[&archive], MapOptions::new("a.7z").password(Some("password"))).unwrap();
+    assert_eq!(verified.members, map.members.len());
+    assert_eq!(verified.folders, map.folders.len());
+    let NextHeaderKind::Encoded(encoded) = &verified.kind else { panic!("not encoded: {:?}", verified.kind) };
+    assert!(encoded.encrypted);
+    let r = verify_next_header_with_password(&start, &next, packed, limits(), "wrong");
+    assert!(is_decode_failure(&r), "{r:?}");
+}
+
+#[test]
+fn a_huge_decoded_size_is_refused_before_decoding() {
+    let archive = fixture("store_method.7z");
+    let (_, plain) = split(&archive);
+    let crc = Some(zipfast::crc32::hash(&plain));
+    let max = ProgressiveLimits::default().header_bytes;
+    for size in [u64::MAX, 1 << 62, max + 1] {
+        let huge = copy_encoded(&archive, &plain, size, crc);
+        assert_eq!(verify(&huge), Err(HeaderError::DecodedHeaderTooLarge { size, max }), "{size}");
+    }
+    // A real LZMA-packed header under a cap one byte short of its decoded size.
+    let archive = fixture("store_method_enc_headers.7z");
+    let (start, next, packed) = parts(&archive);
+    let NextHeaderKind::Encoded(encoded) = start.check_next_header(&next).unwrap() else { panic!("not encoded") };
+    let limits = ProgressiveLimits { header_bytes: encoded.unpacked_size - 1, ..ProgressiveLimits::default() };
+    assert_eq!(
+        verify_next_header(&start, &next, packed.as_deref(), limits),
+        Err(HeaderError::DecodedHeaderTooLarge { size: encoded.unpacked_size, max: encoded.unpacked_size - 1 })
+    );
+}
+
+#[test]
+fn a_borrowed_header_is_verified_then_written_into_the_damaged_copy() {
+    let cases = [
+        ("store_method.7z", fixture("store_method.7z")),
+        ("solid_lzma_multi.7z", fixture("solid_lzma_multi.7z")),
+        ("store_method_enc_headers.7z", fixture("store_method_enc_headers.7z")),
+        ("copy-encoded solid_lzma_multi.7z", copy_encoded_fixture("solid_lzma_multi.7z")),
+    ];
+    for (name, good) in cases {
+        let (donor, donor_next, _) = parts(&good);
+        let range = donor.next_header().unwrap();
+        let (lo, hi) = (range.start as usize, range.end as usize);
+        // The damaged copy lost its tail: the next header and, for an encoded header, the packed stream before it.
+        let mut damaged = good.clone();
+        damaged[lo..hi].fill(0);
+        let target = StartHeader::parse(&damaged).unwrap();
+        let kind = borrow_next_header(&target, &donor, &donor_next).unwrap();
+        let packed_range = match &kind {
+            NextHeaderKind::Encoded(e) => Some(e.packed.start as usize..e.packed.end as usize),
+            _ => None,
+        };
+        if let Some(r) = &packed_range {
+            damaged[r.clone()].fill(0);
+            // The target's own (zeroed) packed stream passes the length check but not the verify.
+            encoded_of(&kind).check_packed(&damaged[r.clone()]).unwrap();
+            let r = verify_next_header(&target, &donor_next, Some(&damaged[r.clone()]), ProgressiveLimits::default());
+            assert!(r.is_err(), "{name}: {r:?}");
+        }
+        assert!(MemberMap::from_memory_with(&[&damaged], MapOptions::new(name)).is_err(), "{name}");
+        // Verify the donor's bytes, then write them.
+        let donor_packed = packed_range.clone().map(|r| good[r].to_vec());
+        let verified =
+            verify_next_header(&target, &donor_next, donor_packed.as_deref(), ProgressiveLimits::default()).unwrap();
+        assert_eq!(verified.kind, kind, "{name}");
+        damaged[lo..hi].copy_from_slice(&donor_next);
+        if let (Some(r), Some(p)) = (packed_range, donor_packed) {
+            damaged[r].copy_from_slice(&p);
+        }
+        let repaired = MemberMap::from_memory_with(&[&damaged], MapOptions::new(name)).unwrap();
+        let original = MemberMap::from_memory_with(&[&good], MapOptions::new(name)).unwrap();
+        assert!(repaired.complete, "{name}");
+        assert_eq!(names(&repaired), names(&original), "{name}");
+        assert_eq!(repaired, original, "{name}");
+        assert_eq!(verified.members, repaired.members.len(), "{name}");
+        assert_eq!(verified.folders, repaired.folders.len(), "{name}");
+    }
+}
+
+fn encoded_of(kind: &NextHeaderKind) -> &EncodedHeader {
+    match kind {
+        NextHeaderKind::Encoded(e) => e,
+        other => panic!("not encoded: {other:?}"),
+    }
+}
+
+/// Single-byte changes of a real encoded header's packed stream and of a forged plain header give typed errors,
+/// never a panic.
+#[test]
+fn verify_never_panics_on_mutations() {
+    let archive = fixture("store_method.7z");
+    let (start, plain) = split(&archive);
+    let header_at = start.next_header().unwrap().start as usize;
+    for at in 0..plain.len() {
+        for x in [0x01u8, 0x80, 0xFF] {
+            let mut bad = plain.clone();
+            bad[at] ^= x;
+            let forged = archive_with(&archive[32..header_at], &bad);
+            let (start, next) = split(&forged);
+            let _ = verify_next_header(&start, &next, None, ProgressiveLimits::default());
         }
     }
 }

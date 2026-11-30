@@ -1,9 +1,9 @@
 # 7z start and end headers
 
 `zipfast::sevenzip::header` reads a 7z archive's signature (start) header and checks the next (end) header it points
-at, without building a member map or decoding anything. It is what a downloader needs to borrow a lost end header
-from another copy of the same archive. The member-map walker ([member maps](member-map.md#7z)) reads its signature
-header through the same code.
+at, without building a member map (and, except in `verify_next_header`, without decoding anything). It is what a
+downloader needs to borrow a lost end header from another copy of the same archive. The member-map walker ([member
+maps](member-map.md#7z)) reads its signature header through the same code.
 
 ## The signature header
 
@@ -66,11 +66,42 @@ states.
 
 An encoded header's packed stream sits just before it, so a damaged tail can lose it too. Borrow it from the same
 range of the donor (both copies' encoded headers state the same range, since the bytes are identical); it carries no
-CRC of its own in 7-Zip's archives, so it is proved by the full parse, which decodes it and checks
-`unpacked_crc`.
+CRC of its own in 7-Zip's archives, so it is proved only by decoding it and checking `unpacked_crc`. That is
+`verify_next_header`, the step to run before writing borrowed bytes.
+
+## Verifying a next header before writing it
+
+`verify_next_header(&start, next_bytes, packed, limits)` (or `verify_next_header_with_password(..., password)` for
+an encrypted header) checks a candidate next header in full against the archive's signature header `start`.
+`packed` is the encoded header's packed stream (the bytes of `EncodedHeader::packed`, which may be borrowed too);
+it is ignored for a plain or empty header. In order:
+
+1. `start.check_seal()` (`StartHeaderCrc`), then `check_next_header_with(next_bytes, limits)`: length, NextHeaderCRC
+   and shape, with every error above.
+2. Encoded header only, before anything is decoded: `packed` given (`PackedMissing`), its length and any stated CRC
+   (`EncodedHeader::check_packed`: `PackedLength`, `PackedCrc`), a stated decoded-header CRC (mandatory, since it
+   is the only proof of the packed stream: `MissingDecodedCrc`) and the decoded size at most
+   `limits.header_bytes` (`DecodedHeaderTooLarge { size, max }`).
+3. Encoded header only: the decode, through the member map's own header decoder (Copy, LZMA, LZMA2, 7zAES). An
+   encrypted header without a password (or with an empty one) is `EncryptedHeader`, found before any key
+   derivation. A stream that does not decode is `HeaderUndecodable`; decoded bytes that miss `unpacked_crc` are
+   `DecodedHeaderCrc { stored, actual }`. With an encrypted header either can mean a wrong password. Each coder's
+   output is charged to `limits.header_bytes`, and the LZMA dictionary is shrunk to the output size.
+4. The parse of the plain header into folders and members, by the walker's own code (what
+   `MemberMap::from_memory_with` does over the whole archive). A failure is `Catalogue(CatalogueError)`:
+   `Malformed(what)`, `Unsupported(what)` (also an encoded header that decodes to another encoded header),
+   `Limit { resource, limit, attempted }` or `Other(text)`.
+
+Success is a `VerifiedNextHeader { kind, members, folders }`: the `NextHeaderKind` (with the `EncodedHeader` for an
+encoded one) and the catalogue's member (anti items left out) and folder counts, which equal the member map's.
+Member data is never read, so the catalogue's packed streams are not checked against the archive.
+
+A changed byte in an LZMA packed stream can land in bytes the decoder never uses (the range coder's last bytes);
+the decode is then the true header, which its CRC proves, and the verify passes.
 
 ## Hostile input
 
 Every offset and length is checked arithmetic; no function allocates from a stated size (`volume_spans` allocates
-at most one span per volume given). `check_next_header` compares the stated size with the bytes given before
+at most one span per volume given; `verify_next_header` decodes at most `limits.header_bytes` and checks the stated
+decoded size against it first). `check_next_header` compares the stated size with the bytes given before
 hashing, so a huge `NextHeaderSize` costs nothing. Tests: `tests/sevenzip_headers.rs`.

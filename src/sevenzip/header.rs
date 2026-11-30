@@ -15,7 +15,7 @@
 // rights and limitations under the RPL.
 
 //! The 7z signature (start) header and the next (end) header it points at, read and checked on their own: no member
-//! map is built and nothing is decoded.
+//! map is built and, except in [`verify_next_header`], nothing is decoded.
 //!
 //! A 7z archive starts with a 32-byte signature header: the 6-byte signature, the format version (major, minor),
 //! `StartHeaderCRC` (CRC-32 of the 20 bytes that follow it), then `NextHeaderOffset` (u64), `NextHeaderSize` (u64)
@@ -27,8 +27,9 @@
 //! Two copies of one archive whose signature headers state the same next header ([`StartHeader::same_next_header`])
 //! can lend each other that header: [`borrow_next_header`] checks the borrowed bytes against the copy that lost
 //! them. An encoded header also needs its packed stream, which lies before it ([`EncodedHeader::packed`]).
+//! [`verify_next_header`] decodes and parses the borrowed bytes in full, the step to run before writing them.
 //!
-//! The full header is parsed by [`crate::map::MemberMap::from_memory_with`] over the archive's bytes. See
+//! The full header of a whole archive is parsed by [`crate::map::MemberMap::from_memory_with`]. See
 //! `docs/7z-headers.md`.
 
 use std::fmt;
@@ -153,6 +154,49 @@ pub enum HeaderError {
     /// The two signature headers do not state the same next header (offset, size and CRC), so one copy's next
     /// header cannot stand in for the other's.
     StartHeadersDiffer,
+    /// [`verify_next_header`]: an encoded header was given without its packed stream.
+    PackedMissing,
+    /// [`verify_next_header`]: an encoded header's folder states no CRC for the decoded header, so nothing can prove
+    /// its packed stream.
+    MissingDecodedCrc,
+    /// [`verify_next_header`]: the decoded header's stated size is over the cap (`ProgressiveLimits::header_bytes`).
+    DecodedHeaderTooLarge { size: u64, max: u64 },
+    /// [`verify_next_header`]: an encrypted (7zAES) header and no password.
+    EncryptedHeader,
+    /// [`verify_next_header`]: the packed stream does not decode. With an encrypted header, the password may be wrong.
+    HeaderUndecodable,
+    /// [`verify_next_header`]: the decoded header does not match `unpacked_crc`. With an encrypted header, the
+    /// password may be wrong.
+    DecodedHeaderCrc { stored: u32, actual: u32 },
+    /// [`verify_next_header`]: the header passed its CRC checks but its catalogue does not parse.
+    Catalogue(CatalogueError),
+}
+
+/// Why a checked 7z header's catalogue (its streams and files) did not parse ([`HeaderError::Catalogue`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CatalogueError {
+    /// The catalogue is corrupt or inconsistent.
+    Malformed(String),
+    /// The catalogue uses a feature zipfast does not read (for example an encoded header nested in another).
+    Unsupported(String),
+    /// A budget in [`crate::progressive::ProgressiveLimits`] ran out.
+    Limit { resource: crate::progressive::Resource, limit: u64, attempted: u64 },
+    /// Any other failure (for example a canceled key derivation), as text.
+    Other(String),
+}
+
+impl fmt::Display for CatalogueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed(what) => write!(f, "malformed: {what}"),
+            Self::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Self::Limit { resource, limit, attempted } => {
+                write!(f, "limit {resource:?} exceeded ({attempted} > {limit})")
+            }
+            Self::Other(what) => f.write_str(what),
+        }
+    }
 }
 
 impl fmt::Display for HeaderError {
@@ -188,6 +232,17 @@ impl fmt::Display for HeaderError {
                 write!(f, "7z packed header stream CRC mismatch: stored {stored:08x}, computed {actual:08x}")
             }
             Self::StartHeadersDiffer => f.write_str("7z start headers state different next headers"),
+            Self::PackedMissing => f.write_str("7z encoded header given without its packed stream"),
+            Self::MissingDecodedCrc => f.write_str("7z encoded header states no CRC for the decoded header"),
+            Self::DecodedHeaderTooLarge { size, max } => {
+                write!(f, "7z decoded header of {size} bytes is over the {max} cap")
+            }
+            Self::EncryptedHeader => f.write_str("7z header is encrypted and no password was given"),
+            Self::HeaderUndecodable => f.write_str("7z encoded header does not decode"),
+            Self::DecodedHeaderCrc { stored, actual } => {
+                write!(f, "7z decoded header CRC mismatch: stored {stored:08x}, computed {actual:08x}")
+            }
+            Self::Catalogue(e) => write!(f, "7z header catalogue: {e}"),
         }
     }
 }
@@ -340,6 +395,9 @@ impl StartHeader {
 /// `donor`), can stand in for the next header `target` lost: both signature headers state the same next header,
 /// and the bytes pass `target`'s length and CRC check. Returns what the header is; an encoded header's packed
 /// stream must be present (or borrowed and checked with [`EncodedHeader::check_packed`]) too.
+///
+/// This checks CRCs, not the catalogue, and an encoded header's packed stream has no CRC of its own: run
+/// [`verify_next_header`] over the bytes (and the packed stream) before writing them into the target.
 pub fn borrow_next_header(
     target: &StartHeader,
     donor: &StartHeader,
@@ -381,4 +439,114 @@ pub fn volume_spans(range: Range<u64>, volume_lens: &[u64]) -> Result<Vec<Volume
         base = end;
     }
     Ok(spans)
+}
+
+/// A next header [`verify_next_header`] parsed in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifiedNextHeader {
+    /// What the header is ([`StartHeader::check_next_header`]).
+    pub kind: NextHeaderKind,
+    /// Members the catalogue lists (anti items left out), as [`crate::map::MemberMap::members`] would.
+    pub members: usize,
+    /// Folders the catalogue lists.
+    pub folders: usize,
+}
+
+/// Fully checks a next header before it is written into an archive (for example one borrowed with
+/// [`borrow_next_header`]): `start` is the archive's signature header, `next_bytes` the candidate next header and,
+/// for an encoded header, `packed` its packed stream's bytes (the archive range [`EncodedHeader::packed`]; they
+/// may be borrowed too). An encrypted header is refused ([`HeaderError::EncryptedHeader`]); see
+/// [`verify_next_header_with_password`].
+///
+/// In order: `start`'s StartHeaderCRC ([`StartHeader::check_seal`]), the length and NextHeaderCRC and shape
+/// ([`StartHeader::check_next_header_with`]); for an encoded header the packed stream's presence, length and stated
+/// CRC, a stated decoded-header CRC (mandatory: it is the only proof of the packed stream), the decoded size against
+/// `limits.header_bytes` (before anything is decoded), then the decode through the member map's own decoder and
+/// the CRC of its output; last, the parse of the plain header into its folders and members, as
+/// [`crate::map::MemberMap::from_memory_with`] does it. `packed` is ignored for a plain or empty header.
+pub fn verify_next_header(
+    start: &StartHeader,
+    next_bytes: &[u8],
+    packed: Option<&[u8]>,
+    limits: crate::progressive::ProgressiveLimits,
+) -> Result<VerifiedNextHeader, HeaderError> {
+    verify(start, next_bytes, packed, limits, None)
+}
+
+/// [`verify_next_header`] with the password that decrypts an encrypted (7zAES) header. A wrong password gives
+/// [`HeaderError::HeaderUndecodable`] or [`HeaderError::DecodedHeaderCrc`].
+pub fn verify_next_header_with_password(
+    start: &StartHeader,
+    next_bytes: &[u8],
+    packed: Option<&[u8]>,
+    limits: crate::progressive::ProgressiveLimits,
+    password: &str,
+) -> Result<VerifiedNextHeader, HeaderError> {
+    verify(start, next_bytes, packed, limits, Some(password))
+}
+
+fn verify(
+    start: &StartHeader,
+    next_bytes: &[u8],
+    packed: Option<&[u8]>,
+    limits: crate::progressive::ProgressiveLimits,
+    password: Option<&str>,
+) -> Result<VerifiedNextHeader, HeaderError> {
+    start.check_seal()?;
+    let kind = start.check_next_header_with(next_bytes, limits.clone())?;
+    let packed = match &kind {
+        NextHeaderKind::Empty => return Ok(VerifiedNextHeader { kind, members: 0, folders: 0 }),
+        NextHeaderKind::Plain => None,
+        NextHeaderKind::Encoded(encoded) => {
+            let packed = packed.ok_or(HeaderError::PackedMissing)?;
+            encoded.check_packed(packed)?;
+            if encoded.unpacked_crc.is_none() {
+                return Err(HeaderError::MissingDecodedCrc);
+            }
+            if encoded.unpacked_size > limits.header_bytes {
+                return Err(HeaderError::DecodedHeaderTooLarge {
+                    size: encoded.unpacked_size,
+                    max: limits.header_bytes,
+                });
+            }
+            Some(packed)
+        }
+    };
+    // `check_next_header_with` located the header without overflow.
+    let header_at = start.next_header()?.start;
+    let mut options = crate::map::MapOptions::new("7z next header").password(password);
+    options.limits = limits;
+    use crate::map::sevenzip::ParseNextError;
+    match crate::map::sevenzip::parse_next_header(header_at, next_bytes, packed, &options) {
+        Ok(parsed) => Ok(VerifiedNextHeader { kind, members: parsed.members, folders: parsed.folders }),
+        Err(ParseNextError::Undecodable) => Err(HeaderError::HeaderUndecodable),
+        Err(ParseNextError::DecodedCrc { stored, actual }) => Err(HeaderError::DecodedHeaderCrc { stored, actual }),
+        Err(ParseNextError::Nested) => Err(HeaderError::Catalogue(CatalogueError::Unsupported(
+            "7z encoded header nested in an encoded header".into(),
+        ))),
+        Err(ParseNextError::Map(e)) => Err(catalogue(e)),
+    }
+}
+
+fn catalogue(e: crate::map::MapError) -> HeaderError {
+    use crate::map::MapError;
+    HeaderError::Catalogue(match e {
+        // An encrypted header and no (or an empty) password: found before any key is derived.
+        MapError::PasswordRequired => return HeaderError::EncryptedHeader,
+        // The decoded header passed its CRC, so an id that is no header is a malformed catalogue, not a password.
+        MapError::WrongPassword => CatalogueError::Malformed("7z decoded header id".into()),
+        MapError::Malformed { failure, .. } => CatalogueError::Malformed(what(&failure)),
+        MapError::Unsupported { failure, .. } => CatalogueError::Unsupported(what(&failure)),
+        MapError::Limit { resource, limit, attempted } => CatalogueError::Limit { resource, limit, attempted },
+        other => CatalogueError::Other(other.to_string()),
+    })
+}
+
+/// A walk failure's reason: the parser's own words for a malformed or unsupported header, else the failure kind.
+fn what(failure: &crate::progressive::ProgressiveFailure) -> String {
+    match &failure.kind {
+        crate::progressive::FailureKind::Malformed(what) => (*what).to_owned(),
+        kind => format!("{kind:?}"),
+    }
 }
