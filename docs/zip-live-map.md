@@ -200,8 +200,14 @@ its size, and name the volume it is in as its disk. Otherwise the walk fails `Ma
 - a ZIP64 end record whose values differ from the end record's where those are not sentinels;
 - a ZIP64 end record whose extensible data is longer than `header_allocation`, or that the ZIP64 end locator does not
   follow, or a second one;
-- a ZIP64 end locator that does not point at the ZIP64 end record read, or whose total disk count is not the end
-  record's disk number plus one, or a locator with no ZIP64 end record before it;
+- a ZIP64 end locator that does not point at the ZIP64 end record read, or names another disk for it than the
+  record's own "number of this disk" and the volume it was read in (disk 0 in a byte split), or whose total disk
+  count is neither the end record's disk number plus one nor 0 for a single disk, or a locator with no ZIP64 end
+  record before it.
+
+The ZIP64 end record's own disk number stands in for the end record's only when that is 0xFFFF: the two differ when
+the tail straddles a volume boundary (the ZIP64 end record at the end of one volume, locator and end record in the
+next).
 - a record (or the directory start) at an offset at or past the end of its disk, when that disk is not the last and
   its length is given.
 
@@ -243,7 +249,9 @@ supplies the size.
 - All offset arithmetic is checked. A record or member that would run past `u64` is `Malformed`.
 - One advance does bounded work: `run_budget` counts both the packed bytes a streamed member's decoder reads and its
   output (one budget byte per 32 output bytes), so a 1000:1 stream cannot make one call run long.
-- Every byte read from the source is charged to `source_bytes` (the walk reads each once). Each read asks for at most
+- Bytes read from the source are charged to `source_bytes`, each once: a read is charged only for what lies past the
+  volume's high-water mark, so the overlapping re-reads after a streamed member's end cost nothing. A walk never
+  charges more than the volumes hold, so `source_bytes` set to the NZB total is enough. Each read asks for at most
   `min(read_chunk, limits.read_chunk)` bytes (at least 1, at most 64 MiB); a `limits.read_chunk` below 64 is honoured.
 - Budgets, as for the other map builders: `header_bytes` (every header, descriptor and directory byte read, each read
   once), `header_allocation` (checked against each record's full length before it is gathered: at most

@@ -1690,3 +1690,126 @@ fn bytes_read_are_charged_to_source_bytes() {
         "{result:?}"
     );
 }
+
+fn zip64_end_bytes(disk: u32, cd_disk: u32, total: u64, cd_size: u64, cd_offset: u64) -> Vec<u8> {
+    let mut out = b"PK\x06\x06".to_vec();
+    out.extend(44u64.to_le_bytes());
+    out.extend([45, 0, 45, 0]);
+    out.extend(disk.to_le_bytes());
+    out.extend(cd_disk.to_le_bytes());
+    out.extend(total.to_le_bytes());
+    out.extend(total.to_le_bytes());
+    out.extend(cd_size.to_le_bytes());
+    out.extend(cd_offset.to_le_bytes());
+    out
+}
+
+fn locator_bytes(z_disk: u32, z_offset: u64, disks: u32) -> Vec<u8> {
+    let mut out = b"PK\x06\x07".to_vec();
+    out.extend(z_disk.to_le_bytes());
+    out.extend(z_offset.to_le_bytes());
+    out.extend(disks.to_le_bytes());
+    out
+}
+
+fn malformed_what(result: Result<ZipLiveStatus, ZipLiveError>) -> &'static str {
+    match result {
+        Err(ZipLiveError::Malformed { what, .. }) => what,
+        other => panic!("not Malformed: {other:?}"),
+    }
+}
+
+#[test]
+fn zip64_locator_total_disks_and_record_order() {
+    let set = build(&[spec("a.txt", text(500, 74), 8), spec("b.txt", text(500, 75), 0)], &[], false, Alter::None);
+    let end = end_at(&set.stream);
+    let cd = central_at(&set.stream, 0) as u64;
+    let cd_size = end as u64 - cd;
+    let z64 = zip64_end_bytes(0, 0, 2, cd_size, cd);
+    let with = |tail: &[&[u8]]| [&set.stream[..end], &tail.concat(), &set.stream[end..]].concat();
+    // a single-disk archive whose locator counts 0 disks, as some writers have it
+    let zip = with(&[&z64, &locator_bytes(0, end as u64, 0)]);
+    let (_, result) = run_one(&[zip], ZipLiveOptions::new());
+    assert_eq!(result.unwrap().wait, ZipLiveWait::Done);
+    // ... and 1
+    let zip = with(&[&z64, &locator_bytes(0, end as u64, 1)]);
+    let (_, result) = run_one(&[zip], ZipLiveOptions::new());
+    assert_eq!(result.unwrap().wait, ZipLiveWait::Done);
+    // a second ZIP64 end record (each with its locator)
+    let second = end as u64 + 76;
+    let zip = with(&[&z64, &locator_bytes(0, end as u64, 1), &z64, &locator_bytes(0, second, 1)]);
+    let (_, result) = run_one(&[zip], ZipLiveOptions::new());
+    assert!(malformed_what(result).contains("second"));
+    // a locator with no ZIP64 end record before it
+    let zip = with(&[&locator_bytes(0, end as u64, 1)]);
+    let (_, result) = run_one(&[zip], ZipLiveOptions::new());
+    assert!(malformed_what(result).contains("without"));
+}
+
+#[test]
+fn zip64_tail_straddling_a_volume_boundary() {
+    // an Info-ZIP style split set: the ZIP64 end record ends disk L, the locator and end record make up disk L + 1
+    let specs = three_deflated();
+    let probe = build(&specs, &[], true, Alter::None);
+    let mut cuts = cuts_every(probe.stream.len(), 16_384);
+    let set = build(&specs, &cuts, true, Alter::None);
+    let end = end_at(&set.stream);
+    let last = cuts.len() as u32; // L
+    let cd_disk = le16(&set.stream, end + 6) as u32;
+    let cd_offset = u32::from_le_bytes(set.stream[end + 16..end + 20].try_into().unwrap()) as u64;
+    let cd_size = u32::from_le_bytes(set.stream[end + 12..end + 16].try_into().unwrap()) as u64;
+    let z_offset = (end - cuts.last().copied().unwrap_or(0)) as u64;
+    let make = |z_disk_record: u32, z_disk_locator: u32, disks: u32| {
+        let z64 = zip64_end_bytes(z_disk_record, cd_disk, 3, cd_size, cd_offset);
+        let mut stream = [&set.stream[..end], &z64[..]].concat();
+        let boundary = stream.len();
+        stream.extend(locator_bytes(z_disk_locator, z_offset, disks));
+        let eocd = stream.len();
+        stream.extend(&set.stream[end..]);
+        stream[eocd + 4..eocd + 6].copy_from_slice(&((last + 1) as u16).to_le_bytes());
+        (stream, boundary)
+    };
+    let (stream, boundary) = make(last, last, last + 2);
+    cuts.push(boundary);
+    let volumes = recut(&stream, &cuts);
+    assert_eq!(volumes.len() as u32, last + 2);
+    let (live, result) = run_one(&volumes, ZipLiveOptions::new());
+    assert_eq!(result.unwrap().wait, ZipLiveWait::Done);
+    for (i, spec) in specs.iter().enumerate() {
+        assert_eq!(decode(&live.map(), i, &volumes), spec.data);
+    }
+    // the record and the locator naming the end record's disk instead, or disagreeing with each other
+    for (record, locator) in [(last + 1, last + 1), (last, last + 1), (last + 1, last)] {
+        let (stream, _) = make(record, locator, last + 2);
+        let (_, result) = run_one(&recut(&stream, &cuts), ZipLiveOptions::new());
+        assert!(matches!(result, Err(ZipLiveError::Malformed { .. })), "{record} {locator}: {result:?}");
+    }
+}
+
+#[test]
+fn source_bytes_set_to_the_volume_total_is_enough() {
+    // many small streamed members: each stream's last read runs past its end, and the descriptor is read again
+    let specs: Vec<Spec> =
+        (0..200).map(|i| spec(&format!("m{i}.txt"), text(300 + i * 7, 80 + i as u64), 8).desc(Desc::Signed)).collect();
+    let probe = build(&specs, &[], false, Alter::None);
+    let cuts = cuts_every(probe.stream.len(), 8_192);
+    let set = build(&specs, &cuts, false, Alter::None);
+    let total: u64 = set.volumes.iter().map(|v| v.len() as u64).sum();
+    let mut options = ZipLiveOptions::new();
+    options.limits.source_bytes = total;
+    let (live, result) = run_one(&set.volumes, options.clone());
+    assert_eq!(result.unwrap().wait, ZipLiveWait::Done);
+    assert_eq!(live.member_count(), 200);
+    // and article by article, re-reading partial chunks as they grow
+    let mut articles = ArticleBuffer::new(1 << 30);
+    let mut live = ZipLiveMap::new(options);
+    set_lens(&mut live, &set.volumes);
+    let mut status = None;
+    for (v, bytes) in set.volumes.iter().enumerate() {
+        for (k, chunk) in bytes.chunks(1_000).enumerate() {
+            articles.insert(v as u32, (k * 1_000) as u64, chunk).unwrap();
+            status = Some(live.advance(&mut articles).unwrap());
+        }
+    }
+    assert_eq!(status.unwrap().wait, ZipLiveWait::Done);
+}
