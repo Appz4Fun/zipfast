@@ -61,7 +61,12 @@ fn sets() -> [(&'static str, Vec<Vec<u8>>); 2] {
 
 /// The bytes of file `i`, as the fixture README gives them.
 fn gold(i: usize) -> Vec<u8> {
-    (0..FILES[i].1 as usize).map(|j| ((j * 31 + i * 7 + j / 251) % 253) as u8).collect()
+    gold_sized(i, FILES[i].1)
+}
+
+/// The `len` bytes of file number `i` of a fixture made from the README's formula.
+fn gold_sized(i: usize, len: u64) -> Vec<u8> {
+    (0..len as usize).map(|j| ((j * 31 + i * 7 + j / 251) % 253) as u8).collect()
 }
 
 fn refs(volumes: &[Vec<u8>]) -> Vec<&[u8]> {
@@ -83,10 +88,14 @@ fn gather(volumes: &[Vec<u8>], spans: &[PackedSpan]) -> Vec<u8> {
 }
 
 fn key_and_iv(map: &MemberMap) -> (Vec<u8>, [u8; 16]) {
+    key_and_iv_with(map, PASSWORD)
+}
+
+fn key_and_iv_with(map: &MemberMap, password: &str) -> (Vec<u8>, [u8; 16]) {
     let Some(CipherParams::SevenZipAes { num_cycles_power, salt, iv }) = &map.folders[0].cipher else {
         panic!("{:?}", map.folders[0].cipher)
     };
-    let key = zipfast::crypto::derive_7z_key(PASSWORD, salt, *num_cycles_power).unwrap();
+    let key = zipfast::crypto::derive_7z_key(password, salt, *num_cycles_power).unwrap();
     (key.to_vec(), *iv)
 }
 
@@ -294,13 +303,12 @@ fn merged(mut ranges: Vec<(u32, Range<u64>)>) -> Vec<(u32, Range<u64>)> {
 fn read_counted(
     volumes: &[Vec<u8>],
     map: &MemberMap,
-    member: usize,
-    at: u64,
-    len: u64,
+    (member, at, len): (usize, u64, u64),
+    password: &str,
 ) -> (Vec<u8>, Vec<(u32, Range<u64>)>) {
     let reads = Reads::default();
     let source = Counting { volumes: volumes.to_vec(), reads: reads.clone() };
-    let mut options = MapOptions::new("members.7z.001").password(Some(PASSWORD));
+    let mut options = MapOptions::new("members.7z.001").password(Some(password));
     options.limits.read_chunk = 16;
     let mut reader = MemberReader::new(Box::new(source), map, member, at, options).unwrap();
     let mut out = Vec::new();
@@ -332,9 +340,22 @@ fn a_member_reader_reads_only_the_blocks_a_later_members_range_needs() {
 }
 
 fn check_counted(label: &str, volumes: &[Vec<u8>], map: &MemberMap, member: usize, at: u64, len: u64) {
+    check_counted_with(label, volumes, map, (member, at, len), PASSWORD, &gold(member));
+}
+
+/// Reads `len` bytes of `member` from `at` through a counting reader: they are `gold`'s, and the reader read exactly
+/// the packed spans the range needs.
+fn check_counted_with(
+    label: &str,
+    volumes: &[Vec<u8>],
+    map: &MemberMap,
+    (member, at, len): (usize, u64, u64),
+    password: &str,
+    gold: &[u8],
+) {
     let m = &map.members[member];
-    let (out, reads) = read_counted(volumes, map, member, at, len);
-    assert_eq!(out, gold(member)[at as usize..(at + len) as usize], "{label} member {member} {at}+{len}");
+    let (out, reads) = read_counted(volumes, map, (member, at, len), password);
+    assert_eq!(out, gold[at as usize..(at + len) as usize], "{label} member {member} {at}+{len}");
     let want: Vec<_> =
         m.packed_spans(at..at + len).unwrap().into_iter().map(|s| (s.volume, s.packed)).collect::<Vec<_>>();
     assert_eq!(reads, merged(want), "{label} member {member} {at}+{len}");
@@ -443,10 +464,28 @@ fn with_pack_size(archive: &[u8], size: u64) -> Vec<u8> {
 #[test]
 fn malformed_folder_sizes_are_rejected() {
     let archive = fixture("members.7z");
-    // the unchanged size maps
-    assert!(MemberMap::from_memory(&[&with_pack_size(&archive, FOLDER_PACKED)], "members.7z", None).is_ok());
-    // a packed stream that ends before the last member's last block: f.bin's block ends at 6208
-    for size in [6192u64, 6200, 6207, 2000] {
+    let good = MemberMap::from_memory(&[&with_pack_size(&archive, FOLDER_PACKED)], "members.7z", None).unwrap();
+    // A packed stream that ends inside the last member's blocks (f.bin's end at 6204, its block at 6208) is damage
+    // to that member only: it stays unmapped and is refused, and a to e map and read as before.
+    for size in [6192u64, 6200, 6204] {
+        let bad = with_pack_size(&archive, size);
+        let map = MemberMap::from_memory(&[&bad], "members.7z", None).unwrap();
+        assert!(map.complete);
+        let f = &map.members[5];
+        assert_eq!(f.mapping, OutputMapping::None, "{size}");
+        assert!(f.pieces.is_empty(), "{size}");
+        let error = extract_member_from(&[&bad], &map, 5, 0, Some(PASSWORD), &mut Vec::new()).unwrap_err();
+        assert!(matches!(error, ExtractFromError::Unsupported(UnsupportedRead::UnmappedCipher)), "{size}: {error:?}");
+        for i in 0..5 {
+            assert_eq!(map.members[i].mapping, good.members[i].mapping, "{size} {i}");
+            assert_eq!(map.members[i].pieces, good.members[i].pieces, "{size} {i}");
+            let mut out = Vec::new();
+            extract_member_from(&[&bad], &map, i, 0, Some(PASSWORD), &mut out).unwrap();
+            assert_eq!(out, gold(i), "{size} {i}");
+        }
+    }
+    // A packed stream that ends inside the first member's blocks fails the map, as before.
+    for size in [1000u64, 1007] {
         let bad = with_pack_size(&archive, size);
         let error = MemberMap::from_memory(&[&bad], "members.7z", None).unwrap_err();
         assert!(matches!(error, MapError::Malformed { .. }), "{size}: {error:?}");
@@ -476,8 +515,133 @@ fn malformed_folder_sizes_are_rejected() {
     assert!(matches!(read(&bad, 4, 0).unwrap_err(), ExtractFromError::Malformed(_)));
     assert!(bad.members[4].packed_spans(0..10).is_none());
     let _ = open_at(&bad, 4, 1, &OpenAtOptions::default());
+    // a prefix that does not put the stream on a folder block: folder offset 24 less 5 is not a multiple of 16
+    let mut bad = map.clone();
+    bad.members[1].mapping = OutputMapping::CbcSkip { skip: 5 };
+    bad.members[1].folder = Some(FolderSlot { index: 0, offset: 24 });
+    assert!(matches!(open_at(&bad, 1, 20, &OpenAtOptions::default()), Err(OpenAtError::Malformed(_))));
+    assert!(matches!(member_restart(&bad, 1), Err(OpenAtError::Malformed(_))));
+    assert!(matches!(read(&bad, 1, 0).unwrap_err(), ExtractFromError::Malformed(_)));
     // a CbcSkip member without CBC cipher parameters
     let mut bad = map.clone();
     bad.members[5].cipher = None;
     assert!(matches!(read(&bad, 5, 0).unwrap_err(), ExtractFromError::Malformed(_)));
+}
+
+#[test]
+fn extraction_of_a_folder_cut_inside_its_last_member_keeps_the_others() {
+    use zipfast::extract::{self, Mode, Options};
+    let archive = fixture("members.7z");
+    // A whole-block cut. (A packed size that is not a multiple of 16, such as 6200, fails every member in the
+    // extractor's folder decoder, on main as here: extraction does not go through the member map.)
+    for size in [6192u64] {
+        let root = std::env::temp_dir().join(format!("zf-cbc-members-{size}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("members.7z");
+        std::fs::write(&path, with_pack_size(&archive, size)).unwrap();
+        let dest = root.join("out");
+        let options = Options { mode: Mode::Extract, dest: dest.clone(), ..Default::default() };
+        let result = extract::run_with_password(&path, &options, Some(PASSWORD), |_| {});
+        let failed = match &result {
+            Ok(summary) => summary.errors.iter().any(|e| e.contains("f.bin")),
+            Err(_) => true,
+        };
+        assert!(failed, "{size}: f.bin must fail: {result:?}");
+        for (i, &(name, _, _)) in FILES.iter().enumerate().take(5) {
+            let got = std::fs::read(dest.join(name)).unwrap_or_else(|e| panic!("{size} {name}: {e}"));
+            assert_eq!(got, gold(i), "{size} {name}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+// ---- Members at small folder offsets (tests/fixtures/sevenzip-cbc-members/small.7z) ----
+
+/// (name, size, folder offset) of `small.7z`'s seven files: offsets in blocks 0 to 5, two of them on a block start,
+/// and a last member ending one byte before the folder's padded end.
+const SMALL: [(&str, u64, u64); 7] = [
+    ("a.bin", 5, 0),
+    ("b.bin", 11, 5),
+    ("c.bin", 16, 16),
+    ("d.bin", 7, 32),
+    ("e.bin", 9, 39),
+    ("f.bin", 33, 48),
+    ("g.bin", 14, 81),
+];
+const SMALL_PASSWORD: &str = "pw";
+
+#[test]
+fn members_at_small_folder_offsets_read_every_range_byte_exact() {
+    let volumes = vec![fixture("small.7z")];
+    let map = MemberMap::from_memory(&refs(&volumes), "small.7z", None).unwrap();
+    assert!(map.complete);
+    assert_eq!(map.members.len(), SMALL.len());
+    assert_eq!(map.folders[0].pack_sizes, vec![96]);
+    let (key, iv) = key_and_iv_with(&map, SMALL_PASSWORD);
+    for (i, &(name, size, offset)) in SMALL.iter().enumerate() {
+        let m = &map.members[i];
+        let gold = gold_sized(i, size);
+        assert_eq!(m.name.as_deref(), Some(name));
+        assert_eq!(m.folder, Some(FolderSlot { index: 0, offset }), "{name}");
+        let from = (offset & !15).saturating_sub(16);
+        let want = if offset == 0 { OutputMapping::CbcBlocks } else { OutputMapping::CbcSkip { skip: offset - from } };
+        assert_eq!(m.mapping, want, "{name}");
+        let restart = member_restart(&map, i).unwrap();
+        assert_eq!(
+            (restart.layer, restart.grain, restart.stream_start),
+            (Layer::StoredCbc, RestartGrain::Block16, offset)
+        );
+        for a in 0..size {
+            for b in a + 1..=size {
+                assert_eq!(
+                    decrypt_range(&volumes, m, &key, &iv, a..b),
+                    gold[a as usize..b as usize],
+                    "{name} {a}..{b}"
+                );
+                // through a counting reader: short ranges and ranges to the end (each derives the key again)
+                if b - a <= 2 || b == size {
+                    check_counted_with("small", &volumes, &map, (i, a, b - a), SMALL_PASSWORD, &gold);
+                }
+            }
+            let mut out = Vec::new();
+            extract_member_from(&refs(&volumes), &map, i, a, Some(SMALL_PASSWORD), &mut out).unwrap();
+            assert_eq!(out, gold[a as usize..], "{name} from {a}");
+            let plan = open_at(&map, i, a, &OpenAtOptions::default()).unwrap();
+            let Start::At { output } = plan.start else { panic!("{:?}", plan.start) };
+            // the folder block holding the target starts at `output`, or before the member when `output` is 0
+            assert!(output <= a, "{name} {a}: {output}");
+            assert_eq!((offset + output) / 16, (offset + a) / 16, "{name} {a}: {output}");
+            assert!(output == 0 || (offset + output).is_multiple_of(16), "{name} {a}: {output}");
+            let mut bytes = gather(&volumes, &plan.spans);
+            let first = plan.fetch_from;
+            let block_iv: [u8; 16] =
+                if first == 0 { iv } else { bytes.drain(..16).collect::<Vec<_>>().try_into().unwrap() };
+            let plain = zipfast::crypto::decrypt_cbc(&key, &block_iv, &bytes).unwrap();
+            let at = if first == 0 { 0 } else { first + 16 };
+            let f = (output + skip_of(m) - at) as usize;
+            assert_eq!(&plain[f..f + (size - output) as usize], &gold[output as usize..], "{name} open_at {a}");
+        }
+    }
+}
+
+// ---- Probe on a later member named as media (tests/fixtures/sevenzip-cbc-members/media.7z) ----
+
+#[test]
+fn probe_judges_a_later_member_by_its_own_plaintext() {
+    use zipfast::probe::{Borrowable, MediaKind, Packing, PasswordNeed, PasswordProof, probe};
+    let archive = fixture("media.7z");
+    let map = MemberMap::from_memory(&[&archive], "media.7z", None).unwrap();
+    // film.mkv follows the 21-byte a.txt: its stream starts at folder byte 0, 21 bytes before its output
+    assert_eq!(map.members[1].name.as_deref(), Some("film.mkv"));
+    assert_eq!(map.members[1].mapping, OutputMapping::CbcSkip { skip: 21 });
+    let Packing::SevenZip(right) = probe(&archive, None, Some("zipfast-cbc")).unwrap() else { panic!() };
+    assert_eq!(right.borrowable, Borrowable::YesWithPassword(PasswordProof::Plaintext));
+    let media = right.first_media.unwrap();
+    assert_eq!(media.index, 1);
+    assert_eq!(media.sniffed.map(|s| s.kind), Some(MediaKind::Mkv));
+    let Packing::SevenZip(wrong) = probe(&archive, None, Some("nope")).unwrap() else { panic!() };
+    assert_eq!(wrong.borrowable, Borrowable::NeedsPassword(PasswordNeed::WrongPassword));
+    let Packing::SevenZip(none) = probe(&archive, None, None).unwrap() else { panic!() };
+    assert_eq!(none.borrowable, Borrowable::NeedsPassword(PasswordNeed::DataEncrypted));
 }

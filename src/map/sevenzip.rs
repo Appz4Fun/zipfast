@@ -1410,11 +1410,16 @@ impl SevenZipWalker {
                     // before it (the folder IV for block 0): the member needs its blocks and the one before them.
                     let blocks_end =
                         end.checked_next_multiple_of(16).ok_or_else(|| malformed(volume, "7z member size"))?;
-                    if blocks_end > streams.pack_sizes[pack_index] {
+                    let past = blocks_end > streams.pack_sizes[pack_index];
+                    if offset == 0 && past {
                         return Err(malformed(volume, "7z member data past its folder's packed stream"));
                     }
                     if offset == 0 {
                         Some((OutputMapping::CbcBlocks, start, blocks_end))
+                    } else if past {
+                        // A damaged folder whose packed stream ends inside a later member's blocks: that member
+                        // stays unmapped (readers refuse it); the members before it still map and extract.
+                        None
                     } else {
                         let from = (offset & !15).saturating_sub(16);
                         let at = start

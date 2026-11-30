@@ -137,6 +137,9 @@ pub enum OpenAtError {
     /// A ZIP Deflate restart was not accepted: no candidate proven (with a widened plan to retry), or the rest did
     /// not decode to the entry's size and CRC32.
     Deflate(RestartError),
+    /// The map's description of the member is inconsistent (a hand-edited map): for
+    /// [`super::OutputMapping::CbcSkip`], a folder offset that the prefix does not put on a block boundary.
+    Malformed(&'static str),
 }
 
 impl std::fmt::Display for OpenAtError {
@@ -160,6 +163,7 @@ impl std::fmt::Display for OpenAtError {
             Self::Decode(e) => write!(f, "decoding failed: {e}"),
             Self::OutputLimit { limit } => write!(f, "the resumed output would exceed {limit} bytes"),
             Self::Deflate(e) => write!(f, "{e}"),
+            Self::Malformed(what) => write!(f, "malformed map: {what}"),
         }
     }
 }
@@ -182,10 +186,14 @@ pub fn member_restart(map: &MemberMap, member: usize) -> Result<MemberRestart, O
         (_, OutputMapping::Direct) => stored(Layer::Stored, RestartGrain::AnyByte),
         (_, OutputMapping::CbcBlocks) => stored(Layer::StoredCbc, RestartGrain::Block16),
         // a later member of a 7zAES-over-Copy folder: blocks are the folder's
-        (_, OutputMapping::CbcSkip { skip }) => MemberRestart {
-            stream_start: m.folder.map_or(skip, |s| s.offset),
-            ..stored(Layer::StoredCbc, RestartGrain::Block16)
-        },
+        (_, OutputMapping::CbcSkip { skip }) => {
+            let stream_start = m.folder.map_or(skip, |s| s.offset);
+            // the stream starts on a folder block: the folder offset less the prefix is a multiple of 16
+            if stream_start.checked_sub(skip).is_none_or(|from| !from.is_multiple_of(16)) {
+                return Err(OpenAtError::Malformed("a CBC prefix that does not start on a folder block"));
+            }
+            MemberRestart { stream_start, ..stored(Layer::StoredCbc, RestartGrain::Block16) }
+        }
         (_, OutputMapping::Counter { .. }) => stored(Layer::StoredCounter, RestartGrain::AnyByte),
         (_, OutputMapping::Sequential { .. }) => stored(Layer::StoredSequential, RestartGrain::StartOnly),
         (MapMethod::Compressed { .. }, _) if map.format == MapFormat::Rar5 => MemberRestart {
@@ -427,8 +435,9 @@ pub fn open_at(map: &MemberMap, member: usize, offset: u64, options: &OpenAtOpti
     match restart.grain {
         RestartGrain::AnyByte | RestartGrain::Block16 => {
             let output = if restart.grain == RestartGrain::Block16 {
-                // the block start at or before the target, in the decoder stream's blocks; not before the member
-                let phase = restart.stream_start & 15;
+                // the block start at or before the target, in the member stream's blocks (the folder's for a 7z
+                // member: member_restart checked that the prefix puts them there); not before the member
+                let phase = m.mapping.cbc_skip().unwrap_or(0) & 15;
                 (offset.saturating_add(phase) & !15).saturating_sub(phase)
             } else {
                 offset

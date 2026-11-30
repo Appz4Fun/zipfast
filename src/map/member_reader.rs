@@ -303,6 +303,12 @@ pub(super) fn validate(member: &MapMember, mapping: OutputMapping, size: u64) ->
     if !cipher_fits {
         return Err(Malformed("cipher parameters do not match the output mapping"));
     }
+    // a 7z member's stream starts on a folder block: its folder offset less the prefix is a multiple of 16
+    if let (OutputMapping::CbcSkip { skip }, Some(slot)) = (mapping, member.folder)
+        && slot.offset.checked_sub(skip).is_none_or(|from| !from.is_multiple_of(16))
+    {
+        return Err(Malformed("a CBC prefix that does not start on a folder block"));
+    }
     let last = member.pieces.len().saturating_sub(1);
     if member.pieces.iter().take(last).any(|p| p.final_part) {
         return Err(Malformed("a piece before the last is marked final"));

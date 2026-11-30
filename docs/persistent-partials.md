@@ -474,7 +474,10 @@ birth must match), rehashes the known output and checks that the state records t
 checks and facts (`BindingMismatch(Member)` otherwise). `PartialFile::open` with the anchored state reopens it too.
 The member key is the binding, the member's ordinal and a digest of what the map says about it (container, name,
 sizes, checks, method, piece positions), so another archive's member of the same name is another member: creating
-it finds the existing output and fails with `AlreadyExists`. After a crash the member holds what was committed:
+it finds the existing output and fails with `AlreadyExists`. A later member of a 7zAES-over-Copy folder now maps
+to its own blocks (`OutputMapping::CbcSkip`), so its `packed_size` and pieces, and with them its key, differ from
+the maps made before zipfast mapped it: a `DirectPartial` persisted for such a member then is not found. No migration
+is needed, since such members could not be decoded before. After a crash the member holds what was committed:
 output an open group wrote is unknown again and must be written again. To resume a decoder, restore it from the
 partial's cursor (`FeedDecoder::restore(&map, index, options, &FeedSnapshot::from_bytes(&cursor)?)`), or create
 it anew when there is none. The restored decoder writes everything past its frontier again (known bytes are skipped),

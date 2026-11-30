@@ -304,6 +304,7 @@ The mapping depends on the folder:
 | Copy coders only, one packed stream | `Stored` | `Direct` | the member's own bytes: packed stream start + `offset`, `unpacked_size` long, stream offsets from 0 |
 | 7zAES and Copy coders only, one packed stream; the member at `offset` 0 | `Stored` | `CbcBlocks` | the folder's ciphertext from its start, `unpacked_size` rounded up to 16 bytes; block 0 decrypts with `CipherParams::SevenZipAes::iv` |
 | 7zAES and Copy, a later member (`offset` > 0) | `Stored` | `CbcSkip { skip }` | the folder's ciphertext from `from` to the end of the block holding the member's last byte, where `from` is the start of the block before the one holding `offset` (0 when `offset` < 32) and `skip` = `offset - from` (1 to 31); folder block 0 decrypts with the folder IV, any other with the block before it, which the pieces begin with |
+| 7zAES and Copy, a later member whose blocks run past the folder's packed stream (damage) | `Stored` | `None` | none; readers refuse it (`UnmappedCipher`), the members before it still map. The first member running past is `Malformed` |
 | anything else (LZMA, LZMA2, BCJ, PPMd, 7zAES over LZMA, ...) | `Coders` | `None` | none: use `map.folders[slot.index].packed` (stream offsets over the folder's packed streams); `solid` when `offset` is not 0 |
 
 Members mapped `None` carry no pieces and `packed_size: 0`, so a solid folder of many thousand members split over
