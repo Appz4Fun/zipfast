@@ -381,7 +381,13 @@ pub(super) fn build_zip_member(
     let encrypted = entry.flags & FLAG_ENCRYPTED != 0 || is_aes(entry);
     let method_id = entry.effective_method();
     let stored = method_id == 0;
-    let (cipher, mapping) = if !encrypted {
+    // A local header that names another method (AES's 99 included) or other encryption flags than the directory
+    // record: which bytes the data is cannot be told, so it maps to no output.
+    let local_agrees =
+        local.is_none_or(|l| l.method == entry.method && (l.flags ^ entry.flags) & (FLAG_ENCRYPTED | FLAG_STRONG) == 0);
+    let (cipher, mapping) = if !local_agrees {
+        (None, OutputMapping::None)
+    } else if !encrypted {
         (None, if stored { OutputMapping::Direct } else { OutputMapping::None })
     } else if entry.flags & FLAG_STRONG != 0 {
         (None, OutputMapping::None)

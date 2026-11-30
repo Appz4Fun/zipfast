@@ -358,6 +358,9 @@ pub enum Missing {
     /// Stored data: the member's held output is complete but fails the CRC32 the map has for it, so it is not
     /// written.
     HeldCrc,
+    /// Stored data: [`KnownBytes`] of this call disagree with the member's data as the held output and the map give
+    /// it (the data is not the output the map says it is). The stream's stored bytes are not written in this call.
+    KnownDisagree,
     /// AES-CBC: the ciphertext block before these blocks is unknown: the held output has a hole between the last
     /// checkpoint and here, or reaching here would exceed [`RebuildOptions::max_chain`]. Supply the volume bytes
     /// of the block before as [`KnownBytes`].
@@ -1160,9 +1163,10 @@ impl<'m> ContainerRebuilder<'m> {
         Some(ok)
     }
 
-    /// A [`KnownBytes`] conflict inside key-derived bytes (AES ciphertext, an authentication code) shows the key
-    /// gives other bytes than the volume's: likely a wrong password the format could not check. Every key-derived
-    /// byte of the streams holding them is withdrawn for this call.
+    /// A [`KnownBytes`] conflict inside bytes computed from the held output shows they are not the volume's: inside
+    /// key-derived bytes (AES ciphertext, an authentication code) likely a wrong password the format could not
+    /// check; inside stored data, data that is not the output the map says (a local header naming another method,
+    /// say). Every such byte of the streams holding them is withdrawn for this call.
     fn demote_key_conflicts(&self, out: &mut Out) {
         if out.conflicts.is_empty() {
             return;
@@ -1173,32 +1177,45 @@ impl<'m> ContainerRebuilder<'m> {
                 ByteState::Rebuilt(Rebuilt::Cbc | Rebuilt::CbcFinal { .. } | Rebuilt::Counter | Rebuilt::CounterAuth)
             )
         };
+        let plain = |s: &ByteState| matches!(s, ByteState::Rebuilt(Rebuilt::Plain));
         let mut conflicts = out.conflicts.clone();
         conflicts.sort_by_key(|c| c.start);
         let hit = |r: &Range<u64>| {
             let k = conflicts.partition_point(|c| c.end <= r.start);
             conflicts.get(k).is_some_and(|c| c.start < r.end)
         };
-        let mut bad: HashSet<usize> = HashSet::new();
-        for r in out.regions.iter().filter(|r| keyed(&r.state) && hit(&r.range)) {
-            let Some(m) = r.member else { continue };
-            // every member of the stream: one key encrypts it all
+        // the members of every stream a conflict hits, by kind
+        let stream_members = |m: usize| -> Vec<usize> {
             match self.streams.iter().find(|s| s.holds(m)) {
-                Some(s) => bad.extend(s.members.iter().map(|x| x.0)),
-                None => {
-                    bad.insert(m);
-                }
+                Some(s) => s.members.iter().map(|x| x.0).collect(),
+                None => vec![m],
+            }
+        };
+        let mut bad_keyed: HashSet<usize> = HashSet::new();
+        let mut bad_plain: HashSet<usize> = HashSet::new();
+        for r in out.regions.iter().filter(|r| hit(&r.range)) {
+            let Some(m) = r.member else { continue };
+            if keyed(&r.state) {
+                bad_keyed.extend(stream_members(m));
+            } else if plain(&r.state) {
+                bad_plain.extend(stream_members(m));
             }
         }
-        if bad.is_empty() {
+        if bad_keyed.is_empty() && bad_plain.is_empty() {
             return;
         }
         let start = out.range.start;
         for r in &mut out.regions {
-            if keyed(&r.state) && r.member.is_some_and(|m| bad.contains(&m)) {
-                out.bytes[(r.range.start - start) as usize..(r.range.end - start) as usize].fill(0);
-                r.state = ByteState::Missing(Missing::Key(KeyProblem::KnownDisagree));
-            }
+            let Some(m) = r.member else { continue };
+            let state = if keyed(&r.state) && bad_keyed.contains(&m) {
+                Missing::Key(KeyProblem::KnownDisagree)
+            } else if plain(&r.state) && bad_plain.contains(&m) {
+                Missing::KnownDisagree
+            } else {
+                continue;
+            };
+            out.bytes[(r.range.start - start) as usize..(r.range.end - start) as usize].fill(0);
+            r.state = ByteState::Missing(state);
         }
         out.regions = coalesce(std::mem::take(&mut out.regions));
     }
@@ -1724,9 +1741,11 @@ impl<'m> ContainerRebuilder<'m> {
             .iter()
             .filter_map(|c| CrcAffine::new(c, &p, out, &options.known).map(|a| (a, c.crc32)))
             .collect();
-        // a check over inferred bytes picks only as surely as they are right
-        let over_inferred = checks.iter().any(|(a, _)| a.inferred);
         let mut accept = options.accept.as_deref_mut();
+        // Article CRC32s alone pick a padding only as surely as the checks (a poster can fit one) and any inferred
+        // bytes they cover are right: inferred, unless the caller's own test decided. Wrong checks or inferred bytes
+        // can only make the checks refuse the real block before the test sees it, never pass another.
+        let over_inferred = accept.is_none();
         let searched = !checks.is_empty() || accept.is_some();
         // every padding is tried; the bytes rebuilt are those all passing candidates agree on
         let mut first: Option<[u8; 16]> = None;
@@ -2058,6 +2077,10 @@ impl Candidates {
             let (from, to) = ((a - range.start) as usize, (b - range.start) as usize);
             let (ga, gb) = ((a - g.at) as usize, (b - g.at) as usize);
             let k = doubt.partition_point(|d| d.end <= from);
+            if doubt.get(k).is_none_or(|d| d.start >= to) {
+                // no longer doubtful (an article CRC32 picked it in this call): its bytes take part as written
+                continue;
+            }
             let in_doubt = doubt.get(k).is_some_and(|d| d.start <= from && to <= d.end);
             if covered.last().is_some_and(|c| c.end > from) || !in_doubt || base[from..to] != g.cands[0][ga..gb] {
                 return None;
@@ -2897,8 +2920,6 @@ fn zero_bytes(n: u64) -> Gf2 {
 /// A check's CRC32 as `base ^ sum of contributions` of the final block's bytes in its range.
 struct CrcAffine {
     base: u32,
-    /// Inferred bytes (a RAR 5.0 tail, say) are among the other bytes: a pick is only as good as they are.
-    inferred: bool,
     /// Per block byte index and bit: its effect on the CRC, or all zero when the byte is outside the range.
     effect: [[u32; 8]; 16],
 }
@@ -2920,21 +2941,14 @@ impl CrcAffine {
         }
         // every other byte of the range must be rebuilt or inferred here, or known
         let mut bytes = vec![0u8; len as usize];
-        let mut inferred = false;
         for (k, slot) in bytes.iter_mut().enumerate() {
             let o = range.start + k as u64;
             if inside.iter().any(|&(_, at)| at == k as u64) {
                 continue;
             }
             let here = if check.volume == out.volume { out.rebuilt_byte(o) } else { None };
-            *slot = match here.or_else(|| known_byte(known, check.volume, o)) {
-                Some(b) => b,
-                None => {
-                    let b = if check.volume == out.volume { out.written_byte(o) } else { None }?;
-                    inferred = true;
-                    b
-                }
-            };
+            let written = || if check.volume == out.volume { out.written_byte(o) } else { None };
+            *slot = here.or_else(|| known_byte(known, check.volume, o)).or_else(written)?;
         }
         let base = crate::crc32::hash(&bytes);
         let mut effect = [[0u32; 8]; 16];
@@ -2946,7 +2960,7 @@ impl CrcAffine {
                 *slot = gf2_apply(&m, crc_table(1 << bit));
             }
         }
-        Some(Self { base, inferred, effect })
+        Some(Self { base, effect })
     }
 
     fn crc(&self, blk: &[u8; 16]) -> u32 {
@@ -2981,7 +2995,7 @@ mod tests {
                 *slot = gf2_apply(&m, crc_table(1 << bit));
             }
         }
-        let affine = CrcAffine { base, inferred: false, effect };
+        let affine = CrcAffine { base, effect };
         let blk: [u8; 16] = data[at..at + 16].try_into().unwrap();
         assert_eq!(affine.crc(&blk), crate::crc32::hash(&data));
         data[at + 5] ^= 0x41;

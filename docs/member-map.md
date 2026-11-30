@@ -94,7 +94,9 @@ declares, also behind `-hp`, which a decoder restarted inside the member needs; 
 For ZIP, `zip_local` is the local header's 26 fixed bytes as the walk read them (`ZipLocalHeader { version_needed,
 flags, method, mod_time, mod_date, crc32, packed_size, unpacked_size, name_len, extra_len }`, with `bytes()` giving
 the 30-byte header up to the name), None when the walk did not read it (the directory alone placed the member) and
-for other formats. Container rebuilds take the walked fields as certain and the directory's only as guesses.
+for other formats. Container rebuilds take the walked fields as certain and the directory's only as guesses. A ZIP member whose walked local
+header names another method or other encryption flags (bits 0 and 6) than its directory record has `mapping` `None`
+and no `cipher`: which bytes its data is cannot be told (the live walk refuses such a set).
 
 `MapPiece` is one part header: `volume`, `packed` (data bytes in that volume), `header` (the header's wire extent,
 including the IV and padding of an encrypted header, or a ZIP local header with its name and extra field; empty for

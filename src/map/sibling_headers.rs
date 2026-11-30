@@ -773,7 +773,7 @@ mod zip {
                 Some(ZipLayout::ByteSplit { volume_lens, local_starts }) => {
                     (Kind::ByteSplit, volume_lens, local_starts)
                 }
-                None if map.volumes <= 1 => (Kind::Single, &[], &[]),
+                // a layout the map does not know yet (a live walk before its end record): nothing is placed
                 None => return None,
             };
             Some(Self { kind, lens, local_starts })

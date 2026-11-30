@@ -2032,3 +2032,170 @@ fn a_live_zip_map_rebuilds_headers_as_the_directory_walk_does() {
         }
     }
 }
+
+/// One stored member as the directory has it (method 0, CRC32 and size of `output`), whose local header names
+/// `local_method` and `local_flags`, over data of the same length that is not `output`.
+fn disagreeing_zip(output: &[u8], data: &[u8], local_method: u16, local_flags: u16) -> Vec<u8> {
+    assert_eq!(output.len(), data.len());
+    let crc = crc32fast::hash(output);
+    let n = data.len() as u32;
+    let name = b"f.bin";
+    let mut out = b"PK\x03\x04".to_vec();
+    for f in [20u16, local_flags, local_method, 0x6000, 0x5821] {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in [crc, n, n] {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(data);
+    let cd_at = out.len() as u32;
+    let mut cd = b"PK\x01\x02".to_vec();
+    for f in [0x031eu16, 20, 0, 0, 0x6000, 0x5821] {
+        cd.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in [crc, n, n] {
+        cd.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in [name.len() as u16, 0, 0, 0, 0] {
+        cd.extend_from_slice(&f.to_le_bytes());
+    }
+    cd.extend_from_slice(&0x81a4_0000u32.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(name);
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(b"PK\x05\x06");
+    for f in [0u16, 0, 1, 1] {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_at.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn stored_data_under_a_local_header_naming_another_method_is_never_rebuilt() {
+    use zipfast::map::{ArticleBuffer, OutputMapping, ZipLiveMap, ZipLiveOptions};
+    let output = vec![b'A'; 64];
+    let data: Vec<u8> = (0..64u8).collect();
+    // the local header says Deflate; or it says encrypted; or it agrees with the directory (then the data is the
+    // output, here)
+    for (method, flags, agrees) in [(8u16, 0u16, false), (0, 1, false), (0, 0, true)] {
+        let body = if agrees { &output } else { &data };
+        let vol = disagreeing_zip(&output, body, method, flags);
+        let map = MemberMap::from_memory(&[vol.as_slice()], "x.zip", None).unwrap();
+        let m = &map.members[0];
+        assert_eq!(m.zip_local.map(|l| (l.method, l.flags)), Some((method, flags)));
+        let mut rb = ContainerRebuilder::new(&map, None);
+        let mut held = HeldMembers::new().with(0, &output, None);
+        let got = rb.rebuild(0, 0..vol.len() as u64, &mut held, &mut RebuildOptions::new()).unwrap();
+        tally(&got, &vol);
+        let plain: u64 = got
+            .regions
+            .iter()
+            .filter(|r| r.state == ByteState::Rebuilt(Rebuilt::Plain))
+            .map(|r| r.range.end - r.range.start)
+            .sum();
+        // the live walk refuses such a set; the directory walk's map maps its data to no output
+        let mut articles = ArticleBuffer::new(1 << 20);
+        articles.insert(0, 0, &vol).unwrap();
+        let mut live = ZipLiveMap::new(ZipLiveOptions::new());
+        live.set_volume_len(0, vol.len() as u64).unwrap();
+        let walked = live.advance(&mut articles);
+        if agrees {
+            assert_eq!(m.mapping, OutputMapping::Direct);
+            assert_eq!(plain, 64);
+            assert!(walked.is_ok());
+        } else {
+            assert_eq!(m.mapping, OutputMapping::None, "method {method} flags {flags}");
+            assert_eq!(plain, 0);
+            assert!(walked.is_err(), "method {method} flags {flags}: {walked:?}");
+        }
+    }
+}
+
+#[test]
+fn the_callers_test_runs_after_article_crcs_picked_in_the_same_call() {
+    let (vols, map, outs) = zip_set("zip-split", &["stored.z01", "stored.z02", "stored.zip"], None);
+    let vol = &vols[0];
+    let mut held = siblings(&map, &vols, 0);
+    held.push(directory_part(&map, &vols));
+    // the article CRC32s alone pick the guesses: inferred
+    let got = rebuild_checked(&map, &outs, vol, 0, sib_of(held.clone(), vol.len()), article_checks(vol, 0, 256));
+    let t = tally(&got, vol);
+    assert!(got.regions.iter().any(|r| crc_confirmed(&r.state).is_some()));
+    assert_eq!(t.doubtful, 0);
+    assert!(!got.complete() && got.complete_with_inferred());
+    // with the caller's test too, in the same call: everything rebuilt
+    let real = vol.clone();
+    let mut test = |c: &zipfast::map::Candidate<'_>| c.bytes == &real[c.range.start as usize..c.range.end as usize];
+    let mut rb = ContainerRebuilder::new(&map, None);
+    let mut options =
+        RebuildOptions::new().siblings(sib_of(held, vol.len())).checks(article_checks(vol, 0, 256)).confirm(&mut test);
+    let got = rb.rebuild(0, 0..vol.len() as u64, &mut held_of(&outs), &mut options).unwrap();
+    let t = tally(&got, vol);
+    assert_eq!((t.inferred, t.doubtful), (0, 0), "{t:?}");
+    assert!(got.complete());
+}
+
+/// A live map of the volumes given so far (their lengths known), with the walk where it stopped.
+fn live_map_so_far(vols: &[Vec<u8>]) -> MemberMap {
+    use zipfast::map::{ArticleBuffer, ZipLiveMap, ZipLiveOptions, ZipLiveWait};
+    let mut articles = ArticleBuffer::new(1 << 30);
+    let mut live = ZipLiveMap::new(ZipLiveOptions::new());
+    for (v, b) in vols.iter().enumerate() {
+        articles.insert(v as u32, 0, b).unwrap();
+        live.set_volume_len(v as u32, b.len() as u64).unwrap();
+    }
+    let status = live.advance(&mut articles).unwrap();
+    assert!(matches!(status.wait, ZipLiveWait::Bytes { .. }), "{status:?}");
+    live.map()
+}
+
+/// Every header byte (no member's) of a rebuild is missing.
+fn no_headers(got: &RebuiltRange) -> bool {
+    got.regions.iter().filter(|r| r.member.is_none()).all(|r| matches!(r.state, ByteState::Missing(_)))
+}
+
+#[test]
+fn a_live_map_mid_walk_rebuilds_headers_only_once_its_layout_is_known() {
+    // a byte split before its end record: no layout, so no headers (the data still is)
+    let names = ["bytesplit.zip.001", "bytesplit.zip.002", "bytesplit.zip.003", "bytesplit.zip.004"];
+    let vols = read_set("zip-bytesplit", &names);
+    let map = live_map_so_far(&vols[..2]);
+    assert_eq!(map.zip_layout, None);
+    let outs = outputs(&map, &vols, |_| None);
+    let got = rebuild(&map, None, &outs, &vols[0], 0, sib_of(siblings(&map, &vols[..2], 0), vols[0].len()));
+    tally(&got, &vols[0]);
+    assert!(no_headers(&got));
+    assert!(got.missing().any(|r| matches!(&r.state, ByteState::Missing(Missing::Header(HeaderGap::Refused(_))))));
+    // a single zip before its end record: the same
+    let single = read_set("zip-rename", &["plain.zip"]);
+    let cut = vec![single[0][..single[0].len() - 30].to_vec()];
+    let map = live_map_so_far(&cut);
+    assert_eq!(map.zip_layout, None);
+    // an Info-ZIP split read up to its last volume: spanned, from the signature the walk read
+    let vols = read_set("zip-split", &["stored.z01", "stored.z02", "stored.zip"]);
+    let map = live_map_so_far(&vols[..2]);
+    assert_eq!(map.zip_layout, Some(zipfast::map::ZipLayout::Spanned { marker: true }));
+    let outs = outputs(&map, &vols, |_| None);
+    // no directory held yet: nothing to place local headers by, and nothing wrong
+    let got = rebuild(&map, None, &outs, &vols[0], 0, sib_of(siblings(&map, &vols[..2], 0), vols[0].len()));
+    tally(&got, &vols[0]);
+    assert!(no_headers(&got));
+    // the directory held before the walk reached it: its records do not yet agree with what the map knows (the walk
+    // has not reconciled their attributes), so they are refused; once the walk is done they are used
+    let mut held = siblings(&map, &vols[..2], 0);
+    let full = live_map(&vols);
+    held.push(directory_part(&full, &vols));
+    let got = rebuild(&map, None, &outs, &vols[0], 0, sib_of(held.clone(), vols[0].len()));
+    tally(&got, &vols[0]);
+    assert!(matches!(state_at(&got, 8), ByteState::Missing(Missing::Header(HeaderGap::Refused(_)))));
+    let got = rebuild(&full, None, &outs, &vols[0], 0, sib_of(held, vols[0].len()));
+    tally(&got, &vols[0]);
+    assert_eq!(state_at(&got, 0), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Fixed)));
+    assert_eq!(state_at(&got, 8), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Map)));
+}

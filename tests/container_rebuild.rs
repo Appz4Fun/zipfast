@@ -274,7 +274,8 @@ fn aes_rar5_volumes_rebuild_byte_for_byte_with_the_final_block_from_a_crc() {
             let got = rb.rebuild(vi, 0..vol.len() as u64, &mut held, &mut options).unwrap();
             assert_eq!(assert_exact(&got, vol), d.end - d.start);
             let fin = got.regions.iter().find(|r| r.range.contains(&(d.end - 1))).unwrap();
-            assert_eq!(fin.state, ByteState::Rebuilt(Rebuilt::CbcFinal { pad: 2, searched: true }));
+            // a CRC32 alone picks it: inferred (a poster can fit an article CRC32)
+            assert_eq!(fin.state, ByteState::Inferred(Inferred::Crc { candidates: 65_536 }));
             assert!(got.conflicts.is_empty());
             // or a callback of the caller's
             let real: [u8; 16] = vol[d.end as usize - 16..d.end as usize].try_into().unwrap();
@@ -283,6 +284,8 @@ fn aes_rar5_volumes_rebuild_byte_for_byte_with_the_final_block_from_a_crc() {
             let got = rb.rebuild(vi, d.end - 40..d.end, &mut held, &mut options).unwrap();
             assert!(got.complete());
             assert_eq!(&got.bytes[..], &vol[d.end as usize - 40..d.end as usize]);
+            let fin = got.regions.iter().find(|r| r.range.contains(&(d.end - 1))).unwrap();
+            assert_eq!(fin.state, ByteState::Rebuilt(Rebuilt::CbcFinal { pad: 2, searched: true }));
         }
     }
 }
@@ -314,9 +317,9 @@ fn a_final_block_cut_by_an_article_boundary_needs_both_articles_crcs() {
     assert_exact(&got, vol);
     let block: Vec<&zipfast::map::Region> =
         got.regions.iter().filter(|r| r.range.start < d.end && r.range.end > d.end - 16).collect();
-    // the checked byte is certain; the other 15 are not
+    // the checked byte is decided (by a CRC32 alone: inferred); the other 15 are not
     assert_eq!(block[0].range, d.end - 16..d.end - 15);
-    assert!(matches!(block[0].state, ByteState::Rebuilt(Rebuilt::CbcFinal { .. })));
+    assert!(matches!(block[0].state, ByteState::Inferred(Inferred::Crc { .. })), "{:?}", block[0]);
     let ambiguous: u64 = block
         .iter()
         .filter(|r| matches!(r.state, ByteState::Missing(Missing::FinalPaddingAmbiguous { pad: 2, candidates }) if candidates > 1))
@@ -467,6 +470,28 @@ fn stored_data_whose_held_output_fails_its_crc_is_not_written() {
     let mut held = HeldMembers::new().with(0, &data, Some(std::iter::once(0..20_000).collect()));
     let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut RebuildOptions::default()).unwrap();
     assert_eq!(assert_exact(&got, &vols[0]), 20_000);
+}
+
+#[test]
+fn stored_data_that_known_bytes_contradict_is_withdrawn() {
+    let data = payload(50_000, 2);
+    let spec = FileSpec::new("f", &data);
+    let vols = volumes(&spec, 30_000);
+    let map = MemberMap::from_memory(&refs(&vols), "v.part1.rar", None).unwrap();
+    // held output that is not the member's (too little of it held for its CRC32 to show it)
+    let mut bad = data.clone();
+    bad[100] ^= 1;
+    let start = map.members[0].pieces[0].packed.start;
+    let mut rb = ContainerRebuilder::new(&map, None);
+    let mut held = HeldMembers::new().with(0, &bad, Some(std::iter::once(0..20_000).collect()));
+    let known = vec![KnownBytes { volume: 0, offset: start + 100, bytes: &vols[0][start as usize + 100..][..1] }];
+    let mut options = RebuildOptions::new().known(known);
+    let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut options).unwrap();
+    assert!(!got.conflicts.is_empty());
+    assert!(!got.regions.iter().any(|r| r.state == ByteState::Rebuilt(Rebuilt::Plain)));
+    let r = got.regions.iter().find(|r| r.state == ByteState::Missing(Missing::KnownDisagree)).unwrap();
+    assert_eq!(r.member, Some(0));
+    assert_eq!(assert_exact(&got, &vols[0]), 0);
 }
 
 #[test]

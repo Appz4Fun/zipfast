@@ -66,7 +66,7 @@ and returns the ranges it holds. Bytes outside them are holes. Offsets are the m
 
 | state | guarantee | what RustyGet does with it |
 |---|---|---|
-| `Rebuilt(_)` | The volume's bytes, by construction from the caller's inputs (below): held output through the map's layout, headers the map's walk read, bytes the format fixes where the walk found the structure, the set's own held bytes, or a range the caller's `confirm` test (par2 slice MD5) passed. Nothing in the archive's content (siblings, donors, quick open caches, the target volume's own layout, the author's choices) can make them wrong | Write them and count them present |
+| `Rebuilt(_)` | The volume's bytes, by construction from the caller's inputs (below): held output through the map's layout, headers the map's walk read, bytes the format fixes where the walk found the structure, the set's own held bytes, or a range the caller's `confirm` test (par2 slice MD5) passed. Within what the caller vouches for (below), what other volumes, donors, quick open caches or the target volume's own layout say does not make them wrong | Write them and count them present |
 | `Inferred(Header(Sibling \| Directory \| Head \| Tail \| Cached \| Fixed))` | Copied from what other headers say without this volume's bytes having been read: a RAR 4.x main, file or end header from a sibling volume's; a ZIP local signature, method or data descriptor from the central directory; a RAR 5.0 start, tail or cached file header from the volume's other end, a sibling or the author's quick open data; a spanning signature the layout implies but the walk did not read. Honest writers write them so; whoever wrote the archive can make them differ | Write them, but count them present only after par2 slice MD5 passes over them; fetch or repair otherwise |
 | `Inferred(Crc { candidates })` | A guess one article CRC32 picked among at most 16 choices. A wrong pick by chance has odds of at most 16 in 2^32; on purpose, the author or poster picks bytes to fit the public yEnc CRC32 | Likewise: write, then verify with par2 slice MD5 |
 | `Missing(Header(Doubtful(_)))` | A guess in `bytes`, unconfirmed: honest writers differ here | Write it only as a starting point for repair; never count it |
@@ -82,8 +82,16 @@ test that passes a call's range rebuilds its inferred and doubtful bytes (`Heade
 
 - **The map** was built from this set's genuine bytes (`Rebuilt(Header(Map))` and every placement trust its walk).
 - **The volume lengths** (`volume_len`, a byte split's lengths) are the real ones.
-- **The held output** is genuine. For stored data the rebuilder checks it where it can: a member whose held output is
-  complete and fails the CRC32 the map has for it is not written (`Missing::HeldCrc`).
+- **The held output** is genuine: the member's real output. For stored data the rebuilder checks it where it can: a
+  member whose held output is complete and fails the CRC32 the map has for it is not written (`Missing::HeldCrc`),
+  and one whose bytes `known` bytes contradict is withdrawn for the call (`Missing::KnownDisagree`). A stored member
+  whose stored data is not its declared output (it fails its own declared CRC32, while held output that passes it
+  is not what the volume holds) is outside the guarantee: its bytes are rebuilt from the output, not read. A ZIP
+  member whose walked local header names another method or other encryption flags than its directory record maps
+  to no output, so its data is never rebuilt.
+- **The checks and the accept test.** An article CRC32 (`checks`) picks a guess or a final block's padding only as
+  surely as it is right and a poster cannot fit it, so its picks are `Inferred(Crc)`. The caller's own tests
+  (`confirm`, `accept`) are taken as right: what they pass is `Rebuilt`.
 - **The password** is the right one. zipfast proves it only where the format allows: the RAR 5.0 check value, an
   `-mhe` or `-hp` header the walk decrypted, or the WinZip AES 2-byte verifier (weak: 1 in 65,536 wrong passwords
   pass). Elsewhere (7z without `-mhe`, RAR 4.x without `-hp`, RAR 5.0 without a check value) ciphertext from a wrong
@@ -101,7 +109,7 @@ password with `known` bytes, an article CRC or par2.
 |---|---|---|
 | plain stored: RAR 5.0, RAR 4.x, ZIP, a 7z Copy folder | `Plain`: data = output | the held output (`OutputMapping::Direct`) |
 | RAR 5.0 / RAR 4.x AES stored, 7zAES over Copy | `Cbc`: AES-CBC ciphertext of whole blocks | the held output and the key, derived from the password and `CipherParams`. The previous ciphertext block comes from the member's IV (RAR 5.0: the file header's; RAR 4.x: derived; 7z: the folder's), from the held output by encrypting forward from the nearest checkpoint, or from `known` bytes |
-| the last CBC block | `CbcFinal { pad, searched }` | 7z pads with zeros: always rebuilt. RAR pads with random bytes: found with `crypto::rebuild_final_block` when a `Crc32Check` or `accept` decides (up to 3 padding bytes). A check whose other bytes include inferred ones (a RAR 5.0 tail) makes the block `Inferred(Crc { candidates })` instead, with 2^(8 x pad) candidates |
+| the last CBC block | `CbcFinal { pad, searched }` | 7z pads with zeros: always rebuilt. RAR pads with random bytes: found with `crypto::rebuild_final_block` when `accept` decides (up to 3 padding bytes), or `Inferred(Crc { candidates })`, with 2^(8 x pad) candidates, when only `Crc32Check`s decide (a poster can fit an article CRC32; its other bytes may be inferred, a RAR 5.0 tail say) |
 | WinZip AES stored | `CounterPrefix`: salt and verifier | the map's `CipherParams::WinZipAes` |
 | | `Counter`: the output XOR the keystream (counter = block + 1, little-endian) | the key from the password |
 | | `CounterAuth`: the 10-byte HMAC-SHA1 code | only when the whole output is held |
@@ -120,6 +128,7 @@ though the map gives them no pieces. Each RAR member is its own stream; a volume
 | `Header(gap)` | Archive structure. `Encrypted` (RAR `-hp`: every header has a random IV), `NoSource` (no `headers` or `siblings`, or not the bytes this header needs), `NeedsData` (a RAR 4.x CRC over data not all rebuilt), `Refused(text)`, `NotCovered`, or `Doubtful(doubt)` (rebuilt but not certain; the guess is in `bytes`). `NotRar5` is deprecated: no rebuild reports it now that every mapped format's headers are rebuilt |
 | `NotHeld` | The output these bytes carry (`region.output`) is not held. For CBC that is the whole block |
 | `HeldCrc` | Stored data: the member's held output is complete but fails the map's CRC32 |
+| `KnownDisagree` | Stored data: `known` bytes contradict the member's data as the held output gives it; the stream's stored bytes are withdrawn for the call |
 | `Chain` | AES-CBC: the ciphertext block before is unknown, because the held output has a hole since the last checkpoint (or `max_chain` was hit). Pass the 16 volume bytes before the range as `known` (for example the end of the previous article) to restart the chain |
 | `FinalPadding { pad, searched }` | A RAR final block with `pad` random padding bytes. Either no check could decide (`searched: false`; a `Crc32Check` needs every other byte of its range rebuilt in the call or `known`), or no padding passed. More than 3 padding bytes are never searched (2^32 tries and more) |
 | `FinalPaddingAmbiguous { pad, candidates }` | Several paddings pass every check (a check that sees only a byte or two of the block). Bytes all passing candidates agree on are rebuilt; the others are this. Give the other article's CRC too |
@@ -203,7 +212,8 @@ A guess is never inferred into a certainty from what other headers show. A check
 - **The caller's own test** (`RebuildOptions::confirm`, a par2 slice MD5 when the call covers exactly a slice):
   `Rebuilt(Header(Confirmed))`. It is offered the call's range with each choice when they are 256 or fewer, else
   the likeliest alone. When exactly one passes, its guesses and every inferred byte of the call are rebuilt. It is
-  offered ranges with inferred bytes and no guess too.
+  offered ranges with inferred bytes and no guess too, and it runs after the article CRC32s in the same call: a
+  guess a CRC32 picked takes part as picked.
 
 What a CRC32 never picks:
 
@@ -279,13 +289,13 @@ its local header where the map has it (in a byte split the map keeps each header
 
 | bytes | rebuilt as | certain |
 |---|---|---|
-| local header | signature, then the record's version needed, flags, method, time, date, CRC32 and sizes, name length, the extra length the map's header extent leaves, the name, the extra field | The signature is `Rebuilt(Header(Fixed))`. When the map's walk read the local header (`MapMember::zip_local`), its 26 fixed bytes are those it read, `Rebuilt(Header(Map))` (`Refused` when its name and extra lengths do not fill the map's header extent), and only the name and extra field below are guesses. Otherwise the record's fields are only what an honest writer puts in the local header: the method is `Inferred(Header(Directory))`; the CRC32 and sizes are guesses (`LocalFields`, or `Descriptor` with flag 0x0008), which an article CRC32 can make `Inferred(Crc)` and the caller's test `Rebuilt`. Every other field is a guess until a check confirms it: the version needed, flags, time and date (`LocalFields`; a writer may write them otherwise in the local header); the name and its length (`LocalFields`: the map proves only the sum of the name and extra lengths); the sizes when a ZIP64 field fits the local extra field, the record's or saturated (`Zip64`: Python's zipfile writes version 4.5, saturated sizes and a 20-byte ZIP64 extra field (both sizes, 16 bytes of data) in the local header whatever the record says, while the record's ZIP64 field holds only the fields it saturates; extra lengths that agree may do so by chance), and the version needed, the record's or 4.5, when ZIP64 is involved; with a data descriptor (flag 0x0008) the CRC32 and sizes, zeros or the values (`Descriptor`); the extra field, the record's fields with a ZIP64 field appended or first where the local field is 20 bytes longer (`LocalExtra`), else unknown |
+| local header | signature, then the record's version needed, flags, method, time, date, CRC32 and sizes, name length, the extra length the map's header extent leaves, the name, the extra field | When the map's walk read the local header (`MapMember::zip_local`), its signature is `Rebuilt(Header(Fixed))` and its 26 fixed bytes are those it read, `Rebuilt(Header(Map))` (`Refused` when its name and extra lengths do not fill the map's header extent), and only the name and extra field below are guesses. Otherwise the record's fields are only what an honest writer puts in the local header: the signature and the method are `Inferred(Header(Directory))`; the CRC32 and sizes are guesses (`LocalFields`, or `Descriptor` with flag 0x0008), which an article CRC32 can make `Inferred(Crc)` and the caller's test `Rebuilt`. Every other field is a guess until a check confirms it: the version needed, flags, time and date (`LocalFields`; a writer may write them otherwise in the local header); the name and its length (`LocalFields`: the map proves only the sum of the name and extra lengths); the sizes when a ZIP64 field fits the local extra field, the record's or saturated (`Zip64`: Python's zipfile writes version 4.5, saturated sizes and a 20-byte ZIP64 extra field (both sizes, 16 bytes of data) in the local header whatever the record says, while the record's ZIP64 field holds only the fields it saturates; extra lengths that agree may do so by chance), and the version needed, the record's or 4.5, when ZIP64 is involved; with a data descriptor (flag 0x0008) the CRC32 and sizes, zeros or the values (`Descriptor`); the extra field, the record's fields with a ZIP64 field appended or first where the local field is 20 bytes longer (`LocalExtra`), else unknown |
 | data descriptor | its signature (optional), CRC32 and sizes from the record | `Inferred(Header(Directory))` when the next structure leaves exactly 12, 16, 20 or 24 bytes, which pin the signature and the size width; a guess otherwise (`DescriptorLayout`). The next structures are the local headers and the directory where the map and the directory place them; in a byte split they are in the joined archive's offsets, so a descriptor cut by a volume boundary is placed too. A volume's end counts only in a spanned set, with `volume_len`, when the map places a local header or the directory at the next disk's start |
 | spanning signature | `PK\x07\x08` at the start of a spanned set's first disk (APPNOTE 8.5.4) | when the set has more than one disk and the first local header starts at offset 4; never in a byte split or a single file. `Rebuilt(Fixed)` when the walk read it (`ZipLayout::Spanned { marker: true }`), else `Inferred(Fixed)` |
 
 A live map (`ZipLiveMap::map`) gives the same layout and walked local headers as the directory walk once its walk
 is done: a spanned set from the spanning signature, else from the end record (a byte split says disk 0 throughout,
-with each member's local header offset); before the end record is read, a set without the signature has no
+with each member's local header offset); before the end record is read, a set without the signature (one file included) has no
 layout and no headers are rebuilt.
 
 A local header cut by a byte split's volume boundary is rebuilt in both volumes: its start is the map's archive
