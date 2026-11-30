@@ -77,6 +77,8 @@ fn folder_output(map: &MemberMap) -> Vec<u8> {
         unix_modes: Default::default(),
         backslashes: Default::default(),
         hard_link_targets: Default::default(),
+        rar4_raw_names: false,
+        folder_times: Default::default(),
     };
     let summary = zipfast::extract::run_with_password(&dir().join(NAMES[0]), &options, Some(PASSWORD), |_| {}).unwrap();
     assert!(summary.errors.is_empty(), "{:?}", summary.errors);

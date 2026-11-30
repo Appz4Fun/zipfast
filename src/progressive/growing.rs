@@ -601,6 +601,8 @@ impl RangeSource for GrowingFileSource {
 ///     unix_modes: Default::default(),
 ///     backslashes: Default::default(),
 ///     hard_link_targets: Default::default(),
+///     rar4_raw_names: false,
+///     folder_times: Default::default(),
 /// };
 /// let options = ProgressiveOptions::new(extract, volumes.first_name().to_owned());
 /// let mut session = ProgressiveSession::new(Box::new(volumes), options)?;
