@@ -730,3 +730,110 @@ fn a_lone_z01_is_refused_on_the_checked_route() {
         assert!(s.errors.iter().any(|e| e.contains("lone.zip")), "{:?}", s.errors);
     }
 }
+
+/// An Info-ZIP split whose `.z02` held only a streamed member's 16-byte data descriptor, and is missing: `.z01` has
+/// the spanning signature, a.txt's local header (flag 0x0008, Deflate) and all its data; the `.zip` has b.txt, the
+/// central directory (with a.txt's CRC and sizes) and the end record. a.txt is whole: 7-Zip 26.06 reports the
+/// missing volume as an open error and extracts both members, in 7z mode and with salvage alone, and a selected read
+/// of a.txt agrees with the run.
+#[test]
+fn a_missing_volume_holding_only_a_data_descriptor_leaves_its_member_whole() {
+    use std::io::Write;
+    use zipfast::extract::{Cancellation, DamagedInput, SelectOptions, SelectedEntry, UnverifiedOutput};
+    let a: Vec<u8> = b"a streamed member whose descriptor is lost\n".repeat(18);
+    let b = b"the member in the .zip\n".to_vec();
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(&a).unwrap();
+    let a_packed = encoder.finish().unwrap();
+    let (a_crc, b_crc) = (zipfast::crc32::hash(&a), zipfast::crc32::hash(&b));
+    let local = |flags: u16, method: u16, crc: u32, packed: usize, size: usize, name: &str| {
+        let mut h = b"PK\x03\x04".to_vec();
+        h.extend_from_slice(&20u16.to_le_bytes());
+        h.extend_from_slice(&flags.to_le_bytes());
+        h.extend_from_slice(&method.to_le_bytes());
+        h.extend_from_slice(&[0; 4]); // time, date
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.extend_from_slice(&(packed as u32).to_le_bytes());
+        h.extend_from_slice(&(size as u32).to_le_bytes());
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(name.as_bytes());
+        h
+    };
+    let central = |flags: u16, method: u16, crc: u32, packed: usize, size: usize, disk: u16, at: u32, name: &str| {
+        let mut h = b"PK\x01\x02".to_vec();
+        h.extend_from_slice(&20u16.to_le_bytes()); // made by
+        h.extend_from_slice(&20u16.to_le_bytes()); // needed
+        h.extend_from_slice(&flags.to_le_bytes());
+        h.extend_from_slice(&method.to_le_bytes());
+        h.extend_from_slice(&[0; 4]); // time, date
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.extend_from_slice(&(packed as u32).to_le_bytes());
+        h.extend_from_slice(&(size as u32).to_le_bytes());
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&[0; 4]); // extra, comment lengths
+        h.extend_from_slice(&disk.to_le_bytes());
+        h.extend_from_slice(&[0; 6]); // internal, external attributes
+        h.extend_from_slice(&at.to_le_bytes());
+        h.extend_from_slice(name.as_bytes());
+        h
+    };
+    // s.z01: the spanning signature, then a.txt's local header and data
+    let mut z01 = b"PK\x07\x08".to_vec();
+    z01.extend(local(0x0008, 8, 0, 0, 0, "a.txt"));
+    z01.extend_from_slice(&a_packed);
+    // s.z02: a.txt's data descriptor alone
+    let mut z02 = b"PK\x07\x08".to_vec();
+    z02.extend_from_slice(&a_crc.to_le_bytes());
+    z02.extend_from_slice(&(a_packed.len() as u32).to_le_bytes());
+    z02.extend_from_slice(&(a.len() as u32).to_le_bytes());
+    // s.zip: b.txt, the central directory, the end record
+    let mut zip = local(0, 0, b_crc, b.len(), b.len(), "b.txt");
+    zip.extend_from_slice(&b);
+    let cd_at = zip.len();
+    zip.extend(central(0x0008, 8, a_crc, a_packed.len(), a.len(), 0, 4, "a.txt"));
+    zip.extend(central(0, 0, b_crc, b.len(), b.len(), 2, 0, "b.txt"));
+    let cd_len = zip.len() - cd_at;
+    zip.extend_from_slice(b"PK\x05\x06");
+    zip.extend_from_slice(&2u16.to_le_bytes()); // this disk
+    zip.extend_from_slice(&2u16.to_le_bytes()); // the directory's disk
+    zip.extend_from_slice(&2u16.to_le_bytes()); // entries here
+    zip.extend_from_slice(&2u16.to_le_bytes()); // entries in all
+    zip.extend_from_slice(&(cd_len as u32).to_le_bytes());
+    zip.extend_from_slice(&(cd_at as u32).to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    let dir = tempfile::tempdir().unwrap();
+    let archive = write_set(dir.path(), "s", &[z01, z02, zip]);
+    fs::remove_file(dir.path().join("s.z02")).unwrap();
+    for (mode, seven_zip) in [("7z", true), ("salvage", false)] {
+        let out = dir.path().join(mode);
+        let damaged_input = if seven_zip { DamagedInput::SevenZip } else { DamagedInput::default() };
+        let unverified_output = if seven_zip { UnverifiedOutput::Emit } else { UnverifiedOutput::default() };
+        let opts = Options {
+            keep_broken: seven_zip,
+            damaged_input,
+            unverified_output,
+            salvage_truncated_zip: true,
+            seven_zip_strict: seven_zip,
+            ..options(&out, Mode::Extract)
+        };
+        let s = extract::run(&archive, &opts, |_| {}).unwrap();
+        assert_eq!(s.files, 2, "{mode}: {:?}", s.errors);
+        assert!(s.errors.iter().all(|e| !e.contains("a.txt") && !e.contains("b.txt")), "{mode}: {:?}", s.errors);
+        assert_eq!(
+            (fs::read(out.join("a.txt")).unwrap(), fs::read(out.join("b.txt")).unwrap()),
+            (a.clone(), b.clone())
+        );
+        // a selected read of a.txt agrees with the run
+        let select = SelectOptions::new().damaged_input(damaged_input).unverified_output(unverified_output);
+        let mut read = Vec::new();
+        SelectedEntry::open_cancelable_with_options(&archive, 0, None, u64::MAX, Cancellation::default(), select)
+            .unwrap()
+            .read(None, |chunk| {
+                read.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert_eq!(read, a, "{mode}");
+    }
+}

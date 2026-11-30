@@ -469,6 +469,19 @@ impl Archive {
     /// piece is missing), or the end of one file cut short (it is truncated): the cut is the cause, not the entry.
     /// The payload starts past the local header, its name and its extra field.
     fn gap_crossed(&mut self, e: &ZipEntry) -> Option<Error> {
+        self.gap_crossed_by(e, true)
+    }
+
+    /// [`Self::gap_crossed`] after a read of `e` that checked out: its data descriptor counts only when nothing else
+    /// gave its CRC and sizes (the last member of a local walk with no directory). A whole member whose descriptor
+    /// alone is lost, with a central directory stating its CRC and sizes, is whole, as 7-Zip extracts it. `last`:
+    /// `e` is the archive's last entry.
+    fn gap_crossed_after_read(&mut self, e: &ZipEntry, last: bool) -> Option<Error> {
+        let descriptor_only_source = self.last_size_unknown && last;
+        self.gap_crossed_by(e, descriptor_only_source)
+    }
+
+    fn gap_crossed_by(&mut self, e: &ZipEntry, with_descriptor: bool) -> Option<Error> {
         let cause = match &self.missing {
             Some(missing) => Error::MissingVolume(missing.clone()),
             None if self.truncated => Error::Truncated,
@@ -477,7 +490,7 @@ impl Archive {
         let crosses = data_at(&mut self.file, self.len, &e.read_description()).map_or(true, |start| {
             // a streamed member also needs its descriptor: 16 bytes, 24 with ZIP64 sizes
             let zip64 = e.packed >= u64::from(u32::MAX) || e.size >= u64::from(u32::MAX);
-            let descriptor = match (e.flags & 0x08 != 0, zip64) {
+            let descriptor = match (with_descriptor && e.flags & 0x08 != 0, zip64) {
                 (false, _) => 0,
                 (true, false) => 16,
                 (true, true) => 24,
@@ -656,7 +669,7 @@ impl Archive {
             // them, happen to match its CRC) is not whole: it fails as cut, as one that doesn't check out does
             Ok(()) => {
                 let e = self.entries[index].clone();
-                self.gap_crossed(&e).map_or(Ok(()), Err)
+                self.gap_crossed_after_read(&e, index + 1 == self.entries.len()).map_or(Ok(()), Err)
             }
             read => read,
         }
@@ -1832,7 +1845,7 @@ fn run_archive(
             // a member the cut reaches that still checks out (a stored streamed member whose bytes, or lack of them,
             // happen to match its CRC) is not whole: it fails at the gap, as one that doesn't check out does
             let read = match read {
-                Ok(()) => archive.gap_crossed(e).map_or(Ok(()), Err),
+                Ok(()) => archive.gap_crossed_after_read(e, ordinal + 1 == entries.len()).map_or(Ok(()), Err),
                 read => read,
             };
             match read {
