@@ -100,7 +100,7 @@ fn rar5_plain_crc_counts_the_other_files() {
     assert!(map.member_check(2, Some("pw")).unwrap().matches(crc32fast::hash(b)));
     let by_size = map.member_check_by_size(b.len() as u64, None).unwrap();
     assert_eq!(by_size.recorded_crc32(), Some(crc32fast::hash(b)));
-    assert_eq!(map.member_check(1, None).unwrap_err(), MemberCheckError::NoCrc32);
+    assert_eq!(map.member_check(1, None).unwrap_err(), MemberCheckError::NoChecksum);
     assert_eq!(map.member_check(9, None).unwrap_err(), MemberCheckError::NoSuchMember);
     assert_eq!(map.member_check_by_size(12345, None).unwrap_err(), MemberCheckError::NoSuchMember);
 }
@@ -293,4 +293,40 @@ fn an_unkeyed_encrypted_member_records_plain_blake2sp() {
     let check = map.member_check(0, None).unwrap();
     assert!(!check.keyed());
     assert!(check.matches_blake2sp(&blake(&data)));
+}
+
+#[test]
+fn a_split_member_takes_its_whole_output_blake2sp_and_keying_from_the_final_part() {
+    // two volumes; part 1 records only its own packed BLAKE2sp and no hash-key flag, the final part records the
+    // keyed BLAKE2sp of the whole output, as rar writes a -p -htb member split over volumes
+    let pw = "split";
+    let whole: Vec<u8> = (0..64u8).collect();
+    let (one, two) = whole.split_at(32);
+    let key = hash_key(pw);
+    let mut extra1 = encryption_record(false);
+    extra1.extend(blake_record(blake(one)));
+    let spec1 = FileSpec { no_crc: true, extra: extra1, size: Some(64), ..FileSpec::new("f", one) };
+    let mut extra2 = encryption_record(true);
+    extra2.extend(blake_record(zipfast::crypto::rar5_tweak_blake2sp(&blake(&whole), &key)));
+    let spec2 = FileSpec { no_crc: true, extra: extra2, size: Some(64), ..FileSpec::new("f", two) };
+    let mut v1 = SIG.to_vec();
+    v1.extend(main_block(true, None));
+    v1.extend(file_block(&spec1, one, 0, false, true));
+    v1.extend(end_block(true));
+    let mut v2 = SIG.to_vec();
+    v2.extend(main_block(true, Some(1)));
+    v2.extend(file_block(&spec2, two, 0, true, false));
+    v2.extend(end_block(false));
+
+    let map = MemberMap::from_memory(&[&v1, &v2], "x.part1.rar", None).unwrap();
+    let check = map.member_check(0, Some(pw)).unwrap();
+    assert!(check.keyed(), "the final part's hash-key flag decides");
+    assert_ne!(check.recorded_blake2sp(), Some(blake(one)), "never part 1's packed hash");
+    assert!(check.matches_blake2sp(&blake(&whole)));
+    assert!(check.verify(None, Some(&blake(&whole))));
+    assert!(!check.matches_blake2sp(&blake(one)));
+
+    // without the final volume the member's final checks are not mapped
+    let first = MemberMap::from_memory(&[&v1], "x.part1.rar", None).unwrap();
+    assert_eq!(first.member_check(0, Some(pw)).unwrap_err(), MemberCheckError::Incomplete);
 }

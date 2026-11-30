@@ -118,8 +118,11 @@ pub enum MemberCheckError {
     /// The member's final checks are not in the map yet (its final piece was not mapped).
     Incomplete,
     /// The member records no checksum of its output: neither a CRC32 nor a BLAKE2sp (a 7z member in a folder of
-    /// several without its own digest, a directory). A BLAKE2sp-only RAR 5.0 member has a check.
-    NoCrc32,
+    /// several without its own digest, a directory). A BLAKE2sp-only RAR 5.0 member has a check. (Formerly
+    /// `NoCrc32`, which a BLAKE2sp-only member also gave; renamed so that code treating it as "unverifiable" is
+    /// revisited, since such a member's check must be verified with [`MemberCheck::verify`] or
+    /// [`MemberCheck::matches_blake2sp`].)
+    NoChecksum,
     /// The recorded checksums are keyed with the password and none was given.
     PasswordRequired,
     /// The password does not open the member: its encryption record's password check value does not match, or its
@@ -134,7 +137,7 @@ impl std::fmt::Display for MemberCheckError {
         f.write_str(match self {
             Self::NoSuchMember => "no such member",
             Self::Incomplete => "the member's final checks are not mapped",
-            Self::NoCrc32 => "the member records no checksum of its output",
+            Self::NoChecksum => "the member records no checksum of its output",
             Self::PasswordRequired => "the member's checksums are keyed with a password and none was given",
             Self::WrongPassword => "the password does not open the member",
             Self::KeyUnavailable => "the member's checksums are keyed but its encryption parameters are not recorded",
@@ -152,7 +155,7 @@ impl MemberMap {
     pub fn member_check(&self, index: usize, password: Option<&str>) -> Result<MemberCheck, MemberCheckError> {
         let member = self.members.get(index).ok_or(MemberCheckError::NoSuchMember)?;
         if member.is_dir {
-            return Err(MemberCheckError::NoCrc32);
+            return Err(MemberCheckError::NoChecksum);
         }
         let folder_crc = || {
             member
@@ -166,14 +169,14 @@ impl MemberMap {
                 // a folder's CRC32 is never keyed: it stands in only for an unkeyed member
                 let crc32 = c.crc32.or_else(|| if c.keyed { None } else { folder_crc() });
                 if crc32.is_none() && c.blake2sp.is_none() {
-                    return Err(MemberCheckError::NoCrc32);
+                    return Err(MemberCheckError::NoChecksum);
                 }
                 (crc32, c.blake2sp, c.keyed)
             }
             None => match folder_crc() {
                 Some(crc) => (Some(crc), None, false),
                 None if !member.complete => return Err(MemberCheckError::Incomplete),
-                None => return Err(MemberCheckError::NoCrc32),
+                None => return Err(MemberCheckError::NoChecksum),
             },
         };
         let hash_key = if keyed { Some(hash_key(member, password)?) } else { None };

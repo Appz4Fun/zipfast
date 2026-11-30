@@ -149,8 +149,9 @@ another copy's bytes, say).
 - `MemberCheckError`:
   - `NoSuchMember`: no member at that index, or no file of that size.
   - `Incomplete`: the member's final piece is not mapped yet.
-  - `NoCrc32`: the member records no checksum at all, neither CRC32 nor BLAKE2sp (a directory, or a 7z member in a
-    folder of several without its own digest). A BLAKE2sp-only RAR 5.0 member has a check.
+  - `NoChecksum`: the member records no checksum at all, neither CRC32 nor BLAKE2sp (a directory, or a 7z member in a
+    folder of several without its own digest). A BLAKE2sp-only RAR 5.0 member has a check. Renamed from `NoCrc32`,
+    which such a member used to give.
   - `PasswordRequired`: the check is keyed and no password was given.
   - `WrongPassword`: the password check value does not match, or the iteration count is past the format's limit.
   - `KeyUnavailable`: the check is keyed but no RAR 5.0 parameters are recorded.
