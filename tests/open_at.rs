@@ -121,11 +121,13 @@ fn seven_zip_copy_zip_and_aes_members_open_from_the_map() {
         let refs: Vec<&[u8]> = vols.iter().map(Vec::as_slice).collect();
         let map = MemberMap::from_memory(&refs, &names[0], None).unwrap();
         if set == "crypt" {
-            // ZipCrypto decrypts only from the entry's start
+            // ZipCrypto restarts from the plaintext before the target (tests/zip_crypto_restart.rs)
             let i = map.members.iter().position(|m| m.encrypted).unwrap();
-            assert_eq!(member_restart(&map, i).unwrap().layer, Layer::StoredSequential);
-            let r = open_at(&map, i, 10, &OpenAtOptions::default());
-            assert!(matches!(r, Err(OpenAtError::StartOnly(Layer::StoredSequential))));
+            let r = member_restart(&map, i).unwrap();
+            assert_eq!((r.layer, r.grain), (Layer::StoredSequential, RestartGrain::KnownPlaintext));
+            let plan = open_at(&map, i, 10, &OpenAtOptions::default()).unwrap();
+            assert!(matches!(plan.start, Start::ZipCrypto { ref donor } if *donor == (0..10)));
+            assert_eq!(plan.fetch_from, 22);
         } else {
             assert!(stored_members_open_exactly(&map) > 0, "{set}");
         }

@@ -1799,6 +1799,14 @@ impl ZipCrypto {
         }
     }
 
+    /// Moves the keys over `plain`, plaintext the cipher would have produced (or encrypted) next, without the
+    /// ciphertext: the keys after a byte depend only on the keys before it and the plaintext byte.
+    pub(crate) fn absorb(&mut self, plain: &[u8]) {
+        for &byte in plain {
+            crypto_update(&mut self.0, byte);
+        }
+    }
+
     pub(crate) fn encrypt(&mut self, data: &mut [u8]) {
         for byte in data {
             let plaintext = *byte;
