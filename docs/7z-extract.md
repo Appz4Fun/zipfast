@@ -42,6 +42,9 @@ Overwrite choices are made by `extract::check_target`, the function every whole-
 Selected single-entry reads (`SelectedEntry::open*`) refuse 7z with `Unsupported`. Progressive and persistent-partial
 sessions read RAR only and refuse a 7z archive as before.
 
+The signature header and the next header can be read and checked on their own, without a map: see
+[7z start and end headers](7z-headers.md).
+
 ## Printing members (`7z x -so`)
 
 `sevenzip::print_selected(first, password, select, output, cancel, limits)` writes the data of the members `select`

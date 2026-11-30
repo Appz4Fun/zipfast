@@ -28,6 +28,7 @@
 mod bcj;
 mod bcj2;
 mod coders;
+pub mod header;
 mod lzma2_par;
 mod run;
 mod source;
