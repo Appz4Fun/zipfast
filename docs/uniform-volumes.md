@@ -87,6 +87,47 @@ Where the format allows, the lengths are checked:
 - `SplitKind::Bare`: there is no record, so `confirmed` is false. Check the lengths another way. On Usenet, every yEnc
   part of a volume carries the volume's length.
 
+## Byte splits without the last volume
+
+`derive_split_from_first(&SplitFromFirst { first, count, sizes, first_held_len }) -> Result<SplitLayout,
+DeriveRefusal>` gives the same layout when the last volume is lost. RustyGet soak r0047: the donor copy had lost its
+last volume, so mapping it read about 17.4 MB to lend 1.8 MB. It works from:
+
+- `first`: `FirstVolume::SevenZip { head }`, the first volume's first bytes (at least the 32-byte start header), or
+  `FirstVolume::Bare` for a split whose first volume says nothing about the whole (`split -b`, or a split ZIP, whose
+  volume count is in the last volume's end record);
+- `count` and `sizes`: the volume count and each volume's decoded length, by index, as the caller vouches for them
+  (an NZB's file list, every size the yEnc `size=` of that volume), `None` where a size is not known;
+- `first_held_len`: the first volume's length as held, when the whole volume was fetched.
+
+`SplitLayout { volume_len, count, last_len, confirmed }` holds no per-volume list. `volume(i)`, `middles()`,
+`last_start()`, `total()` and `locate(offset)` answer from it, and `to_uniform_split()` gives the `UniformSplit` that
+`derive_uniform_split` would (one range per volume, `count` of them) when the last length is known.
+
+The layout is taken only when what is given proves it. Otherwise the call returns one of:
+
+- `DeriveRefusal::SplitUnknown(why)`: nothing contradicts the rule, but something it needs is missing. Volume 0's
+  size, a middle volume's size, or a 7z head shorter than the 32-byte start header. Read more, or read the last volume
+  and use `derive_uniform_split`.
+- `DeriveRefusal::SplitMismatch(why)`: the inputs contradict each other or the rule:
+  - `sizes` not exactly `count` entries;
+  - volume 0 empty, or not the length held (`first_held_len`, or a 7z `head` longer than it);
+  - a middle volume of another length than volume 0;
+  - a last size of zero or longer than volume 0;
+  - a sum that overflows `u64`;
+  - an invalid 7z start header, or an archive length that leaves the last volume empty, longer than the first, or of
+    another length than the size given for it.
+- `DeriveRefusal::TooFewVolumes`: a `count` under two.
+
+For a split 7z, the last volume's length is the start header's archive length less the other volumes, and `confirmed`
+is true. For a bare split, it is the size given for it, or `None` when that is not known. The middle volumes and the
+last one's start are still proved by the sizes. Nothing is checked against data: fetched bytes still need their own
+check (yEnc CRCs, par2).
+
+Tests: `tests/uniform_volumes.rs` splits the committed 7z fixtures with no last volume. It checks each unknown and
+mismatch case and adversarial counts and sizes (no panic, no allocation per volume), and that the layout agrees with
+`derive_uniform_split` wherever both apply.
+
 ## A last RAR 5.0 volume's length
 
 `rar5_last_volume_len(data_offset, last_packed, sibling_tail) -> LastVolumeLen { framed, bare }` gives the lengths a

@@ -26,7 +26,8 @@
 //! A [`VolumeMap`] lists the headers of one RAR volume read on its own, at any position in its set and possibly cut
 //! short ([`MemberMap::from_volume`], [`VolumeMapBuilder`]). [`MemberMap::from_volume_head`] takes a volume's first
 //! bytes only when they hold every part header it has, and [`derive_uniform_rar`] / [`derive_uniform_split`] give
-//! the layout of a set's middle volumes without reading them (`docs/uniform-volumes.md`).
+//! the layout of a set's middle volumes without reading them, [`derive_split_from_first`] a split's without its last
+//! volume either (`docs/uniform-volumes.md`).
 //!
 //! [`last_volume_identity`] reads a set's identity from its last volume alone, from its first and last bytes: the
 //! members that end there with their final sizes and checks, the volume's place in its set and the end record.
@@ -64,8 +65,9 @@ pub(crate) mod zip_split;
 
 pub use check::{MemberCheck, MemberCheckError};
 pub use derive::{
-    DeriveRefusal, DerivedVolume, LastVolumeFit, LastVolumeLen, RAR5_END_HEADER_LEN, SplitKind, UniformRarSet,
-    UniformSplit, derive_uniform_rar, derive_uniform_split, rar5_last_volume_len, seven_zip_archive_len,
+    DeriveRefusal, DerivedVolume, FirstVolume, LastVolumeFit, LastVolumeLen, RAR5_END_HEADER_LEN, SplitFromFirst,
+    SplitKind, SplitLayout, UniformRarSet, UniformSplit, derive_split_from_first, derive_uniform_rar,
+    derive_uniform_split, rar5_last_volume_len, seven_zip_archive_len,
 };
 pub use feed::{
     ArticleBuffer, BufferFull, FeedDecoder, FeedError, FeedOptions, FeedSink, FeedSnapshot, FeedStats, FeedStatus,
