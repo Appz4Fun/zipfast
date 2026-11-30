@@ -22,7 +22,9 @@
 //! and 7-Zip output. A plan is a list of [`Fill`]s: bytes at a volume offset with the state they get. Fills whose
 //! bytes hold a CRC over volume data ([`CrcNeed`]) are completed by the rebuilder, which can rebuild that data.
 
-use super::rebuild::{ByteState, HeaderDoubt, HeaderGap, HeaderSource, KnownBytes, Missing, Rebuilt, SiblingDoubt};
+use super::rebuild::{
+    ByteState, HeaderDoubt, HeaderGap, HeaderSource, Inferred, KnownBytes, Missing, Rebuilt, SiblingDoubt,
+};
 use super::{MapFormat, MemberMap};
 use crate::sevenzip::header::{
     HeaderError, NextHeaderKind, START_HEADER_LEN, verify_next_header, verify_next_header_with_password, volume_spans,
@@ -198,6 +200,11 @@ impl Plan {
 
 fn rebuilt(source: HeaderSource) -> ByteState {
     ByteState::Rebuilt(Rebuilt::Header(source))
+}
+
+/// Bytes copied from what other headers say: right unless their author made them differ.
+fn inferred(source: HeaderSource) -> ByteState {
+    ByteState::Inferred(Inferred::Header(source))
 }
 
 fn doubtful(doubt: SiblingDoubt) -> ByteState {
@@ -450,10 +457,15 @@ mod rar4 {
                 Some(h) if h < main_end => {
                     plan.refusals.push(format!("main header: the sibling's runs past the first file header at {h}"));
                 }
-                Some(h) if h == main_end => {
-                    let state = doubt.map_or_else(|| rebuilt(HeaderSource::Sibling), doubtful);
-                    plan.fill(0, bytes, state);
-                }
+                Some(h) if h == main_end => match doubt {
+                    Some(d) => plan.fill(0, bytes, doubtful(d)),
+                    None => {
+                        // the signature is the format's; the main header the siblings'
+                        let main = bytes.split_off(SIGNATURE.len());
+                        plan.fill(0, bytes, rebuilt(HeaderSource::Fixed));
+                        plan.fill(SIGNATURE.len() as u64, main, inferred(HeaderSource::Sibling));
+                    }
+                },
                 // Something lies between the main header and the first file header (a comment, an SFX module before
                 // the signature): the layout is not the sibling's.
                 _ => plan.fill(0, bytes, doubtful(SiblingDoubt::Layout)),
@@ -592,7 +604,7 @@ mod rar4 {
             None if recorded.is_none() => Some(SiblingDoubt::Layout),
             _ => more_doubt.or(assumed.then_some(SiblingDoubt::Layout)),
         };
-        let state = doubt.map_or_else(|| rebuilt(HeaderSource::Sibling), doubtful);
+        let state = doubt.map_or_else(|| inferred(HeaderSource::Sibling), doubtful);
         let cands = vec![bytes.clone()];
         plan.fills.push(Fill { at: end, bytes, state, crc: patch, form: Form::One, cands, crc_use: CrcUse::Yes });
         plan
@@ -688,7 +700,7 @@ mod rar4 {
         };
         seal(&mut bytes);
         let cands = vec![bytes.clone()];
-        let state = rebuilt(HeaderSource::Sibling);
+        let state = inferred(HeaderSource::Sibling);
         Ok(Fill { at: p.header.start, bytes, state, crc: patch, form: Form::One, cands, crc_use: CrcUse::Yes })
     }
 }
@@ -755,7 +767,7 @@ mod zip {
         fn of(map: &'m MemberMap) -> Option<Self> {
             let (kind, lens, local_starts): (Kind, &[u64], &[u64]) = match &map.zip_layout {
                 Some(ZipLayout::Single) => (Kind::Single, &[], &[]),
-                Some(ZipLayout::Spanned) => (Kind::Spanned, &[], &[]),
+                Some(ZipLayout::Spanned { .. }) => (Kind::Spanned, &[], &[]),
                 Some(ZipLayout::ByteSplit { volume_lens, local_starts }) => {
                     (Kind::ByteSplit, volume_lens, local_starts)
                 }
@@ -814,6 +826,9 @@ mod zip {
         fn put(&self, plan: &mut Plan, v: u32, spot: Spot, f: &Field) {
             let Some((key, r)) = self.extent(v) else { return };
             let Some(len) = f.cands.first().map(|c| c.len() as u64) else { return };
+            if f.cands.iter().any(|c| c.len() as u64 != len) {
+                return;
+            }
             let Some(end) = spot.1.checked_add(len) else { return };
             if key != spot.0 || end <= r.start || spot.1 >= r.end {
                 return;
@@ -1116,6 +1131,8 @@ mod zip {
         spot: Spot,
         len: u64,
         c: &'d Central<'a>,
+        /// The local header's fixed fields, when the map's walk read them.
+        local: Option<super::super::ZipLocalHeader>,
     }
 
     pub(super) fn plan(map: &MemberMap, v: u32, sib: &SiblingHeaders<'_>) -> Plan {
@@ -1156,7 +1173,7 @@ mod zip {
             }
             headers.push(spot.and_then(|(spot, len)| {
                 let fixed = (LOCAL_LEN + c.name.len()) as u64;
-                (len >= fixed && len - fixed <= MAX16).then_some(Header { spot, len, c })
+                (len >= fixed && len - fixed <= MAX16).then_some(Header { spot, len, c, local: member.zip_local })
             }));
         }
 
@@ -1197,10 +1214,15 @@ mod zip {
                     if !agrees(c, member) {
                         plan.refusals
                             .push(format!("local header of member {m}: the directory record differs from the map"));
-                    } else if let Some(fields) = local_fields(h) {
-                        for f in &fields {
-                            let Some(at) = h.spot.1.checked_add(f.from as u64) else { continue };
-                            layout.put(&mut plan, v, (h.spot.0, at), f);
+                    } else {
+                        match local_fields(h) {
+                            Ok(fields) => {
+                                for f in &fields {
+                                    let Some(at) = h.spot.1.checked_add(f.from as u64) else { continue };
+                                    layout.put(&mut plan, v, (h.spot.0, at), f);
+                                }
+                            }
+                            Err(why) => plan.refusals.push(format!("local header of member {m}: {why}")),
                         }
                     }
                 }
@@ -1244,7 +1266,7 @@ mod zip {
                 bytes.extend_from_slice(&(values.usize_ as u32).to_le_bytes());
             }
             let state =
-                if certain { rebuilt(HeaderSource::Directory) } else { doubtful(SiblingDoubt::DescriptorLayout) };
+                if certain { inferred(HeaderSource::Directory) } else { doubtful(SiblingDoubt::DescriptorLayout) };
             layout.put(&mut plan, v, start, &Field::one(0, bytes, state));
         }
         plan
@@ -1265,22 +1287,18 @@ mod zip {
         }
     }
 
-    /// A member's local header as fields. Only what APPNOTE makes the local header repeat of the directory, and the
-    /// map checked, is certain: the signature, the method, and the CRC32 and sizes of an entry with neither a data
-    /// descriptor nor room for a ZIP64 field (a local extra field under 20 bytes). The version needed, flags, time
-    /// and date, the name and its length (the map proves only the name and extra lengths' sum), a described entry's
-    /// CRC32 and sizes, sizes with room for ZIP64 and the extra field are guesses, for an article check to confirm.
-    fn local_fields(h: &Header<'_, '_>) -> Option<Vec<Field>> {
+    /// A member's local header as fields. Certain: the signature (the map places a local header there) and, when
+    /// the map's walk read them, the fixed fields. Inferred from the directory: the method, which APPNOTE makes the
+    /// local header repeat. Everything else is a guess for a check to confirm: the version needed, flags, time and
+    /// date, CRC32 and sizes (the local flags may say a data descriptor follows, or a ZIP64 field may hold the
+    /// sizes, whatever the record says), the name and its length (the map proves only the name and extra lengths'
+    /// sum), and the extra field.
+    fn local_fields(h: &Header<'_, '_>) -> Result<Vec<Field>, String> {
         let c = h.c;
         let r = c.record;
-        let values = c.values()?;
+        let values = c.values().ok_or("its record's ZIP64 field is cut")?;
         let n = c.name.len();
-        let extra_len = (h.len as usize).checked_sub(LOCAL_LEN + n)?;
-        let described = c.flags() & FLAG_DESCRIPTOR != 0;
-        // a ZIP64 field (20 bytes) fits the local extra field: a writer may have written one, whatever the record says
-        let room64 = extra_len >= ZIP64_LEN;
-        let zip64 = room64 && (c.zip64() || extra_len != c.extra.len());
-        let directory = || rebuilt(HeaderSource::Directory);
+        let extra_len = (h.len as usize).checked_sub(LOCAL_LEN + n).ok_or("shorter than its name")?;
         let guess = |from: usize, doubt: SiblingDoubt, form: Form, cands: Vec<Vec<u8>>| Field {
             from,
             state: doubtful(doubt),
@@ -1288,37 +1306,50 @@ mod zip {
             cands,
             crc_use: CrcUse::Yes,
         };
-        let mut out = vec![Field::one(0, LOCAL_SIG.to_vec(), directory())];
-        let vneed = r[6..8].to_vec();
-        if zip64 {
-            out.push(guess(4, SiblingDoubt::Zip64, Form::Version, vec![vneed, 45u16.to_le_bytes().to_vec()]));
+        let mut out = vec![Field::one(0, LOCAL_SIG.to_vec(), rebuilt(HeaderSource::Fixed))];
+        if let Some(local) = h.local {
+            if usize::from(local.name_len) != n || usize::from(local.extra_len) != extra_len {
+                return Err("the walk read name and extra lengths other than the directory's name gives".into());
+            }
+            out.push(Field::one(4, local.bytes()[4..LOCAL_LEN].to_vec(), rebuilt(HeaderSource::Map)));
+            out.push(guess(LOCAL_LEN, SiblingDoubt::LocalFields, Form::One, vec![c.name.to_vec()]));
         } else {
-            out.push(guess(4, SiblingDoubt::LocalFields, Form::One, vec![vneed]));
+            // a ZIP64 field (20 bytes) fits the local extra field: a writer may have written one, whatever the
+            // record says
+            let room64 = extra_len >= ZIP64_LEN;
+            let zip64 = room64 && (c.zip64() || extra_len != c.extra.len());
+            let described = c.flags() & FLAG_DESCRIPTOR != 0;
+            let vneed = r[6..8].to_vec();
+            if zip64 {
+                out.push(guess(4, SiblingDoubt::Zip64, Form::Version, vec![vneed, 45u16.to_le_bytes().to_vec()]));
+            } else {
+                out.push(guess(4, SiblingDoubt::LocalFields, Form::One, vec![vneed]));
+            }
+            out.push(guess(6, SiblingDoubt::LocalFields, Form::One, vec![r[8..10].to_vec()]));
+            out.push(Field::one(8, r[10..12].to_vec(), inferred(HeaderSource::Directory)));
+            out.push(guess(10, SiblingDoubt::LocalFields, Form::One, vec![r[12..16].to_vec()]));
+            let crc = values.crc.to_le_bytes().to_vec();
+            let narrow = r[20..28].to_vec();
+            // A choice that does not apply to this header (saturated sizes without room for a ZIP64 field) is its
+            // first.
+            let saturated = |first: &[u8]| if room64 { vec![0xff; 8] } else { first.to_vec() };
+            if described {
+                // zeros (a streaming writer) or the values
+                out.push(guess(14, SiblingDoubt::Descriptor, Form::LocalCrc, vec![vec![0; 4], crc]));
+                let doubt = if zip64 { SiblingDoubt::Zip64 } else { SiblingDoubt::Descriptor };
+                out.push(guess(18, doubt, Form::Sizes, vec![vec![0; 8], narrow, saturated(&[0; 8])]));
+            } else {
+                out.push(guess(14, SiblingDoubt::LocalFields, Form::One, vec![crc]));
+                let doubt = if room64 || c.zip64() { SiblingDoubt::Zip64 } else { SiblingDoubt::LocalFields };
+                let sat = saturated(&narrow);
+                out.push(guess(18, doubt, Form::Sizes, vec![narrow.clone(), narrow, sat]));
+            }
+            let mut names = Vec::with_capacity(4 + n);
+            names.extend_from_slice(&(n as u16).to_le_bytes());
+            names.extend_from_slice(&(extra_len as u16).to_le_bytes());
+            names.extend_from_slice(c.name);
+            out.push(guess(26, SiblingDoubt::LocalFields, Form::One, vec![names]));
         }
-        out.push(guess(6, SiblingDoubt::LocalFields, Form::One, vec![r[8..10].to_vec()]));
-        out.push(Field::one(8, r[10..12].to_vec(), directory()));
-        out.push(guess(10, SiblingDoubt::LocalFields, Form::One, vec![r[12..16].to_vec()]));
-        let crc = values.crc.to_le_bytes().to_vec();
-        let narrow = r[20..28].to_vec();
-        // A choice that does not apply to this header (saturated sizes without room for a ZIP64 field) is its first.
-        let saturated = |first: &[u8]| if room64 { vec![0xff; 8] } else { first.to_vec() };
-        if described {
-            // zeros (a streaming writer) or the values
-            out.push(guess(14, SiblingDoubt::Descriptor, Form::LocalCrc, vec![vec![0; 4], crc]));
-            let doubt = if zip64 { SiblingDoubt::Zip64 } else { SiblingDoubt::Descriptor };
-            out.push(guess(18, doubt, Form::Sizes, vec![vec![0; 8], narrow, saturated(&[0; 8])]));
-        } else if room64 || c.zip64() {
-            out.push(Field::one(14, crc, directory()));
-            let sat = saturated(&narrow);
-            out.push(guess(18, SiblingDoubt::Zip64, Form::Sizes, vec![narrow.clone(), narrow, sat]));
-        } else {
-            out.push(Field::one(14, [crc, narrow].concat(), directory()));
-        }
-        let mut names = Vec::with_capacity(4 + n);
-        names.extend_from_slice(&(n as u16).to_le_bytes());
-        names.extend_from_slice(&(extra_len as u16).to_le_bytes());
-        names.extend_from_slice(c.name);
-        out.push(guess(26, SiblingDoubt::LocalFields, Form::One, vec![names]));
         if extra_len > 0 {
             let from = LOCAL_LEN + n;
             match local_extra(c, &values, extra_len) {
@@ -1330,7 +1361,7 @@ mod zip {
                 }),
             }
         }
-        Some(out)
+        Ok(out)
     }
 }
 
@@ -1400,8 +1431,10 @@ fn seven_zip(map: &MemberMap, v: u32, sib: &SiblingHeaders<'_>, password: Option
     };
     // Bytes the caller holds of the set are its own: once checked they are rebuilt. A donor's pass the same checks,
     // which prove the header they give but not each byte, so they stay doubted unless the caller confirms them. An
-    // article CRC32 never does for the next header: CRC32 is affine, so any bytes that pass the signature header's
-    // CRC32 pass the article's too. The packed stream has no CRC32 of its own, so an article's may confirm it.
+    // article CRC32 never does: for the next header, CRC32 is affine, so any bytes that pass the signature header's
+    // CRC32 pass the article's too; a packed stream's author can read the article's CRC32 and fit 4 bytes the decode
+    // never reads (the LZMA stream's first byte, or AES plaintext past the stream's end) to it.
+    let donor_crc = CrcUse::Never;
     let donor = if sib.donor_confirmed { rebuilt(HeaderSource::Verified) } else { doubtful(SiblingDoubt::Donor) };
     let own = rebuilt(HeaderSource::Verified);
     // Candidates for the next header: the held volumes', then the caller's.
@@ -1451,7 +1484,7 @@ fn seven_zip(map: &MemberMap, v: u32, sib: &SiblingHeaders<'_>, password: Option
             match verified {
                 Ok(_) => {
                     let state = if *held_own { &own } else { &donor };
-                    place(&mut plan, lens, v, packed_range.clone(), p, state, CrcUse::Yes);
+                    place(&mut plan, lens, v, packed_range.clone(), p, state, donor_crc);
                     return plan;
                 }
                 Err(HeaderError::EncryptedHeader) => {
@@ -1460,7 +1493,7 @@ fn seven_zip(map: &MemberMap, v: u32, sib: &SiblingHeaders<'_>, password: Option
                         // the set's own bytes are what they are; a donor's cannot be checked without the password
                         let state =
                             if *held_own { rebuilt(HeaderSource::Sibling) } else { doubtful(SiblingDoubt::Unverified) };
-                        place(&mut plan, lens, v, packed_range.clone(), p, &state, CrcUse::Yes);
+                        place(&mut plan, lens, v, packed_range.clone(), p, &state, donor_crc);
                         return plan;
                     }
                 }

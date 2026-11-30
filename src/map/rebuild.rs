@@ -84,16 +84,20 @@ impl<'a> HeldMembers<'a> {
         Self::default()
     }
 
-    /// Adds member `member`'s output: `bytes` from offset 0, of which only `good` is held (all when `None`).
+    /// Adds member `member`'s output: `bytes` from offset 0, of which only `good` is held (all when `None`). The
+    /// first output added for a member is the one read.
     pub fn with(mut self, member: usize, bytes: &'a [u8], good: Option<Vec<Range<u64>>>) -> Self {
-        self.members.push((member, bytes, good));
+        // kept sorted by member, so a read finds it by binary search
+        let at = self.members.partition_point(|m| m.0 <= member);
+        self.members.insert(at, (member, bytes, good));
         self
     }
 }
 
 impl HeldOutput for HeldMembers<'_> {
     fn read_held(&mut self, member: usize, offset: u64, buf: &mut [u8]) -> Vec<Range<u64>> {
-        let Some((_, bytes, good)) = self.members.iter().find(|m| m.0 == member) else { return Vec::new() };
+        let first = self.members.partition_point(|m| m.0 < member);
+        let Some((_, bytes, good)) = self.members.get(first).filter(|m| m.0 == member) else { return Vec::new() };
         let end = offset.saturating_add(buf.len() as u64).min(bytes.len() as u64);
         if offset >= end {
             return Vec::new();
@@ -176,8 +180,8 @@ pub struct RebuildOptions<'a> {
     /// Volume bytes held, see [`KnownBytes`].
     pub known: Vec<KnownBytes<'a>>,
     /// CRC32s of volume ranges (yEnc article CRCs): they find a RAR final block's random padding, and confirm
-    /// doubtful header guesses ([`HeaderSource::Confirmed`] by [`ConfirmedBy::Crc`]) when every other byte of their
-    /// range is rebuilt or known and the guesses allow at most 16 choices. A check reaching past the call's range is
+    /// doubtful header guesses (as [`Inferred::Crc`], never rebuilt: a CRC32 guards against chance only) when every
+    /// other byte of their range is rebuilt, inferred or known and the guesses allow at most 16 choices. A check reaching past the call's range is
     /// rebuilt whole by a pass of its own (up to 64 MiB, whatever [`Self::max_range`] is).
     pub checks: Vec<Crc32Check>,
     /// The caller's own test of a final block candidate (a par2 slice hash, say), tried when no [`Crc32Check`] can
@@ -199,8 +203,8 @@ pub struct RebuildOptions<'a> {
     pub max_range: Option<u64>,
     /// The caller's own test of the call's range with its doubtful header guesses filled in (a par2 slice hash, when
     /// the call covers exactly a slice). Tried on every choice when they are 256 or fewer, else on the likeliest
-    /// alone, when every other byte is rebuilt or known; the guesses are confirmed ([`ConfirmedBy::Hook`]) when
-    /// exactly one choice passes.
+    /// alone, when every other byte is rebuilt, inferred or known; the guesses and the call's inferred bytes are rebuilt
+    /// ([`HeaderSource::Confirmed`]) when exactly one choice passes.
     pub confirm: Option<&'a mut dyn FnMut(&Candidate<'_>) -> bool>,
 }
 
@@ -268,8 +272,27 @@ pub enum ByteState {
     /// Compressed data before a handover plan's restart: not needed by the restarted decoder. With `chunk_headers`
     /// (a 7z LZMA2 plan with [`Lzma2Framing::HeaderWalk`]) the LZMA2 chunk headers in it are still read.
     Unneeded { chunk_headers: bool },
+    /// Header bytes written in [`RebuiltRange::bytes`] that are right unless the archive's author or poster made them
+    /// differ on purpose: copied from what other headers say, or picked by an article CRC32. Not counted by
+    /// [`RebuiltRange::rebuilt_len`] or [`RebuiltRange::complete`]: write them, but count them present only once a
+    /// cryptographic check (par2's slice MD5) passes over them.
+    Inferred(Inferred),
     /// Not rebuilt: download these bytes.
     Missing(Missing),
+}
+
+/// Why header bytes are inferred ([`ByteState::Inferred`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Inferred {
+    /// Copied from what other headers of the set say, without this volume's bytes having been read:
+    /// [`HeaderSource::Sibling`] (another RAR 4.x volume's header) or [`HeaderSource::Directory`] (the ZIP central
+    /// directory).
+    Header(HeaderSource),
+    /// A guess a [`Crc32Check`] picked: of the `candidates` choices of the guesses in its range (at most 16), the one
+    /// that gives its CRC32. That guards against chance (a wrong choice matches with odds of at most 16 in 2^32),
+    /// not against whoever wrote the archive, who can pick header bytes with any CRC32.
+    Crc { candidates: u32 },
 }
 
 /// How rebuilt bytes were produced.
@@ -288,7 +311,8 @@ pub enum Rebuilt {
     CounterPrefix,
     /// WinZip AES authentication code, from the whole output.
     CounterAuth,
-    /// A header, certain.
+    /// A header, certain: read by the map's walk, fixed by the format, from the set's own held bytes, or passed by
+    /// [`RebuildOptions::confirm`].
     Header(HeaderSource),
 }
 
@@ -302,33 +326,24 @@ pub enum HeaderSource {
     Head,
     /// A file header copied in the quick open data ([`VolumeHeaders::tail`]).
     Cached,
-    /// RAR 4.x: a header of another volume of the set ([`SiblingHeaders::held`]), with this volume's fields.
+    /// RAR 4.x: a header of another volume of the set ([`SiblingHeaders::held`]), with this volume's fields
+    /// ([`ByteState::Inferred`]); or a 7z encrypted header's packed stream from the set's own held bytes.
     Sibling,
-    /// ZIP: a local header or data descriptor from the central directory ([`SiblingHeaders::held`]).
+    /// ZIP: a local header field or data descriptor from the central directory ([`SiblingHeaders::held`]):
+    /// [`ByteState::Inferred`].
     Directory,
-    /// Bytes the format fixes (a split ZIP's spanning signature).
+    /// Bytes the format fixes at a place the map gives (a RAR 4.x signature, a ZIP local header's or a split ZIP's
+    /// spanning signature).
     Fixed,
-    /// 7z: the signature header, from the map ([`super::SevenZipLayout`]).
+    /// Bytes the map's walk read: a 7z signature header ([`super::SevenZipLayout`]), a ZIP local header's fixed
+    /// fields ([`super::MapMember::zip_local`]).
     Map,
     /// 7z: next header bytes (or an encoded header's packed stream) that pass the signature header's CRC (or decode
     /// to the header the encoded header states).
     Verified,
-    /// RAR 4.x, ZIP or 7z: a doubtful guess confirmed, `by` a [`Crc32Check`] over its article or by
-    /// [`RebuildOptions::confirm`].
-    Confirmed { by: ConfirmedBy },
-}
-
-/// How a guess was confirmed ([`HeaderSource::Confirmed`]).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum ConfirmedBy {
-    /// A [`Crc32Check`]: of the `candidates` choices of the guesses in its range (at most 16), the one that gives
-    /// its CRC32. That guards against chance only (a wrong choice matches with odds under 16 in 2^32, about 4e-9),
-    /// not against whoever wrote the archive, who can pick header bytes with any CRC32. Check such bytes with a
-    /// cryptographic hash (par2's slice MD5) before counting them against a hostile author.
-    Crc { candidates: u32 },
-    /// [`RebuildOptions::confirm`] passed one choice and no other.
-    Hook,
+    /// RAR 4.x, ZIP or 7z: doubtful or inferred header bytes of a range [`RebuildOptions::confirm`] passed, with one
+    /// choice of the guesses and no other.
+    Confirmed,
 }
 
 /// Why bytes were not rebuilt.
@@ -498,9 +513,24 @@ impl RebuiltRange {
         self.regions.iter().filter(|r| pred(&r.state)).map(|r| r.range.end - r.range.start).sum()
     }
 
+    /// How many bytes were inferred ([`ByteState::Inferred`]): written, but not proven.
+    pub fn inferred_len(&self) -> u64 {
+        self.len_where(|s| matches!(s, ByteState::Inferred(_)))
+    }
+
+    /// How many bytes were written: rebuilt or inferred.
+    pub fn written_len(&self) -> u64 {
+        self.len_where(|s| matches!(s, ByteState::Rebuilt(_) | ByteState::Inferred(_)))
+    }
+
     /// Whether every byte was rebuilt.
     pub fn complete(&self) -> bool {
         self.regions.iter().all(|r| matches!(r.state, ByteState::Rebuilt(_)))
+    }
+
+    /// Whether every byte was rebuilt or inferred: complete once the inferred bytes pass a cryptographic check.
+    pub fn complete_with_inferred(&self) -> bool {
+        self.regions.iter().all(|r| matches!(r.state, ByteState::Rebuilt(_) | ByteState::Inferred(_)))
     }
 
     /// The regions not rebuilt.
@@ -612,11 +642,11 @@ pub struct ContainerRebuilder<'m> {
     confirmed: HashMap<(u32, u64, u64, u32), Arc<Confirmation>>,
 }
 
-/// Confirmed guess bytes, at their volume offsets, and how.
+/// Confirmed guess bytes, at their volume offsets, and the state they get.
 #[derive(Debug)]
 struct Confirmation {
     picks: Vec<(u64, Vec<u8>)>,
-    by: ConfirmedBy,
+    state: ByteState,
 }
 
 /// The most confirmations kept between calls.
@@ -793,35 +823,37 @@ impl<'m> ContainerRebuilder<'m> {
         out
     }
 
-    /// Confirms doubtful header guesses: where every byte of a [`Crc32Check`]'s range is rebuilt, known or guessed,
-    /// the guesses allow at most [`CRC_ONLY_CHOICES`] choices, and exactly one gives its CRC32, those guesses are
-    /// rebuilt. Likewise with [`RebuildOptions::confirm`] over the call's range.
+    /// Confirms doubtful header guesses: where every byte of a [`Crc32Check`]'s range is rebuilt, inferred, known or
+    /// guessed, the guesses allow at most [`CRC_ONLY_CHOICES`] choices, and exactly one gives its CRC32, those guesses
+    /// are inferred ([`Inferred::Crc`]). Where [`RebuildOptions::confirm`] passes the call's range with one choice and
+    /// no other, its guesses and inferred bytes are rebuilt.
     fn confirm(&mut self, out: &mut Out, held: &mut dyn HeldOutput, options: &mut RebuildOptions<'_>) {
-        if out.guesses.is_empty() {
-            return;
-        }
+        let known_bytes: Vec<KnownBytes<'_>> = options.known.clone();
+        let known = KnownIndex::new(&known_bytes, out.volume);
         let checks: Vec<Crc32Check> = options
             .checks
             .iter()
             .filter(|c| {
-                c.volume == out.volume
+                !out.guesses.is_empty()
+                    && c.volume == out.volume
                     && c.range.start < c.range.end
                     && c.range.end - c.range.start <= CONFIRM_MAX
                     && out.doubt_in(&c.range)
             })
             .cloned()
             .collect();
-        let known_bytes: Vec<KnownBytes<'_>> = options.known.clone();
-        let known = KnownIndex::new(&known_bytes, out.volume);
         for check in checks {
             let key = (check.volume, check.range.start, check.range.end, check.crc32);
             if let Some(c) = self.confirmed.get(&key) {
-                out.confirm(&c.picks, c.by);
+                out.confirm(&c.picks, &c.state);
                 continue;
             }
             let inside = check.range.start >= out.range.start && check.range.end <= out.range.end;
             let found = if inside {
                 Candidates::new(out, &check.range, &known, Mode::Crc).and_then(|c| c.by_crc(check.crc32))
+            } else if self.plan_blocks_crc(&check.range) {
+                // a guess no CRC32 may confirm lies in it: not worth a pass
+                None
             } else {
                 // the article reaches past the call's range: a pass over all of it
                 self.confirming = true;
@@ -829,9 +861,11 @@ impl<'m> ContainerRebuilder<'m> {
                 self.confirming = false;
                 Candidates::new(&view, &check.range, &known, Mode::Crc).and_then(|c| c.by_crc(check.crc32))
             };
-            let Some((confirmation, used_known)) = found else { continue };
-            out.confirm(&confirmation.picks, confirmation.by);
-            if !used_known {
+            let Some((confirmation, _)) = found else { continue };
+            out.confirm(&confirmation.picks, &confirmation.state);
+            // Known bytes may have ruled candidates out, chained a block or completed a CRC: another call may not
+            // give them, so only a confirmation made without any is kept.
+            if known.is_empty() {
                 if self.confirmed.len() >= CONFIRMED_KEPT {
                     self.confirmed.clear();
                 }
@@ -839,12 +873,25 @@ impl<'m> ContainerRebuilder<'m> {
             }
         }
         if let Some(hook) = options.confirm.as_deref_mut()
-            && out.doubt_in(&out.range.clone())
+            && (out.doubt_in(&out.range.clone()) || out.inferred_in(&out.range.clone()))
             && let Some(c) = Candidates::new(out, &out.range.clone(), &known, Mode::Hook)
             && let Some(confirmation) = c.by_hook(out.volume, hook)
         {
-            out.confirm(&confirmation.picks, confirmation.by);
+            out.confirm(&confirmation.picks, &confirmation.state);
+            out.prove_inferred();
         }
+    }
+
+    /// Whether this call's sibling plan has a guess in `range` that no CRC32 may confirm, nor anything with it.
+    fn plan_blocks_crc(&self, range: &Range<u64>) -> bool {
+        self.plan.as_ref().is_some_and(|(_, plan)| {
+            plan.touching(range).iter().any(|f| {
+                f.crc_use == CrcUse::Never
+                    && is_doubt(&f.state)
+                    && f.at < range.end
+                    && f.at.saturating_add(f.bytes.len() as u64) > range.start
+            })
+        })
     }
 
     /// The CRC32 a header needs over volume bytes, when every one of them is rebuilt (by a pass of its own) or
@@ -903,7 +950,10 @@ impl<'m> ContainerRebuilder<'m> {
             let out = self.run(volume, at..to, held, options, inner);
             for r in &out.regions {
                 let slice = &out.bytes[(r.range.start - at) as usize..(r.range.end - at) as usize];
-                if matches!(r.state, ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed { .. }))) {
+                if matches!(
+                    r.state,
+                    ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed)) | ByteState::Inferred(_)
+                ) {
                     pure = false;
                     hasher.update(slice);
                 } else if matches!(r.state, ByteState::Rebuilt(_)) {
@@ -1678,6 +1728,7 @@ struct Guess {
 }
 
 /// Header bytes to write at a volume offset.
+#[derive(Debug)]
 struct Write {
     at: u64,
     bytes: Vec<u8>,
@@ -1693,13 +1744,35 @@ impl Write {
         let bytes = self.bytes[(a - self.at) as usize..(b - self.at) as usize].to_vec();
         Write { at: a, bytes, state: self.state.clone() }
     }
+
+    /// The write refused: its bytes zeros.
+    fn refused(&self) -> Write {
+        let state = ByteState::Missing(Missing::Header(HeaderGap::Refused(DISAGREE.into())));
+        Write { at: self.at, bytes: vec![0; self.bytes.len()], state }
+    }
 }
 
-/// Writes in order made disjoint and sorted: where two overlap, rebuilt bytes written first stay, and otherwise the
-/// later write's bytes replace the earlier's. Writes come sorted by offset, so an overlap is at the result's tail.
+/// How a write stands against another over the same bytes.
+fn rank(state: &ByteState) -> u8 {
+    match state {
+        // two certain writes that disagree: nothing writes over it
+        ByteState::Missing(Missing::Header(HeaderGap::Refused(_))) => 3,
+        ByteState::Rebuilt(_) => 2,
+        ByteState::Inferred(_) => 1,
+        _ => 0,
+    }
+}
+
+/// What two certain (or two inferred) writes that disagree give.
+const DISAGREE: &str = "two headers planned over the same bytes disagree";
+
+/// Writes in order made disjoint and sorted. Where two overlap, a rebuilt write stands over an inferred one and an
+/// inferred one over a guess; two rebuilt (or two inferred) writes that agree give their bytes, and when they disagree
+/// both are refused; otherwise the later write's bytes replace the earlier's. Writes come sorted by offset, so an
+/// overlap is at the result's tail.
 fn resolve_writes(writes: Vec<Write>) -> Vec<Write> {
     let mut out: Vec<Write> = Vec::with_capacity(writes.len());
-    for w in writes {
+    for mut w in writes {
         if w.bytes.is_empty() {
             continue;
         }
@@ -1712,32 +1785,53 @@ fn resolve_writes(writes: Vec<Write>) -> Vec<Write> {
             out.push(w);
             continue;
         }
-        let mut pieces = Vec::new();
-        let mut from = a;
-        for t in out.drain(k..) {
-            let (ta, tb) = (t.at, t.end());
-            if tb <= a || ta >= b {
-                pieces.push(t);
-            } else if matches!(t.state, ByteState::Rebuilt(_)) {
-                if ta > from {
-                    pieces.push(w.slice(from, ta));
-                }
-                from = from.max(tb);
-                pieces.push(t);
-            } else {
-                if ta < a {
-                    pieces.push(t.slice(ta, a));
-                }
-                if tb > b {
-                    pieces.push(t.slice(b, tb));
+        let mut tail: Vec<Write> = out.drain(k..).collect();
+        // two writes of one standing (inferred or better) that disagree: both refused
+        let mut disagree = false;
+        for t in &mut tail {
+            let (x, y) = (t.at.max(a), t.end().min(b));
+            if x < y && rank(&t.state) == rank(&w.state) && (1..=2).contains(&rank(&w.state)) {
+                let tb = &t.bytes[(x - t.at) as usize..(y - t.at) as usize];
+                let wb = &w.bytes[(x - a) as usize..(y - a) as usize];
+                if tb != wb {
+                    *t = t.refused();
+                    disagree = true;
                 }
             }
         }
-        if from < b {
-            pieces.push(w.slice(from, b));
+        if disagree {
+            w = w.refused();
         }
-        pieces.sort_by_key(|p| p.at);
-        out.extend(pieces);
+        // which write each stretch between boundaries takes: index into `tail`, or `tail.len()` for `w`
+        let mut points: Vec<u64> = tail.iter().flat_map(|t| [t.at, t.end()]).chain([a, b]).collect();
+        points.sort_unstable();
+        points.dedup();
+        let mut pieces: Vec<(usize, u64, u64)> = Vec::new();
+        let mut ti = 0;
+        for p in points.windows(2) {
+            let (x, y) = (p[0], p[1]);
+            while ti < tail.len() && tail[ti].end() <= x {
+                ti += 1;
+            }
+            let t = (ti < tail.len() && tail[ti].at <= x).then_some(ti);
+            let in_w = a <= x && y <= b;
+            let owner = match (t, in_w) {
+                (Some(t), true) => {
+                    let (rt, rw) = (rank(&tail[t].state), rank(&w.state));
+                    if rw > rt || (rw == rt && rw == 0) { tail.len() } else { t }
+                }
+                (Some(t), false) => t,
+                (None, true) => tail.len(),
+                (None, false) => continue,
+            };
+            match pieces.last_mut() {
+                Some(last) if last.0 == owner && last.2 == x => last.2 = y,
+                _ => pieces.push((owner, x, y)),
+            }
+        }
+        for (owner, x, y) in pieces {
+            out.push(if owner == tail.len() { w.slice(x, y) } else { tail[owner].slice(x, y) });
+        }
     }
     out
 }
@@ -1799,7 +1893,7 @@ impl Candidates {
             let (a, b) = (r.range.start.max(range.start), r.range.end.min(range.end));
             let slice = &view.bytes[(a - view.range.start) as usize..(b - view.range.start) as usize];
             match &r.state {
-                ByteState::Rebuilt(_) => base.extend_from_slice(slice),
+                ByteState::Rebuilt(_) | ByteState::Inferred(_) => base.extend_from_slice(slice),
                 s if is_doubt(s) => {
                     base.extend_from_slice(slice);
                     doubt[(a - range.start) as usize..(b - range.start) as usize].fill(true);
@@ -1845,7 +1939,7 @@ impl Candidates {
             }
             fields.push(Field { at: from, form: g.form, cands: g.cands.iter().map(|x| x[ga..gb].to_vec()).collect() });
         }
-        if doubt.iter().zip(&covered).any(|(&d, &c)| d && !c) || fields.is_empty() {
+        if doubt.iter().zip(&covered).any(|(&d, &c)| d && !c) || (fields.is_empty() && mode == Mode::Crc) {
             return None;
         }
         // the choices of each form: known bytes over a guess rule out the candidates that differ from them, and
@@ -1927,7 +2021,8 @@ impl Candidates {
             return None;
         }
         let picks = self.picks(&found?);
-        Some((Confirmation { picks, by: ConfirmedBy::Crc { candidates: total as u32 } }, self.used_known))
+        let state = ByteState::Inferred(Inferred::Crc { candidates: total as u32 });
+        Some((Confirmation { picks, state }, self.used_known))
     }
 
     /// The choice the caller's test accepts, when exactly one is: every choice when they are at most
@@ -1959,7 +2054,8 @@ impl Candidates {
         if several {
             return None;
         }
-        Some(Confirmation { picks: self.picks(&found?), by: ConfirmedBy::Hook })
+        let state = ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed));
+        Some(Confirmation { picks: self.picks(&found?), state })
     }
 
     /// The bytes a choice (a digit per form) gives, at their volume offsets.
@@ -2052,6 +2148,10 @@ impl<'k> KnownIndex<'k> {
         Self { pieces }
     }
 
+    fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
     /// The known pieces within `r`, clipped to it.
     fn overlapping(&self, r: Range<u64>) -> impl Iterator<Item = (u64, &'k [u8])> + '_ {
         let first = self.pieces.partition_point(|p| p.0.saturating_add(p.1.len() as u64) <= r.start);
@@ -2088,14 +2188,32 @@ impl Out {
         self.regions[first..].iter().take_while(|r| r.range.start < range.end).any(|r| is_doubt(&r.state))
     }
 
+    /// Whether inferred bytes lie in `range`.
+    fn inferred_in(&self, range: &Range<u64>) -> bool {
+        let first = self.regions.partition_point(|r| r.range.end <= range.start);
+        self.regions[first..]
+            .iter()
+            .take_while(|r| r.range.start < range.end)
+            .any(|r| matches!(r.state, ByteState::Inferred(_)))
+    }
+
+    /// Rebuilds every inferred byte of the call: [`RebuildOptions::confirm`] passed them.
+    fn prove_inferred(&mut self) {
+        for r in &mut self.regions {
+            if matches!(r.state, ByteState::Inferred(_)) {
+                r.state = ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed));
+            }
+        }
+        self.regions = coalesce(std::mem::take(&mut self.regions));
+    }
+
     fn add_guess(&mut self, g: Guess) {
         self.guess_max = self.guess_max.max(g.cands[0].len() as u64);
         self.guesses.push(g);
     }
 
     /// Writes confirmed guess bytes over the doubtful header bytes they cover, in one pass.
-    fn confirm(&mut self, picks: &[(u64, Vec<u8>)], by: ConfirmedBy) {
-        let state = ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed { by }));
+    fn confirm(&mut self, picks: &[(u64, Vec<u8>)], state: &ByteState) {
         let mut writes: Vec<Write> =
             picks.iter().map(|(at, bytes)| Write { at: *at, bytes: bytes.clone(), state: state.clone() }).collect();
         writes.sort_by_key(|w| w.at);
@@ -2153,7 +2271,8 @@ impl Out {
         }
     }
 
-    /// Sets the state of volume range `range` (clipped to the call's range), splitting regions.
+    /// Sets the state of volume range `range` (clipped to the call's range), splitting regions. Only the regions it
+    /// touches are replaced, so a run of calls in volume order costs little each.
     fn set(&mut self, range: Range<u64>, member: Option<usize>, output: Option<Range<u64>>, state: ByteState) {
         let a = range.start.max(self.range.start);
         let b = range.end.min(self.range.end);
@@ -2165,32 +2284,27 @@ impl Out {
             let start = o.start + shift;
             start..start + (b - a).min(o.end.saturating_sub(start))
         });
-        let mut next = Vec::with_capacity(self.regions.len() + 2);
-        let mut placed = false;
-        for r in self.regions.drain(..) {
-            if r.range.end <= a || r.range.start >= b {
-                if r.range.start >= b && !placed {
-                    next.push(Region { range: a..b, member, output: output.clone(), state: state.clone() });
-                    placed = true;
-                }
-                next.push(r);
-                continue;
-            }
-            if r.range.start < a {
-                next.push(Region { range: r.range.start..a, output: cut_output(&r, r.range.start..a), ..r.clone() });
-            }
-            if !placed {
-                next.push(Region { range: a..b, member, output: output.clone(), state: state.clone() });
-                placed = true;
-            }
-            if r.range.end > b {
-                next.push(Region { range: b..r.range.end, output: cut_output(&r, b..r.range.end), ..r.clone() });
-            }
+        let i = self.regions.partition_point(|r| r.range.end <= a);
+        let j = self.regions.partition_point(|r| r.range.start < b).max(i);
+        let mut put = Vec::with_capacity(3);
+        if let Some(first) = self.regions.get(i).filter(|r| i < j && r.range.start < a) {
+            put.push(Region {
+                range: first.range.start..a,
+                output: cut_output(first, first.range.start..a),
+                ..first.clone()
+            });
         }
-        if !placed {
-            next.push(Region { range: a..b, member, output, state });
+        put.push(Region { range: a..b, member, output, state });
+        if let Some(last) = j.checked_sub(1).and_then(|l| self.regions.get(l)).filter(|r| i < j && r.range.end > b) {
+            put.push(Region { range: b..last.range.end, output: cut_output(last, b..last.range.end), ..last.clone() });
         }
-        self.regions = coalesce(next);
+        let n = put.len();
+        self.regions.splice(i..j, put);
+        // join with the neighbours
+        let lo = i.saturating_sub(1);
+        let hi = (i + n + 1).min(self.regions.len());
+        let joined = coalesce(self.regions[lo..hi].to_vec());
+        self.regions.splice(lo..hi, joined);
     }
 
     /// [`Self::set`] for stream bytes whose output follows the stream: stream plaintext offset `plain` at `range.start`.
@@ -2280,13 +2394,24 @@ impl Out {
         matches!(r.state, ByteState::Rebuilt(_)).then(|| self.bytes[(o - self.range.start) as usize])
     }
 
+    /// The volume byte at `o` when this call rebuilt or inferred it.
+    fn written_byte(&self, o: u64) -> Option<u8> {
+        if !self.range.contains(&o) {
+            return None;
+        }
+        let i = self.regions.partition_point(|r| r.range.end <= o);
+        let r = self.regions.get(i)?;
+        matches!(r.state, ByteState::Rebuilt(_) | ByteState::Inferred(_))
+            .then(|| self.bytes[(o - self.range.start) as usize])
+    }
+
     fn compare_known(&mut self, known: &[KnownBytes<'_>]) {
         for k in known.iter().filter(|k| k.volume == self.volume) {
             let a = k.offset.max(self.range.start);
             let b = k.offset.saturating_add(k.bytes.len() as u64).min(self.range.end);
             let mut run: Option<Range<u64>> = None;
             for o in a..b {
-                let differs = self.rebuilt_byte(o).is_some_and(|x| x != k.bytes[(o - k.offset) as usize]);
+                let differs = self.written_byte(o).is_some_and(|x| x != k.bytes[(o - k.offset) as usize]);
                 match (&mut run, differs) {
                     (Some(r), true) if r.end == o => r.end = o + 1,
                     (_, true) => {
@@ -2743,7 +2868,7 @@ mod tests {
             let (c, real) = one_guess(300, 40, n, n - 1);
             let (got, used_known) = c.by_crc(crate::crc32::hash(&real)).unwrap();
             assert!(!used_known);
-            assert_eq!(got.by, ConfirmedBy::Crc { candidates: n as u32 });
+            assert_eq!(got.state, ByteState::Inferred(Inferred::Crc { candidates: n as u32 }));
             assert_eq!(got.picks, vec![(140, real[40..44].to_vec())]);
             // a CRC32 no choice gives confirms nothing
             assert!(c.by_crc(!crate::crc32::hash(&real)).is_none());
@@ -2760,7 +2885,7 @@ mod tests {
                 cand.bytes == real.as_slice()
             };
             let got = c.by_hook(0, &mut hook).unwrap();
-            assert_eq!(got.by, ConfirmedBy::Hook);
+            assert_eq!(got.state, ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed)));
             assert_eq!(got.picks, vec![(140, real[40..44].to_vec())]);
             assert_eq!(calls, n);
         }
@@ -2775,7 +2900,10 @@ mod tests {
         assert_eq!(calls, 1);
         let (c, real) = one_guess(300, 40, 257, 0);
         let mut hook = |cand: &Candidate<'_>| cand.bytes == real.as_slice();
-        assert_eq!(c.by_hook(0, &mut hook).unwrap().by, ConfirmedBy::Hook);
+        assert_eq!(
+            c.by_hook(0, &mut hook).unwrap().state,
+            ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed))
+        );
     }
 
     #[test]
@@ -2789,7 +2917,7 @@ mod tests {
 
     #[test]
     fn overlapping_writes_keep_rebuilt_bytes_written_first() {
-        let rebuilt = ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Directory));
+        let rebuilt = ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Map));
         let doubt =
             ByteState::Missing(Missing::Header(HeaderGap::Doubtful(HeaderDoubt::Sibling(SiblingDoubt::LocalFields))));
         let w = |at: u64, len: usize, b: u8, state: &ByteState| Write { at, bytes: vec![b; len], state: state.clone() };
@@ -2799,6 +2927,21 @@ mod tests {
         let got = resolve_writes(vec![w(0, 10, 1, &rebuilt), w(2, 3, 2, &doubt), w(12, 2, 3, &doubt)]);
         let flat: Vec<(u64, u64, u8)> = got.iter().map(|w| (w.at, w.end(), w.bytes[0])).collect();
         assert_eq!(flat, vec![(0, 10, 1), (12, 14, 3)]);
+        // two rebuilt writes that agree keep their bytes; that disagree are both refused, and nothing writes over them
+        let refused = |w: &Write| matches!(&w.state, ByteState::Missing(Missing::Header(HeaderGap::Refused(_))));
+        let got = resolve_writes(vec![w(0, 10, 1, &rebuilt), w(5, 10, 1, &rebuilt)]);
+        assert!(got.iter().all(|w| w.state == rebuilt && w.bytes.iter().all(|&b| b == 1)));
+        assert_eq!((got[0].at, got.last().unwrap().end()), (0, 15));
+        let got = resolve_writes(vec![w(0, 10, 1, &rebuilt), w(5, 10, 2, &rebuilt), w(6, 2, 3, &rebuilt)]);
+        assert!(got.iter().all(|w| refused(w) && w.bytes.iter().all(|&b| b == 0)), "{got:?}");
+        assert_eq!((got[0].at, got.last().unwrap().end()), (0, 15));
+        // likewise two inferred writes; a rebuilt write over an inferred one stands
+        let inferred = ByteState::Inferred(Inferred::Header(HeaderSource::Sibling));
+        let got = resolve_writes(vec![w(0, 4, 1, &inferred), w(2, 4, 2, &inferred)]);
+        assert!(got.iter().all(refused));
+        let got = resolve_writes(vec![w(0, 4, 1, &inferred), w(2, 4, 2, &rebuilt)]);
+        let flat: Vec<(u64, u64, u8)> = got.iter().map(|w| (w.at, w.end(), w.bytes[0])).collect();
+        assert_eq!(flat, vec![(0, 2, 1), (2, 6, 2)]);
     }
 
     #[test]

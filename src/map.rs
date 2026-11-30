@@ -96,8 +96,8 @@ pub use open_at::{
     SEED_SEARCH, Seed, Start, complete_lzma2, complete_rar5, member_restart, open_at,
 };
 pub use rebuild::{
-    ByteState, Candidate, ConfirmedBy, ContainerRebuilder, Crc32Check, FinalBlock, HeaderDoubt, HeaderGap,
-    HeaderSource, HeldMembers, HeldOutput, KeyProblem, KnownBytes, Missing, RebuildError, RebuildOptions, Rebuilt,
+    ByteState, Candidate, ContainerRebuilder, Crc32Check, FinalBlock, HeaderDoubt, HeaderGap, HeaderSource,
+    HeldMembers, HeldOutput, Inferred, KeyProblem, KnownBytes, Missing, RebuildError, RebuildOptions, Rebuilt,
     RebuiltRange, Region, SiblingDoubt, SiblingHeaders, VolumeHeaders, skipped_spans,
 };
 pub use zip_live::{
@@ -258,8 +258,9 @@ pub struct EndBlock {
 pub enum ZipLayout {
     /// One file.
     Single,
-    /// A split (spanned) set, `.z01` ... `.zip`: offsets are each disk's own.
-    Spanned,
+    /// A split (spanned) set, `.z01` ... `.zip`: offsets are each disk's own. `marker`: the walk read the spanning
+    /// signature `PK\x07\x08` at the first disk's start.
+    Spanned { marker: bool },
     /// A plain byte split (`.zip.001` ...): offsets are the joined archive's. The volumes' lengths, and each
     /// member's local header offset in the joined archive (a header can begin in the volume before its data's).
     ByteSplit { volume_lens: Vec<u64>, local_starts: Vec<u64> },
@@ -665,6 +666,44 @@ pub struct MapMember {
     /// RAR 4.x: the unpack version the member's header declares (15, 20, 26, 29, 36), which picks its decoder. `None`
     /// for other formats.
     pub unpack_version: Option<u8>,
+    /// ZIP: the fixed fields of the member's local header as the walk read them, when it read them. None for other
+    /// formats.
+    pub zip_local: Option<ZipLocalHeader>,
+}
+
+/// The 30-byte fixed part of a ZIP local header, as read (APPNOTE 4.3.7).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ZipLocalHeader {
+    pub version_needed: u16,
+    pub flags: u16,
+    pub method: u16,
+    pub mod_time: u16,
+    pub mod_date: u16,
+    pub crc32: u32,
+    pub packed_size: u32,
+    pub unpacked_size: u32,
+    pub name_len: u16,
+    pub extra_len: u16,
+}
+
+impl ZipLocalHeader {
+    /// The 30 bytes as written, signature first.
+    pub fn bytes(&self) -> [u8; 30] {
+        let mut b = [0u8; 30];
+        b[..4].copy_from_slice(b"PK\x03\x04");
+        b[4..6].copy_from_slice(&self.version_needed.to_le_bytes());
+        b[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        b[8..10].copy_from_slice(&self.method.to_le_bytes());
+        b[10..12].copy_from_slice(&self.mod_time.to_le_bytes());
+        b[12..14].copy_from_slice(&self.mod_date.to_le_bytes());
+        b[14..18].copy_from_slice(&self.crc32.to_le_bytes());
+        b[18..22].copy_from_slice(&self.packed_size.to_le_bytes());
+        b[22..26].copy_from_slice(&self.unpacked_size.to_le_bytes());
+        b[26..28].copy_from_slice(&self.name_len.to_le_bytes());
+        b[28..30].copy_from_slice(&self.extra_len.to_le_bytes());
+        b
+    }
 }
 
 fn floor_block(offset: u64) -> u64 {
@@ -1300,6 +1339,7 @@ impl Core {
                                 self.engine = Engine::ZipSplit(Box::new(zip_split::ZipSplitWalker::new(
                                     self.usage.clone(),
                                     &self.options,
+                                    self.magic == zip_split::SPLIT_MARKER,
                                 )));
                                 continue;
                             }

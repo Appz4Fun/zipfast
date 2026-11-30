@@ -1371,6 +1371,7 @@ impl SevenZipWalker {
                 folder: None,
                 dictionary: None,
                 unpack_version: None,
+                zip_local: None,
             };
             if !file.has_stream {
                 members.push(base);

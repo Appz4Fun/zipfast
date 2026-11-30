@@ -18,7 +18,7 @@
 //! header (and, for WinZip AES, the salt and verifier at the start of its data).
 use super::{
     CipherParams, Got, MapChecks, MapEnd, MapError, MapFormat, MapInput, MapMember, MapMethod, MapOptions, MapPiece,
-    MemberMap, OutputMapping, read,
+    MemberMap, OutputMapping, ZipLocalHeader, read,
 };
 use crate::progressive::{FailureKind, ProgressiveFailure, ProgressiveLimits, Resource, Usage};
 use crate::zip::ZipEntry;
@@ -463,5 +463,17 @@ pub(super) fn build_zip_member(
         folder: None,
         dictionary: None,
         unpack_version: None,
+        zip_local: local.map(|l| ZipLocalHeader {
+            version_needed: l.version_needed,
+            flags: l.flags,
+            method: l.method,
+            mod_time: l.mod_time,
+            mod_date: l.mod_date,
+            crc32: l.crc32,
+            packed_size: l.packed_size,
+            unpacked_size: l.unpacked_size,
+            name_len: l.name_len,
+            extra_len: l.extra_len,
+        }),
     }
 }

@@ -22,8 +22,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use zipfast::crypto::{decrypt_cbc, derive_7z_key, derive_rar4_key_iv};
 use zipfast::map::{
-    ByteState, CipherParams, ConfirmedBy, ContainerRebuilder, Crc32Check, HeaderDoubt, HeaderGap, HeaderSource,
-    HeldMembers, KnownBytes, MapChecks, MemberMap, Missing, RebuildOptions, Rebuilt, RebuiltRange, SiblingDoubt,
+    ByteState, CipherParams, ContainerRebuilder, Crc32Check, HeaderDoubt, HeaderGap, HeaderSource, HeldMembers,
+    Inferred, KnownBytes, MapChecks, MemberMap, Missing, RebuildOptions, Rebuilt, RebuiltRange, SiblingDoubt,
     SiblingHeaders,
 };
 
@@ -43,6 +43,8 @@ fn refs(volumes: &[Vec<u8>]) -> Vec<&[u8]> {
 #[derive(Debug, Default)]
 struct Tally {
     rebuilt: u64,
+    /// Inferred bytes: every one right in these honest sets.
+    inferred: u64,
     doubtful: u64,
     doubtful_right: u64,
     missing: Vec<(Range<u64>, Missing)>,
@@ -61,6 +63,10 @@ fn tally(got: &RebuiltRange, volume: &[u8]) -> Tally {
             ByteState::Rebuilt(how) => {
                 assert_eq!(bytes, real, "volume {} bytes {:?} ({how:?}) rebuilt wrong", got.volume, r.range);
                 t.rebuilt += r.range.end - r.range.start;
+            }
+            ByteState::Inferred(how) => {
+                assert_eq!(bytes, real, "volume {} bytes {:?} ({how:?}) inferred wrong", got.volume, r.range);
+                t.inferred += r.range.end - r.range.start;
             }
             ByteState::Missing(Missing::Header(HeaderGap::Doubtful(_))) => {
                 t.doubtful += r.range.end - r.range.start;
@@ -284,7 +290,7 @@ fn rar4_stored_set_rebuilds_every_volume_from_its_siblings() {
         assert_eq!(last[0], (1660..1719, HeaderGap::NotCovered));
         assert_eq!(last[1], (3819..3821, HeaderGap::NeedsData));
         assert_eq!(last[2], (3826..3830, HeaderGap::NeedsData));
-        assert_eq!(t[3].rebuilt, 3839 - 59 - 6);
+        assert_eq!(t[3].rebuilt + t[3].inferred, 3839 - 59 - 6);
     }
 }
 
@@ -368,7 +374,7 @@ fn rar4_first_volume_from_a_later_sibling_needs_rar3_evidence() {
     let held =
         vec![KnownBytes { volume: 1, offset: 0, bytes: head }, KnownBytes { volume: 1, offset: 10220, bytes: tail }];
     let got = rebuild(&map, None, &outs, &vols[0], 0, sib_of(held, 10240));
-    assert!(got.complete(), "{:?}", got.missing().collect::<Vec<_>>());
+    assert!(got.complete_with_inferred(), "{:?}", got.missing().collect::<Vec<_>>());
     // a wrong volume length doubts the end block
     let held =
         vec![KnownBytes { volume: 1, offset: 0, bytes: head }, KnownBytes { volume: 1, offset: 10220, bytes: tail }];
@@ -487,9 +493,10 @@ fn rar4_hostile_siblings_never_rebuild_wrong_bytes() {
 
 fn zip_set(dir: &str, names: &[&str], password: Option<&str>) -> (Vec<Vec<u8>>, MemberMap, Vec<Vec<u8>>) {
     let vols = read_set(dir, names);
-    let map = MemberMap::from_memory(&refs(&vols), names[0], password).unwrap();
+    let mut map = MemberMap::from_memory(&refs(&vols), names[0], password).unwrap();
     assert!(map.complete);
     let outs = outputs(&map, &vols, |_| None);
+    unread_locals(&mut map);
     (vols, map, outs)
 }
 
@@ -521,7 +528,7 @@ fn split_zip_local_headers_rebuild_from_the_central_directory() {
         let t = tally(&got, vol);
         assert_eq!(t.doubtful, 0, "{v}: {t:?}");
         if v < 2 {
-            assert!(got.complete(), "{v}: {t:?}");
+            assert!(got.complete_with_inferred(), "{v}: {t:?}");
         } else {
             // the directory and end record are not rebuilt
             let gaps = header_missing(&t);
@@ -535,10 +542,11 @@ fn split_zip_local_headers_rebuild_from_the_central_directory() {
     let got = rebuild(&map, None, &outs, vol, 0, sib_of(vec![directory_part(&map, &vols)], vol.len()));
     let t = tally(&got, vol);
     assert!(t.missing.is_empty() && t.doubtful > 0 && t.doubtful == t.doubtful_right, "{t:?}");
+    // the spanning signature and the local header's: the format's
     let first = &got.regions[0];
     assert_eq!(
         (first.range.clone(), first.state.clone()),
-        (0..4, ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Fixed)))
+        (0..8, ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Fixed)))
     );
     let got = rebuild_checked(
         &map,
@@ -548,7 +556,7 @@ fn split_zip_local_headers_rebuild_from_the_central_directory() {
         sib_of(vec![directory_part(&map, &vols)], vol.len()),
         article_checks(vol, 0, 256),
     );
-    assert!(got.complete(), "{:?}", got.missing().collect::<Vec<_>>());
+    assert!(got.complete_with_inferred(), "{:?}", got.missing().collect::<Vec<_>>());
     assert!(crc_confirmed(&state_at(&got, 4 + 6)).is_some(), "{:?}", state_at(&got, 4 + 6));
     // without the directory (the other volumes' bytes up to it), nothing
     let dir = directory_part(&map, &vols);
@@ -585,7 +593,7 @@ fn split_zip_descriptors_rebuild_and_described_local_fields_are_doubted() {
             let data_end = map.members[0].pieces.last().unwrap().packed.end;
             let d = got.regions.iter().find(|r| r.range.start == data_end).unwrap();
             assert_eq!(d.range.end - d.range.start, 16);
-            assert_eq!(d.state, ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Directory)));
+            assert_eq!(d.state, ByteState::Inferred(Inferred::Header(HeaderSource::Directory)));
         }
     }
     let (vols, map, outs) = zip_set("zip-split", &["deflated.z01", "deflated.zip"], None);
@@ -617,7 +625,7 @@ fn byte_split_and_single_zips_rebuild_their_local_headers() {
         let checks = doubt_extent(&got).map(|r| checks_over(vol, v, &[r])).unwrap_or_default();
         let t = tally(&rebuild_checked(&map, &outs, vol, v, sib_of(held, vol.len()), checks), vol);
         assert_eq!(t.doubtful, 0, "{v}: {t:?}");
-        rebuilt += t.rebuilt;
+        rebuilt += t.rebuilt + t.inferred;
     }
     let data: u64 = map.members.iter().flat_map(|m| m.pieces.iter()).map(|p| p.packed.end - p.packed.start).sum();
     // noise.bin's local header (39 bytes), and tiny.txt's (38 bytes), which starts at the end of volume 2 and ends
@@ -655,7 +663,7 @@ fn single_zips_rebuild_their_local_headers_from_their_own_directory() {
             .filter(|m| m.method == zipfast::map::MapMethod::Stored)
             .map(|m| m.pieces[0].packed.end - m.pieces[0].packed.start)
             .sum();
-        assert_eq!(t.rebuilt, locals + stored, "{name}: {t:?}");
+        assert_eq!(t.rebuilt + t.inferred, locals + stored, "{name}: {t:?}");
         assert_eq!(t.missing.iter().filter(|(_, m)| matches!(m, Missing::Compressed(_))).count(), compressed);
     }
 }
@@ -740,13 +748,13 @@ fn sevenzip_start_header_rebuilds_from_the_map_and_the_next_header_is_copy_verif
         let sib = sib_of(Vec::new(), vol.len()).next_header(&next).donor_confirmed(true);
         let got = rebuild(&map, None, &outs, vol, v, sib);
         let t = tally(&got, vol);
-        assert!(got.complete(), "{v}: {t:?}");
+        assert!(got.complete_with_inferred(), "{v}: {t:?}");
     }
     // the set's own held bytes of the next header need no confirmation
     let base = vols[0].len() as u64;
     let own = KnownBytes { volume: 1, offset: next_at - base, bytes: &vols[1][(next_at - base) as usize..] };
     let got = rebuild(&map, None, &outs, &vols[1], 1, sib_of(vec![own], vols[1].len()));
-    assert!(got.complete());
+    assert!(got.complete_with_inferred());
     // a changed byte in the donor's next header fails its CRC: not rebuilt
     let mut bad = next.clone();
     bad[5] ^= 1;
@@ -790,7 +798,7 @@ fn sevenzip_encoded_headers_verify_their_packed_streams() {
         assert!(doubts(&got).iter().all(|d| *d == SiblingDoubt::Donor));
         // confirmed by the caller: rebuilt
         let got = rebuild(&map, None, &outs, vol, v, sib.donor_confirmed(true));
-        assert!(got.complete(), "{v}: {:?}", tally(&got, vol));
+        assert!(got.complete_with_inferred(), "{v}: {:?}", tally(&got, vol));
     }
     // trailing junk after a donor's packed stream: its length is wrong, refused even when confirmed
     let mut junk = packed.clone();
@@ -817,7 +825,7 @@ fn sevenzip_encoded_headers_verify_their_packed_streams() {
     let base: u64 = vols[..last as usize].iter().map(|v| v.len() as u64).sum();
     let sib = sib_of(Vec::new(), vol.len()).next_header(&next).encoded_packed(&packed);
     let got = rebuild(&map, Some("password"), &outs, vol, last, sib.clone().donor_confirmed(true));
-    assert!(got.complete(), "{:?}", tally(&got, vol));
+    assert!(got.complete_with_inferred(), "{:?}", tally(&got, vol));
     let got = rebuild(&map, Some("password"), &outs, vol, last, sib.clone());
     let t = tally(&got, vol);
     let in_last = packed_at.end - packed_at.start.max(base) + next.len() as u64;
@@ -840,13 +848,23 @@ fn state_at(got: &RebuiltRange, offset: u64) -> ByteState {
     got.regions.iter().find(|r| r.range.contains(&offset)).unwrap().state.clone()
 }
 
-/// The number of choices a check weighed, when its CRC32 confirmed the byte.
+/// The number of choices a check weighed, when its CRC32 picked the byte.
 fn crc_confirmed(state: &ByteState) -> Option<u32> {
     match state {
-        ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed { by: ConfirmedBy::Crc { candidates } })) => {
-            Some(*candidates)
-        }
+        ByteState::Inferred(Inferred::Crc { candidates }) => Some(*candidates),
         _ => None,
+    }
+}
+
+/// Rebuilt, or inferred (right in these honest sets).
+fn written(state: &ByteState) -> bool {
+    matches!(state, ByteState::Rebuilt(_) | ByteState::Inferred(_))
+}
+
+/// As the map of a dead volume has it: the walk read none of its local headers.
+fn unread_locals(map: &mut MemberMap) {
+    for m in &mut map.members {
+        m.zip_local = None;
     }
 }
 
@@ -875,7 +893,7 @@ fn rar4_end_block_position_needs_the_volume_length_the_map_or_an_article_crc() {
     // the walk recorded where the volume's end block is: certain without the volume's length
     assert_eq!(map.end_blocks.get(1).copied().flatten().map(|e| e.offset), Some(end));
     let got = rebuild(&map, None, &outs, vol, 1, held());
-    assert!(got.complete(), "{:?}", tally(&got, vol));
+    assert!(got.complete_with_inferred(), "{:?}", tally(&got, vol));
     // a map without it (a service block, which the walk does not list, may lie after the data): a guess, even
     // with the map complete
     let mut unrecorded = map.clone();
@@ -885,9 +903,9 @@ fn rar4_end_block_position_needs_the_volume_length_the_map_or_an_article_crc() {
     assert_eq!(state_at(&got, end + 3), sibling(SiblingDoubt::Layout));
     // the volume's length, or the article's CRC32, confirms it
     let got = rebuild(&unrecorded, None, &outs, vol, 1, held().volume_len(vol.len() as u64));
-    assert!(got.complete(), "{:?}", tally(&got, vol));
+    assert!(got.complete_with_inferred(), "{:?}", tally(&got, vol));
     let got = rebuild_checked(&unrecorded, &outs, vol, 1, held(), article_checks(vol, 1, 4096));
-    assert!(got.complete(), "{:?}", tally(&got, vol));
+    assert!(got.complete_with_inferred(), "{:?}", tally(&got, vol));
     assert!(crc_confirmed(&state_at(&got, end + 3)).is_some(), "{:?}", state_at(&got, end + 3));
     // a wrong CRC32 leaves it doubtful
     let mut checks = article_checks(vol, 1, 4096);
@@ -924,7 +942,7 @@ fn rar4_more_volumes_with_a_truncated_map_is_doubted_unless_given() {
             assert!(refused, "{state:?}");
         } else {
             tally(&got, vol);
-            assert_eq!(state_at(&got, end + 3), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Sibling)));
+            assert_eq!(state_at(&got, end + 3), ByteState::Inferred(Inferred::Header(HeaderSource::Sibling)));
         }
     }
 }
@@ -947,7 +965,7 @@ fn rar4_main_header_and_end_block_come_only_from_vouched_siblings() {
     let got =
         rebuild(&map, None, &outs, vol, 1, sib_of(vec![KnownBytes { volume: 2, offset: 0, bytes: &head }], 10240));
     tally(&got, vol);
-    assert!(!matches!(state_at(&got, 0), ByteState::Rebuilt(_)));
+    assert!(!written(&state_at(&got, 7)));
 
     // the authenticity flag doubts the main header (and a block may follow the data, so the end block is refused)
     let mut head = vols[2][..80].to_vec();
@@ -992,11 +1010,24 @@ struct Entry<'a> {
     /// Extra fields of the local header (after a Python ZIP64 field) and of the directory record.
     local_extra: &'a [u8],
     central_extra: &'a [u8],
+    /// The local header says a signed data descriptor follows (zero CRC and sizes), the record does not.
+    local_streamed: bool,
+    /// The local header's version needed, when not the record's.
+    local_version: Option<u16>,
 }
 
 impl<'a> Entry<'a> {
     fn new(name: &'a [u8], data: &'a [u8]) -> Self {
-        Self { name, data, descriptor: None, python64: false, local_extra: &[], central_extra: &[] }
+        Self {
+            name,
+            data,
+            descriptor: None,
+            python64: false,
+            local_extra: &[],
+            central_extra: &[],
+            local_streamed: false,
+            local_version: None,
+        }
     }
 }
 
@@ -1015,10 +1046,12 @@ fn zip_member(e: &Entry<'_>, disk: u16, offset: u32) -> (Vec<u8>, Vec<u8>) {
     }
     extra.extend_from_slice(e.local_extra);
     let mut local = b"PK\x03\x04".to_vec();
-    for f in [vneed, flags, 0, 0x6000, 0x5821] {
+    let local_flags = if e.local_streamed { flags | 8 } else { flags };
+    for f in [e.local_version.unwrap_or(vneed), local_flags, 0, 0x6000, 0x5821] {
         local.extend_from_slice(&f.to_le_bytes());
     }
     let sizes = match (e.descriptor, e.python64) {
+        _ if e.local_streamed => [0, 0, 0],
         (Some(_), _) => [0, 0, 0],
         (None, true) => [crc, u32::MAX, u32::MAX],
         (None, false) => [crc, n, n],
@@ -1031,7 +1064,7 @@ fn zip_member(e: &Entry<'_>, disk: u16, offset: u32) -> (Vec<u8>, Vec<u8>) {
     local.extend_from_slice(e.name);
     local.extend_from_slice(&extra);
     local.extend_from_slice(e.data);
-    if let Some(signed) = e.descriptor {
+    if let Some(signed) = e.descriptor.or(e.local_streamed.then_some(true)) {
         if signed {
             local.extend_from_slice(b"PK\x07\x08");
         }
@@ -1113,7 +1146,8 @@ fn zip_python_style_zip64_local_header_is_doubted() {
     let zip =
         build_zip(&[Entry { python64: true, ..Entry::new(b"big.bin", &big) }, Entry::new(b"small.txt", b"hello")]);
     let vols = vec![zip];
-    let map = MemberMap::from_memory(&refs(&vols), "py.zip", None).unwrap();
+    let mut map = MemberMap::from_memory(&refs(&vols), "py.zip", None).unwrap();
+    unread_locals(&mut map);
     let outs = outputs(&map, &vols, |_| None);
     let vol = &vols[0];
     // the directory, and small.txt's local header (it vouches for nothing: no field is inferred from another member)
@@ -1122,18 +1156,28 @@ fn zip_python_style_zip64_local_header_is_doubted() {
     let t = tally(&got, vol);
     assert!(t.doubtful > 0, "{t:?}");
     // big.bin: version needed and sizes ZIP64 (its local extra field is longer than the record's), the extra field
-    // and the other fields guesses; its CRC is the record's
+    // and the other fields guesses, its CRC too (the local flags may differ from the record's); its method inferred
     assert_eq!(state_at(&got, 4), sibling(SiblingDoubt::Zip64));
     assert_eq!(state_at(&got, 18), sibling(SiblingDoubt::Zip64));
     assert_eq!(state_at(&got, 22), sibling(SiblingDoubt::Zip64));
     assert_eq!(state_at(&got, 6), sibling(SiblingDoubt::LocalFields));
     assert_eq!(state_at(&got, 30), sibling(SiblingDoubt::LocalFields));
     assert_eq!(state_at(&got, 30 + 7), sibling(SiblingDoubt::LocalExtra));
-    assert_eq!(state_at(&got, 14), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Directory)));
-    // small.txt (held, so not rebuilt over): no ZIP64, so its CRC and sizes are certain, its other fields guesses
+    assert_eq!(state_at(&got, 14), sibling(SiblingDoubt::LocalFields));
+    assert_eq!(state_at(&got, 8), ByteState::Inferred(Inferred::Header(HeaderSource::Directory)));
+    // small.txt: no ZIP64, but its sizes too are a guess until checked
     let small = map.members[1].pieces[0].header.start;
     assert_eq!(state_at(&got, small + 4), sibling(SiblingDoubt::LocalFields));
-    assert_eq!(state_at(&got, small + 18), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Directory)));
+    assert_eq!(state_at(&got, small + 18), sibling(SiblingDoubt::LocalFields));
+    // the map's walk read the local headers: their fixed fields are certain, only the names and extra fields guesses
+    let map = MemberMap::from_memory(&refs(&vols), "py.zip", None).unwrap();
+    let got = rebuild(&map, None, &outs, vol, 0, sib_of(vec![directory_part(&map, &vols)], vol.len()));
+    tally(&got, vol);
+    for o in [4, 14, 18, 26] {
+        assert_eq!(state_at(&got, o), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Map)), "{o}");
+    }
+    assert_eq!(state_at(&got, 30), sibling(SiblingDoubt::LocalFields));
+    assert_eq!(state_at(&got, 30 + 7), sibling(SiblingDoubt::LocalExtra));
 }
 
 #[test]
@@ -1141,7 +1185,8 @@ fn zip_nested_zip_in_a_held_piece_is_not_taken_for_the_directory() {
     let inner = build_zip(&[Entry::new(b"in.txt", b"inner data")]);
     let outer = build_zip(&[Entry::new(b"a.txt", b"first"), Entry::new(b"inner.zip", &inner)]);
     let vols = vec![outer];
-    let map = MemberMap::from_memory(&refs(&vols), "outer.zip", None).unwrap();
+    let mut map = MemberMap::from_memory(&refs(&vols), "outer.zip", None).unwrap();
+    unread_locals(&mut map);
     let outs = outputs(&map, &vols, |_| None);
     let vol = &vols[0];
     let p = &map.members[1].pieces[0];
@@ -1187,7 +1232,8 @@ fn byte_split_descriptor_straddling_a_boundary_is_placed_by_the_next_header() {
     // the 16-byte signed descriptor: 12 bytes at the end of volume 0 (as long as an unsigned one), or all in volume 1
     for cut in [desc + 12, desc] {
         let vols = vec![zip[..cut].to_vec(), zip[cut..].to_vec()];
-        let map = MemberMap::from_memory(&refs(&vols), "x.zip.001", None).unwrap();
+        let mut map = MemberMap::from_memory(&refs(&vols), "x.zip.001", None).unwrap();
+        unread_locals(&mut map);
         assert!(matches!(map.zip_layout, Some(zipfast::map::ZipLayout::ByteSplit { .. })));
         let outs = outputs(&map, &vols, |_| None);
         for v in 0..2u32 {
@@ -1200,7 +1246,7 @@ fn byte_split_descriptor_straddling_a_boundary_is_placed_by_the_next_header() {
             if (v == 0 && cut > desc) || v == 1 {
                 assert_eq!(
                     state_at(&got, at),
-                    ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Directory)),
+                    ByteState::Inferred(Inferred::Header(HeaderSource::Directory)),
                     "{cut} {v}"
                 );
             }
@@ -1221,9 +1267,10 @@ fn spanned_descriptor_at_a_volume_end_needs_the_next_volume_to_start_with_a_head
     disk1.extend_from_slice(&cd);
     disk1.extend_from_slice(&end_record(1, 1, 2, 2, cd.len() as u32, cd_at));
     let vols = vec![disk0, disk1];
-    let map = MemberMap::from_memory(&refs(&vols), "s.z01", None).unwrap();
+    let mut map = MemberMap::from_memory(&refs(&vols), "s.z01", None).unwrap();
+    unread_locals(&mut map);
     assert_eq!(map.volumes, 2);
-    assert_eq!(map.zip_layout, Some(zipfast::map::ZipLayout::Spanned));
+    assert_eq!(map.zip_layout, Some(zipfast::map::ZipLayout::Spanned { marker: true }));
     let outs = outputs(&map, &vols, |_| None);
     let vol = &vols[0];
     let desc = vol.len() as u64 - 16;
@@ -1233,7 +1280,7 @@ fn spanned_descriptor_at_a_volume_end_needs_the_next_volume_to_start_with_a_head
     assert!(map.members[1].pieces[0].volume == 1 && map.members[1].pieces[0].header.start == 0);
     let got = rebuild(&map, None, &outs, vol, 0, sib_of(vec![dir], vol.len()));
     tally(&got, vol);
-    assert_eq!(state_at(&got, desc), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Directory)));
+    assert_eq!(state_at(&got, desc), ByteState::Inferred(Inferred::Header(HeaderSource::Directory)));
     // without the length, the volume's end is no structure boundary
     let got = rebuild(&map, None, &outs, vol, 0, SiblingHeaders::new().held(vec![dir]));
     tally(&got, vol);
@@ -1308,7 +1355,7 @@ fn zip_local_header_in_a_dead_volume_is_confirmed_by_its_article_crc() {
     let got = rebuild_checked(&map, &outs, vol, 0, held(), article_checks(vol, 0, 750));
     tally(&got, vol);
     for o in header.clone() {
-        assert!(matches!(state_at(&got, o), ByteState::Rebuilt(_)), "{o}");
+        assert!(written(&state_at(&got, o)), "{o}");
     }
     assert!(crc_confirmed(&state_at(&got, header.start + 6)).is_some(), "{:?}", state_at(&got, header.start + 6));
     // a check that fails leaves the guesses doubtful
@@ -1321,7 +1368,7 @@ fn zip_local_header_in_a_dead_volume_is_confirmed_by_its_article_crc() {
     let mut rb = ContainerRebuilder::new(&map, None);
     let mut options = RebuildOptions::new().siblings(held()).checks(article_checks(vol, 0, 750));
     let got = rb.rebuild(0, 0..20, &mut held_of(&outs), &mut options).unwrap();
-    assert!(got.complete(), "{:?}", got.missing().collect::<Vec<_>>());
+    assert!(got.complete_with_inferred(), "{:?}", got.missing().collect::<Vec<_>>());
     assert_eq!(&got.bytes[..], &vol[..20]);
     // an article with a byte neither rebuilt nor known cannot confirm
     let mut rb = ContainerRebuilder::new(&map, None);
@@ -1342,7 +1389,7 @@ fn zip_local_header_in_a_dead_volume_is_confirmed_by_its_article_crc() {
         let got = rb.rebuild(0, range.clone(), &mut held_of(&outs), &mut options).unwrap();
         tally(&got, vol);
         if accept_real {
-            assert!(got.complete());
+            assert!(got.complete_with_inferred());
         } else {
             assert_eq!(state_at(&got, header.start + 6), sibling(SiblingDoubt::LocalFields));
         }
@@ -1356,7 +1403,8 @@ fn zip_python_style_zip64_guesses_are_confirmed_by_a_crc() {
     let zip =
         build_zip(&[Entry { python64: true, ..Entry::new(b"big.bin", &big) }, Entry::new(b"small.txt", b"hello")]);
     let vols = vec![zip];
-    let map = MemberMap::from_memory(&refs(&vols), "py.zip", None).unwrap();
+    let mut map = MemberMap::from_memory(&refs(&vols), "py.zip", None).unwrap();
+    unread_locals(&mut map);
     let outs = outputs(&map, &vols, |_| None);
     let vol = &vols[0];
     // the first candidate for the sizes is the record's (no ZIP64 in it); the check picks the saturated ones
@@ -1389,7 +1437,7 @@ fn crcs_computed_from_known_bytes_are_not_kept_for_later_calls() {
     let mut rb = ContainerRebuilder::new(&map, None);
     let mut options = RebuildOptions::new().siblings(sib_of(siblings(&map, &vols, v), vol.len())).known(vec![known]);
     let got = rb.rebuild(v, end..vol.len() as u64, &mut held_of(&outs), &mut options).unwrap();
-    assert!(got.complete(), "{:?}", got.missing().collect::<Vec<_>>());
+    assert!(got.complete_with_inferred(), "{:?}", got.missing().collect::<Vec<_>>());
     let mut options = RebuildOptions::new().siblings(sib_of(siblings(&map, &vols, v), vol.len()));
     let got = rb.rebuild(v, end..vol.len() as u64, &mut held_of(&outs), &mut options).unwrap();
     assert!(got.missing().any(|r| r.state == ByteState::Missing(Missing::Header(HeaderGap::NeedsData))));
@@ -1460,34 +1508,61 @@ fn forge_crc(data: &mut [u8], p: usize, q: usize) {
 }
 
 #[test]
-fn sevenzip_donor_next_header_is_never_confirmed_by_article_crcs() {
-    // the encoded header: its packed stream has no CRC32 of its own, so an article's confirms it; the next header
-    // (the encoded header) stays the donor's guess
+fn sevenzip_donor_headers_are_never_confirmed_by_article_crcs() {
+    // the encoded header: neither its next header (the encoded header) nor its packed stream from a donor is
+    // confirmed by an article CRC32; the caller's test confirms them
     let (vols, map, outs, next, packed, packed_at) = encoded_set("enc", None);
     let last = vols.len() as u32 - 1;
     let vol = &vols[last as usize];
     let base: u64 = vols[..last as usize].iter().map(|v| v.len() as u64).sum();
     let next_at = packed_at.end - base;
     let sib = sib_of(Vec::new(), vol.len()).next_header(&next).encoded_packed(&packed);
-    // one article over the packed stream's bytes in this volume, one over the next header
     let packed_here = packed_at.start.max(base) - base..next_at;
     let next_here = next_at..next_at + next.len() as u64;
-    let checks = checks_over(vol, last, &[packed_here.clone(), next_here.clone()]);
-    let got = rebuild_checked(&map, &outs, vol, last, sib.clone(), checks);
-    tally(&got, vol);
-    for o in next_here.clone() {
-        assert_eq!(state_at(&got, o), sibling(SiblingDoubt::Donor), "{o}");
+    for checks in [
+        checks_over(vol, last, &[packed_here.clone(), next_here.clone()]),
+        check_over(vol, last, packed_here.start..next_here.end),
+    ] {
+        let got = rebuild_checked(&map, &outs, vol, last, sib.clone(), checks);
+        tally(&got, vol);
+        for o in packed_here.start..next_here.end {
+            assert_eq!(state_at(&got, o), sibling(SiblingDoubt::Donor), "{o}");
+        }
     }
-    for o in packed_here.clone() {
-        assert_eq!(crc_confirmed(&state_at(&got, o)), Some(1), "{o}");
-    }
-    // one article over both: the next header changes no CRC32 over all of it, so the packed stream is still
-    // confirmed and the next header still not
-    let checks = check_over(vol, last, packed_here.start..next_here.end);
-    let got = rebuild_checked(&map, &outs, vol, last, sib.clone(), checks);
+    let range = packed_here.start..next_here.end;
+    let real = vol[range.start as usize..range.end as usize].to_vec();
+    let mut test = |c: &zipfast::map::Candidate<'_>| c.bytes == real.as_slice();
+    let mut rb = ContainerRebuilder::new(&map, None);
+    let mut options = RebuildOptions::new().siblings(sib.clone()).confirm(&mut test);
+    let got = rb.rebuild(last, range.clone(), &mut held_of(&outs), &mut options).unwrap();
     tally(&got, vol);
-    assert_eq!(state_at(&got, next_here.start), sibling(SiblingDoubt::Donor));
-    assert_eq!(crc_confirmed(&state_at(&got, packed_here.start)), Some(1));
+    assert!(got.complete(), "{:?}", got.regions);
+    assert_eq!(state_at(&got, range.start), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed)));
+
+    // a donor packed stream changed where the decode does not look, with the article CRC32 fitted to it (the author
+    // reads the public yEnc CRC32 and solves 4 bytes): still a guess
+    let mut forged_any = false;
+    for i in 0..packed.len() {
+        let mut bad = packed.clone();
+        bad[i] ^= 0x10;
+        let sib = sib_of(Vec::new(), vol.len()).next_header(&next).encoded_packed(&bad);
+        let at = packed_at.start + i as u64;
+        if at < base {
+            continue;
+        }
+        let o = at - base;
+        let got = rebuild(&map, None, &outs, vol, last, sib.clone());
+        if state_at(&got, o) != sibling(SiblingDoubt::Donor) {
+            continue; // it does not decode to the stated header: refused
+        }
+        forged_any = true;
+        let mut posted = vol.clone();
+        posted[o as usize] ^= 0x10;
+        let checks = check_over(&posted, last, packed_here.start..next_here.end);
+        let got = rebuild_checked(&map, &outs, vol, last, sib, checks);
+        assert_eq!(state_at(&got, o), sibling(SiblingDoubt::Donor), "{i}");
+    }
+    assert!(forged_any);
     // a wrong check confirms nothing
     let mut checks = article_checks(vol, last, 128);
     for c in &mut checks {
@@ -1554,7 +1629,8 @@ fn zip_info_zip_extra_fields_are_never_confirmed_by_a_crc_alone() {
         .map(|n| Entry { local_extra: &local, central_extra: &central, ..Entry::new(n.as_bytes(), b"some data") })
         .collect();
     let vols = vec![build_zip(&entries)];
-    let map = MemberMap::from_memory(&refs(&vols), "infozip.zip", None).unwrap();
+    let mut map = MemberMap::from_memory(&refs(&vols), "infozip.zip", None).unwrap();
+    unread_locals(&mut map);
     let outs = outputs(&map, &vols, |_| None);
     let vol = &vols[0];
     let sib = || sib_of(vec![directory_part(&map, &vols)], vol.len());
@@ -1576,7 +1652,8 @@ fn zip_info_zip_extra_fields_are_never_confirmed_by_a_crc_alone() {
     let other = [0x99, 0x99, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     let vols =
         vec![build_zip(&[Entry { python64: true, central_extra: &other, ..Entry::new(b"big.bin", &[7u8; 100]) }])];
-    let map = MemberMap::from_memory(&refs(&vols), "chance.zip", None).unwrap();
+    let mut map = MemberMap::from_memory(&refs(&vols), "chance.zip", None).unwrap();
+    unread_locals(&mut map);
     let outs = outputs(&map, &vols, |_| None);
     let vol = &vols[0];
     let got = rebuild(&map, None, &outs, vol, 0, sib_of(vec![directory_part(&map, &vols)], vol.len()));
@@ -1593,7 +1670,8 @@ fn zip_guess_choices_are_shared_by_every_header_of_a_check() {
     let entries: Vec<Entry<'_>> =
         names.iter().zip(&data).map(|(n, d)| Entry { python64: true, ..Entry::new(n.as_bytes(), d) }).collect();
     let vols = vec![build_zip(&entries)];
-    let map = MemberMap::from_memory(&refs(&vols), "py8.zip", None).unwrap();
+    let mut map = MemberMap::from_memory(&refs(&vols), "py8.zip", None).unwrap();
+    unread_locals(&mut map);
     let outs = outputs(&map, &vols, |_| None);
     let vol = &vols[0];
     let dir = directory_part(&map, &vols);
@@ -1619,7 +1697,8 @@ fn zip_guess_choices_are_shared_by_every_header_of_a_check() {
     let mut with = entries.clone();
     with.push(Entry { descriptor: Some(true), ..Entry::new(b"streamed.txt", b"streamed data") });
     let vols = vec![build_zip(&with)];
-    let map = MemberMap::from_memory(&refs(&vols), "py9.zip", None).unwrap();
+    let mut map = MemberMap::from_memory(&refs(&vols), "py9.zip", None).unwrap();
+    unread_locals(&mut map);
     let outs = outputs(&map, &vols, |_| None);
     let vol = &vols[0];
     let dir = directory_part(&map, &vols);
@@ -1633,16 +1712,14 @@ fn zip_guess_choices_are_shared_by_every_header_of_a_check() {
     let mut options = RebuildOptions::new().siblings(sib_of(vec![dir], vol.len())).confirm(&mut test);
     let got = rb.rebuild(0, 0..dir.offset, &mut held_of(&outs), &mut options).unwrap();
     tally(&got, vol);
-    assert_eq!(
-        state_at(&got, 18),
-        ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed { by: ConfirmedBy::Hook }))
-    );
+    assert_eq!(state_at(&got, 18), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed)));
 }
 
 #[test]
 fn zip_many_empty_members_rebuild_over_articles_in_bounded_time() {
-    // 50,000 empty stored members (and a few Python-style ZIP64 ones): a local header every ~40 bytes, rebuilt
-    // over articles. Nothing in the rebuild may be quadratic in the headers.
+    // 50,000 stored members of one byte (and a few Python-style ZIP64 ones): a local header every ~40 bytes, each
+    // with its own data, rebuilt over calls the article checks do not line up with. Nothing in the rebuild may be
+    // quadratic in the members.
     let names: Vec<String> = (0..50_000).map(|i| format!("e{i:06}")).collect();
     let big = [9u8; 30];
     let entries: Vec<Entry<'_>> = names
@@ -1652,12 +1729,13 @@ fn zip_many_empty_members_rebuild_over_articles_in_bounded_time() {
             if i % 10_000 == 5 {
                 Entry { python64: true, ..Entry::new(n.as_bytes(), &big) }
             } else {
-                Entry::new(n.as_bytes(), b"")
+                Entry::new(n.as_bytes(), b"x")
             }
         })
         .collect();
     let vols = vec![build_zip(&entries)];
-    let map = MemberMap::from_memory(&refs(&vols), "many.zip", None).unwrap();
+    let mut map = MemberMap::from_memory(&refs(&vols), "many.zip", None).unwrap();
+    unread_locals(&mut map);
     assert_eq!(map.members.len(), 50_000);
     let outs = outputs(&map, &vols, |_| None);
     let vol = &vols[0];
@@ -1667,7 +1745,7 @@ fn zip_many_empty_members_rebuild_over_articles_in_bounded_time() {
     let mut options = RebuildOptions::new().siblings(sib_of(vec![dir], vol.len())).checks(article_checks(
         &vol[..dir.offset as usize],
         0,
-        16 * 1024,
+        16_000,
     ));
     let article = 384 * 1024u64;
     let mut at = 0;
@@ -1683,4 +1761,133 @@ fn zip_many_empty_members_rebuild_over_articles_in_bounded_time() {
     let took = started.elapsed();
     assert!(confirmed > 0);
     assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+}
+
+#[test]
+fn zip_local_flags_that_differ_from_the_record_are_never_taken_from_it() {
+    // the local header says a descriptor follows, with zero CRC and sizes; the record has flags 0 and the values.
+    // Extractors read it fine.
+    let vols = vec![build_zip(&[Entry { local_streamed: true, ..Entry::new(b"a.txt", b"local and record differ") }])];
+    let map = MemberMap::from_memory(&refs(&vols), "mismatch.zip", None).unwrap();
+    let outs = outputs(&map, &vols, |_| None);
+    let vol = &vols[0];
+    let dir = directory_part(&map, &vols);
+    let header = map.members[0].pieces[0].header.clone();
+    // the walk read the local header: its fields are the local header's, certain
+    assert_eq!(map.members[0].zip_local.map(|l| l.flags), Some(8));
+    let got = rebuild(&map, None, &outs, vol, 0, sib_of(vec![dir], vol.len()));
+    tally(&got, vol);
+    for o in [6, 14, 18] {
+        assert_eq!(state_at(&got, o), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Map)), "{o}");
+    }
+    // unread: the record's flags, CRC and sizes are guesses, and no check confirms them (the truth is not among
+    // the choices)
+    let mut unread = map.clone();
+    unread_locals(&mut unread);
+    for checks in [Vec::new(), check_over(vol, 0, 0..dir.offset), check_over(vol, 0, header.clone())] {
+        let got = rebuild_checked(&unread, &outs, vol, 0, sib_of(vec![dir], vol.len()), checks);
+        let t = tally(&got, vol);
+        for o in [6, 14, 18, 22] {
+            assert!(!written(&state_at(&got, o)), "{o}: {:?}", state_at(&got, o));
+        }
+        assert!(t.doubtful > t.doubtful_right);
+    }
+}
+
+#[test]
+fn two_records_that_disagree_over_one_place_are_both_refused() {
+    // two directory records of one described local header with different CRC32s: the data descriptor each gives
+    // differs, and neither is taken
+    let e = Entry { descriptor: Some(true), ..Entry::new(b"a.bin", b"shared data") };
+    let (local, rec) = zip_member(&e, 0, 0);
+    let mut other = rec.clone();
+    other[16] ^= 0x5a;
+    let cd = [rec.clone(), other].concat();
+    let mut zip = local.clone();
+    let cd_at = zip.len() as u32;
+    zip.extend_from_slice(&cd);
+    zip.extend_from_slice(&end_record(0, 0, 2, 2, cd.len() as u32, cd_at));
+    let vols = vec![zip];
+    let mut map = MemberMap::from_memory(&refs(&vols), "twice.zip", None).unwrap();
+    unread_locals(&mut map);
+    let outs = outputs(&map, &vols, |_| None);
+    let vol = &vols[0];
+    let dir = KnownBytes { volume: 0, offset: u64::from(cd_at), bytes: &vol[cd_at as usize..] };
+    let got = rebuild(&map, None, &outs, vol, 0, sib_of(vec![dir], vol.len()));
+    tally(&got, vol);
+    let desc = u64::from(cd_at) - 16;
+    for o in desc..u64::from(cd_at) {
+        assert!(
+            matches!(&state_at(&got, o), ByteState::Missing(Missing::Header(HeaderGap::Refused(why))) if why.contains("disagree")),
+            "{o}: {:?}",
+            state_at(&got, o)
+        );
+    }
+}
+
+#[test]
+fn confirmations_that_known_bytes_made_possible_are_not_kept() {
+    // a described member with a ZIP64 field appended to its local extra field and its own version needed: 2 x 2 x 3
+    // x 2 = 24 choices, more than a CRC32 alone may decide. Known bytes over the version needed rule one out: 12.
+    let data = b"described member data";
+    let cd_extra = [0x99, 0x99, 4, 0, 1, 2, 3, 4];
+    let mut local_extra = cd_extra.to_vec();
+    local_extra.extend_from_slice(&1u16.to_le_bytes());
+    local_extra.extend_from_slice(&16u16.to_le_bytes());
+    local_extra.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    local_extra.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    let e = Entry {
+        descriptor: Some(true),
+        local_extra: &local_extra,
+        central_extra: &cd_extra,
+        ..Entry::new(b"d.bin", data)
+    };
+    let vols = vec![build_zip(&[e])];
+    let mut map = MemberMap::from_memory(&refs(&vols), "known.zip", None).unwrap();
+    unread_locals(&mut map);
+    let outs = outputs(&map, &vols, |_| None);
+    let vol = &vols[0];
+    let dir = directory_part(&map, &vols);
+    let checks = check_over(vol, 0, 0..dir.offset);
+    let sib = || sib_of(vec![dir], vol.len());
+    let mut rb = ContainerRebuilder::new(&map, None);
+    let mut options = RebuildOptions::new().siblings(sib()).checks(checks.clone());
+    let got = rb.rebuild(0, 0..dir.offset, &mut held_of(&outs), &mut options).unwrap();
+    tally(&got, vol);
+    assert_eq!(state_at(&got, 14), sibling(SiblingDoubt::Descriptor), "24 choices");
+    let known = KnownBytes { volume: 0, offset: 4, bytes: &vol[4..6] };
+    let mut options = RebuildOptions::new().siblings(sib()).checks(checks.clone()).known(vec![known]);
+    let got = rb.rebuild(0, 0..dir.offset, &mut held_of(&outs), &mut options).unwrap();
+    tally(&got, vol);
+    assert_eq!(crc_confirmed(&state_at(&got, 14)), Some(12));
+    // the same check in a later call without the known bytes: 24 choices again
+    let mut options = RebuildOptions::new().siblings(sib()).checks(checks);
+    let got = rb.rebuild(0, 0..dir.offset, &mut held_of(&outs), &mut options).unwrap();
+    tally(&got, vol);
+    assert_eq!(state_at(&got, 14), sibling(SiblingDoubt::Descriptor));
+}
+
+#[test]
+fn inferred_bytes_are_written_but_not_counted_rebuilt() {
+    let (vols, map, outs) = stored_rar4();
+    let vol = &vols[1];
+    let got = rebuild(&map, None, &outs, vol, 1, sib_of(siblings(&map, &vols, 1), vol.len()));
+    let t = tally(&got, vol);
+    // the signature is the format's; the main, file and end headers are the siblings'
+    assert_eq!(state_at(&got, 0), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Fixed)));
+    assert_eq!(state_at(&got, 7), ByteState::Inferred(Inferred::Header(HeaderSource::Sibling)));
+    assert!(t.inferred > 0);
+    assert!(!got.complete() && got.complete_with_inferred());
+    assert_eq!(got.inferred_len(), t.inferred);
+    assert_eq!(got.rebuilt_len(), t.rebuilt);
+    assert_eq!(got.written_len(), t.rebuilt + t.inferred);
+    // the caller's test passes the range: every inferred byte is rebuilt
+    let real = vol.clone();
+    let mut test = |c: &zipfast::map::Candidate<'_>| c.bytes == &real[c.range.start as usize..c.range.end as usize];
+    let mut rb = ContainerRebuilder::new(&map, None);
+    let mut options = RebuildOptions::new().siblings(sib_of(siblings(&map, &vols, 1), vol.len())).confirm(&mut test);
+    let got = rb.rebuild(1, 0..vol.len() as u64, &mut held_of(&outs), &mut options).unwrap();
+    tally(&got, vol);
+    assert!(got.complete());
+    assert_eq!(state_at(&got, 7), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed)));
 }

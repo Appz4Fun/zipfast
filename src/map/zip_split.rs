@@ -201,11 +201,15 @@ pub(super) struct ZipSplitWalker {
     handles: u64,
     /// Where each local header and the central directory start, in order: a member's data must end before the next.
     starts: Vec<Pos>,
+    /// Volume 0 starts with the spanning signature (read by the format detection).
+    marker: bool,
 }
 
 impl ZipSplitWalker {
-    pub(super) fn new(usage: Usage, options: &MapOptions) -> Self {
+    /// `marker`: volume 0 was read to start with the spanning signature.
+    pub(super) fn new(usage: Usage, options: &MapOptions, marker: bool) -> Self {
         Self {
+            marker,
             usage,
             limits: zip_limits(&options.limits),
             first_name: options.first_name.clone(),
@@ -737,7 +741,7 @@ impl ZipSplitWalker {
             members: std::mem::take(&mut self.members),
             folders: Vec::new(),
             seven_zip: None,
-            zip_layout: Some(super::ZipLayout::Spanned),
+            zip_layout: Some(super::ZipLayout::Spanned { marker: self.marker }),
             end_blocks: Vec::new(),
         }
     }
