@@ -465,6 +465,10 @@ pub struct VerifiedNextHeader {
 /// `limits.header_bytes` (before anything is decoded), then the decode through the member map's own decoder and
 /// the CRC of its output; last, the parse of the plain header into its folders and members, as
 /// [`crate::map::MemberMap::from_memory_with`] does it. `packed` is ignored for a plain or empty header.
+///
+/// Unlike the member map, an encoded header nested inside another encoded header is refused
+/// ([`HeaderError::Catalogue`] `Unsupported`): 7-Zip does not write them. A next header longer than
+/// `limits.header_bytes` is refused ([`HeaderError::NextHeaderTooLarge`]) as the member map would.
 pub fn verify_next_header(
     start: &StartHeader,
     next_bytes: &[u8],
@@ -494,6 +498,12 @@ fn verify(
     password: Option<&str>,
 ) -> Result<VerifiedNextHeader, HeaderError> {
     start.check_seal()?;
+    // The member map charges the next header's own length to `header_bytes` before reading it, so a header over the
+    // cap would pass here and then fail the walk once written: refuse it the same way first.
+    let max = limits.header_bytes;
+    if start.next_header_size > max {
+        return Err(HeaderError::NextHeaderTooLarge { size: start.next_header_size, max });
+    }
     let kind = start.check_next_header_with(next_bytes, limits.clone())?;
     let packed = match &kind {
         NextHeaderKind::Empty => return Ok(VerifiedNextHeader { kind, members: 0, folders: 0 }),

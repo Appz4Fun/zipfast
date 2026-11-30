@@ -465,6 +465,10 @@ fn verify_passes_real_plain_and_encoded_headers() {
     // A packed stream given for a plain header is ignored; an empty archive verifies as empty.
     let (start, next) = split(&fixture("store_method.7z"));
     assert!(verify_next_header(&start, &next, Some(b"junk"), ProgressiveLimits::default()).is_ok());
+    // A next header over the header-bytes cap is refused, as the member map would refuse it once written.
+    let small = ProgressiveLimits { header_bytes: next.len() as u64 - 1, ..ProgressiveLimits::default() };
+    let got = verify_next_header(&start, &next, None, small);
+    assert!(matches!(got, Err(HeaderError::NextHeaderTooLarge { .. })), "{got:?}");
     let empty = StartHeader::parse(&start_bytes(0, 0, 0)).unwrap();
     let verified = verify_next_header(&empty, &[], None, ProgressiveLimits::default()).unwrap();
     assert_eq!((verified.kind, verified.members, verified.folders), (NextHeaderKind::Empty, 0, 0));
