@@ -1288,8 +1288,8 @@ fn a_whole_member_whose_deflate_runs_past_its_packed_size_keeps_what_decodes() {
 
 /// A stored streamed member (flag 0x0008, CRC and sizes 0) cut before its data descriptor, with no central
 /// directory, whose bytes happen to match the CRC of 0 (none at all, or `9d 0a d9 6d`): it is still cut, so the read
-/// fails as truncated in 7z mode with `Emit` (as with `Withhold`) and is never reported whole. Bytes that don't match
-/// fail the same way.
+/// fails as truncated in 7z mode with `Emit` (as with `Withhold`) and is never reported whole, and the whole-archive
+/// run fails it too (in 7z mode and with salvage alone). Bytes that don't match fail the same way.
 #[test]
 fn a_cut_stored_streamed_member_whose_bytes_match_crc_0_still_fails_as_cut() {
     let dir = tempfile::tempdir().unwrap();
@@ -1325,6 +1325,21 @@ fn a_cut_stored_streamed_member_whose_bytes_match_crc_0_still_fails_as_cut() {
                 None => &error,
             };
             assert!(matches!(cause, zipfast::error::Error::Truncated), "{label} {unverified:?}: {error:?}");
+        }
+        // the whole-archive run: the member fails (kept with keep_broken), in 7z mode and with salvage alone
+        for (mode, seven_zip) in [("7z", true), ("salvage", false)] {
+            let dest = dir.path().join(format!("{label}-{mode}"));
+            let options = if seven_zip {
+                seven_zip_mode(&dest, UnverifiedOutput::Emit)
+            } else {
+                Options { salvage_truncated_zip: true, ..defaults(&dest) }
+            };
+            let result = extract::run(&archive, &options, |_| {});
+            let failed = match &result {
+                Ok(summary) => summary.files == 0 && !summary.errors.is_empty(),
+                Err(_) => true,
+            };
+            assert!(failed, "{label} {mode}: {result:?}");
         }
     }
 }

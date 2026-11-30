@@ -1829,6 +1829,12 @@ fn run_archive(
                 ),
                 None => read_entry(&mut archive.file, archive.len, &entry, password, &mut buf, &mut |_| Ok(()), cancel),
             };
+            // a member the cut reaches that still checks out (a stored streamed member whose bytes, or lack of them,
+            // happen to match its CRC) is not whole: it fails at the gap, as one that doesn't check out does
+            let read = match read {
+                Ok(()) => archive.gap_crossed(e).map_or(Ok(()), Err),
+                read => read,
+            };
             match read {
                 Ok(()) => {
                     if let Some(out) = target
