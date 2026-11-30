@@ -96,9 +96,9 @@ pub use open_at::{
     SEED_SEARCH, Seed, Start, complete_lzma2, complete_rar5, member_restart, open_at,
 };
 pub use rebuild::{
-    ByteState, ContainerRebuilder, Crc32Check, FinalBlock, HeaderDoubt, HeaderGap, HeaderSource, HeldMembers,
-    HeldOutput, KeyProblem, KnownBytes, Missing, RebuildError, RebuildOptions, Rebuilt, RebuiltRange, Region,
-    SiblingDoubt, SiblingHeaders, VolumeHeaders, skipped_spans,
+    ByteState, Candidate, ContainerRebuilder, Crc32Check, FinalBlock, HeaderDoubt, HeaderGap, HeaderSource,
+    HeldMembers, HeldOutput, KeyProblem, KnownBytes, Missing, RebuildError, RebuildOptions, Rebuilt, RebuiltRange,
+    Region, SiblingDoubt, SiblingHeaders, VolumeHeaders, skipped_spans,
 };
 pub use zip_live::{
     DescriptorForm, SizeSource, StreamedSink, SuppliedEnd, Undelimited, WalkPart, ZipDirectoryMismatch, ZipLiveError,
@@ -235,6 +235,9 @@ pub struct MemberMap {
     pub seven_zip: Option<SevenZipLayout>,
     /// ZIP: how the archive is laid over its volumes. None for other formats.
     pub zip_layout: Option<ZipLayout>,
+    /// RAR: each volume's end of archive block offset, where the walk read one (a service block, such as a recovery
+    /// record, can lie between the last data and it). Empty for other formats.
+    pub end_blocks: Vec<Option<u64>>,
 }
 
 /// How a ZIP archive lies over its volumes.
@@ -245,8 +248,9 @@ pub enum ZipLayout {
     Single,
     /// A split (spanned) set, `.z01` ... `.zip`: offsets are each disk's own.
     Spanned,
-    /// A plain byte split (`.zip.001` ...): offsets are the joined archive's; these are the volumes' lengths.
-    ByteSplit { volume_lens: Vec<u64> },
+    /// A plain byte split (`.zip.001` ...): offsets are the joined archive's. The volumes' lengths, and each
+    /// member's local header offset in the joined archive (a header can begin in the volume before its data's).
+    ByteSplit { volume_lens: Vec<u64>, local_starts: Vec<u64> },
 }
 
 /// Where a 7z archive's structures lie: its signature (start) header and its volumes' lengths.

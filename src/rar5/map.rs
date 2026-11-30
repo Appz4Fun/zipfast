@@ -93,6 +93,8 @@ pub(crate) struct RarWalker {
     rar5_keys: Option<(u8, [u8; 16], crate::crypto::Rar5Keys)>,
     rar4_keys: Option<([u8; 8], [u8; 16], [u8; 16])>,
     members: Vec<MapMember>,
+    /// Each volume's end of archive block offset, where the walk read one.
+    end_blocks: Vec<Option<u64>>,
     open: Option<PhysicalMember>,
     /// Single-volume mode: one volume, read without regard to its position.
     single: Option<Box<Single>>,
@@ -124,6 +126,7 @@ impl RarWalker {
             rar5_keys: None,
             rar4_keys: None,
             members: Vec::new(),
+            end_blocks: Vec::new(),
             open: None,
             single: single.then(Box::default),
         }
@@ -178,6 +181,7 @@ impl RarWalker {
             folders: Vec::new(),
             seven_zip: None,
             zip_layout: None,
+            end_blocks: std::mem::take(&mut self.end_blocks),
         })
     }
 
@@ -508,6 +512,15 @@ impl RarWalker {
                         single.first_volume = number == 0;
                     }
                     return Ok(Some(self.finish_volume(VolumeEnd::Complete)));
+                }
+                if let Ok(v) = usize::try_from(self.volume) {
+                    if self.end_blocks.len() <= v {
+                        if self.end_blocks.try_reserve(v + 1 - self.end_blocks.len()).is_err() {
+                            return Err(self.allocation());
+                        }
+                        self.end_blocks.resize(v + 1, None);
+                    }
+                    self.end_blocks[v] = Some(frame.extent.start);
                 }
                 if more_volumes {
                     self.volume = self.volume.checked_add(1).ok_or_else(|| {

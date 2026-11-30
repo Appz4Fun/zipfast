@@ -29,8 +29,10 @@ use crate::sevenzip::header::{
 };
 use std::ops::Range;
 
-/// Header bytes the caller holds of a set's volumes, to rebuild a RAR 4.x, ZIP or 7z volume's headers from.
+/// Header bytes the caller holds of a set's volumes, to rebuild a RAR 4.x, ZIP or 7z volume's headers from:
+/// `SiblingHeaders::new()` (or `default()`) and the builder methods, or set the public fields.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct SiblingHeaders<'a> {
     /// The exact length of the volume being rebuilt, when known (par2, yEnc `size=`). It places a RAR 4.x end block,
     /// and a ZIP data descriptor at the end of a spanned volume whose next volume's held first bytes are a local
@@ -56,6 +58,36 @@ pub struct SiblingHeaders<'a> {
     pub donor_confirmed: bool,
 }
 
+impl<'a> SiblingHeaders<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn volume_len(mut self, len: u64) -> Self {
+        self.volume_len = Some(len);
+        self
+    }
+    pub fn held(mut self, held: Vec<KnownBytes<'a>>) -> Self {
+        self.held = held;
+        self
+    }
+    pub fn more_volumes(mut self, more: bool) -> Self {
+        self.more_volumes = Some(more);
+        self
+    }
+    pub fn next_header(mut self, bytes: &'a [u8]) -> Self {
+        self.next_header = Some(bytes);
+        self
+    }
+    pub fn encoded_packed(mut self, bytes: &'a [u8]) -> Self {
+        self.encoded_packed = Some(bytes);
+        self
+    }
+    pub fn donor_confirmed(mut self, confirmed: bool) -> Self {
+        self.donor_confirmed = confirmed;
+        self
+    }
+}
+
 /// A CRC32 the rebuilder computes from the bytes it can rebuild (or that are known).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum CrcNeed {
@@ -74,25 +106,40 @@ pub(super) struct CrcPatch {
     pub unmet: HeaderGap,
 }
 
-/// Header bytes to write at a volume offset, with their state.
+/// Header bytes to write at a volume offset, with their state. A doubtful fill is a guess: `bytes` the likeliest,
+/// `alts` other values of the same length an article check may pick instead.
 #[derive(Clone, Debug)]
 pub(super) struct Fill {
     pub at: u64,
     pub bytes: Vec<u8>,
     pub state: ByteState,
     pub crc: Option<CrcPatch>,
+    pub alts: Vec<Vec<u8>>,
 }
 
-/// What the planners found.
+/// What the planners found. After [`plan`], `fills` are sorted by offset and none is longer than `max_len`.
 #[derive(Debug, Default)]
 pub(super) struct Plan {
     pub fills: Vec<Fill>,
     pub refusals: Vec<String>,
+    pub max_len: u64,
 }
 
 impl Plan {
     fn fill(&mut self, at: u64, bytes: Vec<u8>, state: ByteState) {
-        self.fills.push(Fill { at, bytes, state, crc: None });
+        self.fills.push(Fill { at, bytes, state, crc: None, alts: Vec::new() });
+    }
+
+    fn guess(&mut self, at: u64, bytes: Vec<u8>, state: ByteState, alts: Vec<Vec<u8>>) {
+        let alts = alts.into_iter().filter(|a| a.len() == bytes.len() && *a != bytes).collect();
+        self.fills.push(Fill { at, bytes, state, crc: None, alts });
+    }
+
+    /// The fills that may touch volume bytes `range`, in order.
+    pub fn touching(&self, range: &Range<u64>) -> &[Fill] {
+        let from = self.fills.partition_point(|f| f.at.saturating_add(self.max_len) <= range.start);
+        let to = self.fills.partition_point(|f| f.at < range.end);
+        &self.fills[from..to.max(from)]
     }
 }
 
@@ -128,12 +175,16 @@ fn le64(b: &[u8], at: usize) -> Option<u64> {
 
 /// Plans the header bytes of volume `volume` from `sib`.
 pub(super) fn plan(map: &MemberMap, volume: u32, sib: &SiblingHeaders<'_>, password: Option<&str>) -> Plan {
-    match map.format {
+    let mut plan = match map.format {
         MapFormat::Rar4 => rar4::plan(map, volume, sib),
         MapFormat::Zip => zip::plan(map, volume, sib),
         MapFormat::SevenZip => seven_zip(map, volume, sib, password),
         _ => Plan::default(),
-    }
+    };
+    // stable: a later fill overwrites an earlier one's doubtful bytes, as planned
+    plan.fills.sort_by_key(|f| f.at);
+    plan.max_len = plan.fills.iter().map(|f| f.bytes.len() as u64).max().unwrap_or(0);
+    plan
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -219,6 +270,11 @@ mod rar4 {
         map.members.iter().flat_map(|m| m.pieces.iter()).filter(|p| p.volume == volume).map(|p| p.packed.end).max()
     }
 
+    /// Where `volume`'s end block lies: where the walk read it, else right after the last data.
+    fn end_block_at(map: &MemberMap, volume: u32) -> Option<u64> {
+        map.end_blocks.get(volume as usize).copied().flatten().or_else(|| data_end(map, volume))
+    }
+
     /// The first file header the map places in `volume`.
     fn first_header(map: &MemberMap, volume: u32) -> Option<u64> {
         pieces_in(map, volume)
@@ -277,7 +333,7 @@ mod rar4 {
         // RAR 3.0 and later evidence: an end block recording its volume number (it also sets the first volume flag).
         let mut sibling_ends: Vec<(u32, Option<&[u8]>)> = Vec::new();
         for &j in &vouched {
-            let Some(end) = data_end(map, j) else { continue };
+            let Some(end) = end_block_at(map, j) else { continue };
             if !held_head(&held, j, end) {
                 continue;
             }
@@ -388,8 +444,14 @@ mod rar4 {
             }
         }
 
-        // The end block, right after the last data.
-        let Some(end) = data_end(map, v) else { return plan };
+        // The end block: where the walk read it, else right after the last data (a guess: a service block such as a
+        // recovery record or a comment may lie between, unless the volume's length rules it out).
+        let recorded = map.end_blocks.get(v as usize).copied().flatten();
+        let Some(end) = recorded.or_else(|| data_end(map, v)) else { return plan };
+        if recorded.is_some_and(|r| data_end(map, v).is_some_and(|d| r < d)) {
+            plan.refusals.push("end block: the map places it before the volume's last data".into());
+            return plan;
+        }
         if main_flags.is_some_and(|f| f & (MAIN_PROTECT | MAIN_AUTHENTICITY) != 0) {
             plan.refusals.push("end block: a recovery record or authenticity block follows the data".into());
             return plan;
@@ -460,16 +522,14 @@ mod rar4 {
             bytes[at..at + 2].copy_from_slice(&number.to_le_bytes());
         }
         seal(&mut bytes);
-        // The block lies right after the data only if the volume ends there: its length says so, or the map's walk
-        // went on past this volume.
-        let past = map.complete || map.members.iter().flat_map(|m| m.pieces.iter()).any(|p| p.volume > v);
+        // The block's place is certain where the walk read it, or where it ends the volume at its known length.
         let doubt = match sib.volume_len.map(|len| end.checked_add(size as u64) == Some(len)) {
             Some(false) => Some(SiblingDoubt::VolumeLength),
-            None if !past => Some(SiblingDoubt::Layout),
+            None if recorded.is_none() => Some(SiblingDoubt::Layout),
             _ => more_doubt.or(assumed.then_some(SiblingDoubt::Layout)),
         };
         let state = doubt.map_or_else(|| rebuilt(HeaderSource::Sibling), doubtful);
-        plan.fills.push(Fill { at: end, bytes, state, crc: patch });
+        plan.fills.push(Fill { at: end, bytes, state, crc: patch, alts: Vec::new() });
         plan
     }
 
@@ -527,7 +587,9 @@ mod rar4 {
     ) -> Result<Fill, String> {
         map_agrees(member, t).map_err(|why| format!("at {}: {why}", q.header.start))?;
         let len = t.bytes.len();
-        if len as u64 != p.header.end - p.header.start || len as u64 != q.header.end - q.header.start {
+        if Some(len as u64) != p.header.end.checked_sub(p.header.start)
+            || Some(len as u64) != q.header.end.checked_sub(q.header.start)
+        {
             return Err("its size differs from the sibling's".into());
         }
         let large = t.flags & FILE_LARGE != 0;
@@ -540,7 +602,7 @@ mod rar4 {
             flags |= FILE_SPLIT_AFTER;
         }
         bytes[3..5].copy_from_slice(&flags.to_le_bytes());
-        let packed = p.packed.end - p.packed.start;
+        let packed = p.packed.end.checked_sub(p.packed.start).ok_or("its packed range is reversed")?;
         bytes[7..11].copy_from_slice(&(packed as u32).to_le_bytes());
         if large {
             bytes[32..36].copy_from_slice(&((packed >> 32) as u32).to_le_bytes());
@@ -560,7 +622,7 @@ mod rar4 {
             }),
         };
         seal(&mut bytes);
-        Ok(Fill { at: p.header.start, bytes, state: rebuilt(HeaderSource::Sibling), crc: patch })
+        Ok(Fill { at: p.header.start, bytes, state: rebuilt(HeaderSource::Sibling), crc: patch, alts: Vec::new() })
     }
 }
 
@@ -595,16 +657,12 @@ mod zip {
     const LOCATOR_LEN: usize = 20;
     const FLAG_ENCRYPTED: u16 = 0x0001;
     const FLAG_DESCRIPTOR: u16 = 0x0008;
-    /// Extra fields a writer stores alike in the local header and the directory: WinZip AES, Info-ZIP Unicode path.
-    const SAME_EXTRA: [u16; 2] = [0x9901, 0x7075];
     /// ZIP64 extended information.
     const ZIP64_EXTRA: u16 = 0x0001;
     const MAX16: u64 = 0xffff;
     const MAX32: u64 = 0xffff_ffff;
     /// How many end records that place a directory where it lies are parsed, at most (one in a real archive).
     const PARSE_BUDGET: u32 = 16;
-    /// A local header's longest length: its fixed part, a name and an extra field.
-    const LOCAL_MAX: u64 = LOCAL_LEN as u64 + 2 * MAX16;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Kind {
@@ -621,18 +679,21 @@ mod zip {
     struct Layout<'m> {
         kind: Kind,
         lens: &'m [u64],
+        local_starts: &'m [u64],
     }
 
     impl<'m> Layout<'m> {
         fn of(map: &'m MemberMap) -> Option<Self> {
-            let (kind, lens): (Kind, &[u64]) = match &map.zip_layout {
-                Some(ZipLayout::Single) => (Kind::Single, &[]),
-                Some(ZipLayout::Spanned) => (Kind::Spanned, &[]),
-                Some(ZipLayout::ByteSplit { volume_lens }) => (Kind::ByteSplit, volume_lens),
-                None if map.volumes <= 1 => (Kind::Single, &[]),
+            let (kind, lens, local_starts): (Kind, &[u64], &[u64]) = match &map.zip_layout {
+                Some(ZipLayout::Single) => (Kind::Single, &[], &[]),
+                Some(ZipLayout::Spanned) => (Kind::Spanned, &[], &[]),
+                Some(ZipLayout::ByteSplit { volume_lens, local_starts }) => {
+                    (Kind::ByteSplit, volume_lens, local_starts)
+                }
+                None if map.volumes <= 1 => (Kind::Single, &[], &[]),
                 None => return None,
             };
-            Some(Self { kind, lens })
+            Some(Self { kind, lens, local_starts })
         }
 
         /// The archive offset of `volume`'s first byte (one file or a byte split).
@@ -680,28 +741,16 @@ mod zip {
             }
         }
 
-        /// Writes `bytes` at `spot`, as far as they lie in volume `v`.
-        fn put(&self, plan: &mut Plan, v: u32, spot: Spot, bytes: &[u8], state: ByteState) {
-            let Some((key, r)) = self.extent(v) else {
-                return;
-            };
-            let Some(end) = spot.1.checked_add(bytes.len() as u64) else {
-                return;
-            };
+        /// Writes `bytes` (or, for a guess, one of `alts`) at `spot`, as far as they lie in volume `v`.
+        fn put(&self, plan: &mut Plan, v: u32, spot: Spot, bytes: &[u8], state: ByteState, alts: &[Vec<u8>]) {
+            let Some((key, r)) = self.extent(v) else { return };
+            let Some(end) = spot.1.checked_add(bytes.len() as u64) else { return };
             if key != spot.0 || end <= r.start || spot.1 >= r.end {
                 return;
             }
             let (a, b) = (spot.1.max(r.start), end.min(r.end));
-            plan.fill(a - r.start, bytes[(a - spot.1) as usize..(b - spot.1) as usize].to_vec(), state);
-        }
-
-        /// The held bytes at `spot`, whole.
-        fn held(&self, held: &[KnownBytes<'_>], spot: Spot, len: u64) -> Option<Vec<u8>> {
-            let end = spot.1.checked_add(len)?;
-            match self.kind {
-                Kind::ByteSplit => gather(held, self.lens, spot.1..end, LOCAL_MAX),
-                _ => held_at(held, spot.0, spot.1..end).map(<[u8]>::to_vec),
-            }
+            let cut = |x: &[u8]| x[(a - spot.1) as usize..(b - spot.1) as usize].to_vec();
+            plan.guess(a - r.start, cut(bytes), state, alts.iter().map(|x| cut(x)).collect());
         }
     }
 
@@ -894,57 +943,33 @@ mod zip {
         Some(Directory { bytes: cd, records, spot: layout.spot(k.volume, at)? })
     }
 
-    /// How a local header's CRC and size fields read when the entry has a data descriptor.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum Described {
-        Zeros,
-        Values,
-    }
-
-    /// The local header of record `c` with `extra_len` bytes of extra field, as far as the record gives it, and
-    /// whether its extra field is certain.
-    fn local(c: &Central<'_>, extra_len: usize, described: Option<Described>) -> Option<(Vec<u8>, bool)> {
-        let r = c.record;
-        let values = c.values()?;
-        let mut bytes = Vec::with_capacity(LOCAL_LEN + c.name.len() + extra_len);
-        bytes.extend_from_slice(&LOCAL_SIG);
-        bytes.extend_from_slice(&r[6..16]); // version needed, flags, method, time, date
-        if c.flags() & FLAG_DESCRIPTOR != 0 {
-            match described {
-                Some(Described::Values) => bytes.extend_from_slice(&r[16..28]),
-                _ => bytes.extend_from_slice(&[0; 12]),
-            }
-        } else {
-            bytes.extend_from_slice(&values.crc.to_le_bytes());
-            if c.zip64() { bytes.extend_from_slice(&[0xff; 8]) } else { bytes.extend_from_slice(&r[20..28]) }
-        }
-        bytes.extend_from_slice(&(c.name.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&(extra_len as u16).to_le_bytes());
-        bytes.extend_from_slice(c.name);
-        // The local extra field from the directory's: ZIP64 with both sizes, the others as they are.
+    /// The local extra field a writer is likeliest to have written from record `c`, `extra_len` bytes long, and
+    /// other candidates: the directory's fields (ZIP64 with both sizes), with a ZIP64 field appended or first when
+    /// the local field is 20 bytes longer (Python's zipfile appends one), else zeros.
+    fn local_extra(c: &Central<'_>, values: &Values, extra_len: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let mut zip64 = Vec::with_capacity(20);
+        zip64.extend_from_slice(&ZIP64_EXTRA.to_le_bytes());
+        zip64.extend_from_slice(&16u16.to_le_bytes());
+        zip64.extend_from_slice(&values.usize_.to_le_bytes());
+        zip64.extend_from_slice(&values.csize.to_le_bytes());
         let mut extra = Vec::new();
-        let mut same = true;
         for (id, data) in extra_fields(c.extra) {
             if id == ZIP64_EXTRA {
-                extra.extend_from_slice(&ZIP64_EXTRA.to_le_bytes());
-                extra.extend_from_slice(&16u16.to_le_bytes());
-                extra.extend_from_slice(&values.usize_.to_le_bytes());
-                extra.extend_from_slice(&values.csize.to_le_bytes());
-                same = false;
+                extra.extend_from_slice(&zip64);
             } else {
                 extra.extend_from_slice(&id.to_le_bytes());
                 extra.extend_from_slice(&(data.len() as u16).to_le_bytes());
                 extra.extend_from_slice(data);
-                same &= SAME_EXTRA.contains(&id);
             }
         }
-        if extra.len() == extra_len {
-            bytes.extend_from_slice(&extra);
-        } else {
-            bytes.resize(bytes.len() + extra_len, 0);
-            same = false;
+        let candidates = [extra.clone(), [extra.as_slice(), &zip64].concat(), [zip64.as_slice(), &extra].concat()];
+        let mut fit: Vec<Vec<u8>> = candidates.into_iter().filter(|x| x.len() == extra_len).collect();
+        fit.dedup();
+        if fit.is_empty() {
+            return (vec![0; extra_len], Vec::new());
         }
-        Some((bytes, same))
+        let first = fit.remove(0);
+        (first, fit)
     }
 
     /// Whether record `c` says what the map read from the directory about `member`: its sizes, CRC, method,
@@ -966,95 +991,61 @@ mod zip {
             && le32(c.record, 38).map(u64::from) == Some(member.attributes)
     }
 
-    /// Where `member`'s local header lies and how long it is: where the map has it and the record says it starts.
-    /// In a byte split a header cut at the start of its volume began in the volume before, where the record says.
-    fn header_spot(layout: &Layout<'_>, c: &Central<'_>, member: &MapMember) -> Option<(Spot, u64)> {
+    /// Where member `m`'s local header lies and how long it is, as the map has it: in a byte split from the map's
+    /// archive offset of the header (it can begin in the volume before its data's); on disks only when it starts
+    /// inside its disk (one at a disk's start may have begun on the disk before).
+    fn header_spot(layout: &Layout<'_>, m: usize, member: &MapMember) -> Option<(Spot, u64)> {
         let p = member.pieces.first()?;
-        let v = c.values()?;
-        let (spot, len) = match layout.kind {
+        match layout.kind {
             Kind::ByteSplit => {
+                let start = *layout.local_starts.get(m)?;
                 let end = layout.spot(p.volume, p.header.end)?;
-                let cut = p.header.start == 0 && p.volume > 0;
-                let start_ok = if cut {
-                    layout.spot(p.volume, 0).is_some_and(|s| v.offset <= s.1)
-                } else {
-                    layout.claims(v.disk, v.offset, p.volume, p.header.start)
-                };
-                if v.disk != 0 || !start_ok {
-                    return None;
-                }
-                ((0, v.offset), end.1.checked_sub(v.offset)?)
+                Some(((0, start), end.1.checked_sub(start)?))
             }
             _ => {
-                // a header at the start of a later disk may have begun on the disk before
                 let whole = p.header.start > 0 || p.volume == 0;
-                if !whole || !layout.claims(v.disk, v.offset, p.volume, p.header.start) {
-                    return None;
-                }
-                (layout.spot(p.volume, p.header.start)?, p.header.end.checked_sub(p.header.start)?)
+                whole.then_some(())?;
+                Some((layout.spot(p.volume, p.header.start)?, p.header.end.checked_sub(p.header.start)?))
             }
-        };
-        let fixed = (LOCAL_LEN + c.name.len()) as u64;
-        (len >= fixed && len - fixed <= MAX16).then_some((spot, len))
+        }
     }
 
     /// Whether record `c` names `name`: its name field, or its Info-ZIP Unicode path (version 1, CRC32 of the name
     /// field, then the UTF-8 path), as the map decodes it.
-    fn names(c: &Central<'_>, name: &[u8]) -> bool {
-        c.name == name
-            || extra_field(c.extra, 0x7075).is_some_and(|u| {
-                u.first() == Some(&1) && le32(u, 1) == Some(crate::crc32::hash(c.name)) && u.get(5..) == Some(name)
-            })
+    fn unicode_name<'a>(c: &Central<'a>) -> Option<&'a [u8]> {
+        extra_field(c.extra, 0x7075)
+            .filter(|u| u.first() == Some(&1) && le32(u, 1) == Some(crate::crc32::hash(c.name)))
+            .and_then(|u| u.get(5..))
     }
 
     /// The directory record of each member, by ordinal and name.
     fn records_of<'d, 'a>(map: &MemberMap, dir: &'d Directory<'a>) -> Vec<Option<&'d Central<'a>>> {
+        let names = |c: &Central<'_>, name: &[u8]| c.name == name || unicode_name(c) == Some(name);
+        // records by name (and Unicode path), for the members whose ordinal does not find theirs
+        let mut by_name: std::collections::HashMap<&[u8], (usize, u32)> = std::collections::HashMap::new();
+        for (i, c) in dir.records.iter().enumerate() {
+            let mut keys = vec![c.name];
+            keys.extend(unicode_name(c).filter(|u| *u != c.name));
+            for k in keys {
+                by_name.entry(k).and_modify(|e| e.1 += 1).or_insert((i, 1));
+            }
+        }
         map.members
             .iter()
             .map(|m| {
                 let by_ordinal = usize::try_from(m.ordinal).ok().and_then(|i| dir.records.get(i));
-                by_ordinal.filter(|c| names(c, &m.raw_name)).or_else(|| {
-                    let mut named = dir.records.iter().filter(|c| names(c, &m.raw_name));
-                    let first = named.next();
-                    if named.next().is_some() { None } else { first }
-                })
+                by_ordinal
+                    .filter(|c| names(c, &m.raw_name))
+                    .or_else(|| by_name.get(m.raw_name.as_slice()).filter(|e| e.1 == 1).map(|e| &dir.records[e.0]))
             })
             .collect()
     }
 
-    /// Members alike in how a writer fills their local headers: ZIP64 in the record or not, and how much longer
-    /// the local extra field is than the record's.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct Class {
-        zip64: bool,
-        extra_diff: i64,
-    }
-
-    fn class_of(c: &Central<'_>, extra_len: usize) -> Class {
-        Class { zip64: c.zip64(), extra_diff: extra_len as i64 - c.extra.len() as i64 }
-    }
-
-    /// What other members' held local headers show, for members of one class.
-    #[derive(Default)]
-    struct Seen {
-        /// Version needed, flags, time, date, name and lengths matched the record (Some(false): one did not).
-        fields: Option<bool>,
-        /// Version needed and (without a data descriptor) the sizes matched the record.
-        sizes: Option<bool>,
-    }
-
-    fn and(seen: &mut Option<bool>, ok: bool) {
-        *seen = Some(seen.unwrap_or(true) && ok);
-    }
-
-    /// One member's local header: where it is, its record and class.
+    /// One member's local header: where the map places it, and its record.
     struct Header<'d, 'a> {
         spot: Spot,
         len: u64,
         c: &'d Central<'a>,
-        class: Class,
-        /// Its data lies in more than one volume.
-        crosses: bool,
     }
 
     pub(super) fn plan(map: &MemberMap, v: u32, sib: &SiblingHeaders<'_>) -> Plan {
@@ -1071,89 +1062,60 @@ mod zip {
             }
         };
         let records = records_of(map, &dir);
-        let headers: Vec<Option<Header<'_, '_>>> = map
-            .members
-            .iter()
-            .zip(&records)
-            .map(|(member, c)| {
-                let c = (*c)?;
-                let (spot, len) = header_spot(&layout, c, member)?;
-                let extra_len = (len as usize) - LOCAL_LEN - c.name.len();
-                let first = member.pieces.first()?.volume;
-                let crosses = member.pieces.iter().any(|p| p.volume != first);
-                Some(Header { spot, len, c, class: class_of(c, extra_len), crosses })
-            })
-            .collect();
-
-        // Evidence from members' held local headers, by class: do the fields match the directory's, and how does
-        // the writer fill a described entry's CRC and sizes (by class and whether the data crosses volumes).
-        let mut seen: Vec<(Class, Seen)> = Vec::new();
-        let mut described: Vec<((Class, bool), Option<Described>)> = Vec::new();
-        for h in headers.iter().flatten() {
-            let Some(real) = layout.held(&sib.held, h.spot, h.len) else {
+        let mut headers: Vec<Option<Header<'_, '_>>> = Vec::with_capacity(map.members.len());
+        for (m, (member, c)) in map.members.iter().zip(&records).enumerate() {
+            let Some(c) = *c else {
+                headers.push(None);
                 continue;
             };
-            let n = h.c.name.len();
-            let extra_len = real.len() - LOCAL_LEN - n;
-            let Some((guess, _)) = local(h.c, extra_len, Some(Described::Zeros)) else {
-                continue;
-            };
-            let s = match seen.iter_mut().position(|(c, _)| *c == h.class) {
-                Some(i) => &mut seen[i].1,
-                None => {
-                    seen.push((h.class, Seen::default()));
-                    &mut seen.last_mut().expect("pushed").1
-                }
-            };
-            let described_entry = h.c.flags() & FLAG_DESCRIPTOR != 0;
-            and(
-                &mut s.fields,
-                real[..4] == LOCAL_SIG
-                    && guess[6..8] == real[6..8]
-                    && guess[10..14] == real[10..14]
-                    && guess[26..LOCAL_LEN + n] == real[26..LOCAL_LEN + n],
-            );
-            and(&mut s.sizes, guess[4..6] == real[4..6] && (described_entry || guess[18..26] == real[18..26]));
-            if described_entry {
-                let now = if real[14..26] == [0; 12] {
-                    Some(Described::Zeros)
-                } else if real[14..26] == h.c.record[16..28] {
-                    Some(Described::Values)
-                } else {
-                    None
+            let spot = header_spot(&layout, m, member);
+            // Every record must place its local header where the map has it: one that does not makes the whole
+            // directory suspect.
+            if let (Some((spot, _)), Some(values)) = (spot, c.values()) {
+                let claimed = match layout.kind {
+                    Kind::Spanned => (values.disk, values.offset),
+                    _ if values.disk != 0 => (u32::MAX, values.offset),
+                    _ => (0, values.offset),
                 };
-                let key = (h.class, h.crosses);
-                match described.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, prev)) if *prev != now => *prev = None,
-                    Some(_) => {}
-                    None => described.push((key, now)),
+                if claimed != spot {
+                    plan.refusals.push(format!(
+                        "member {m}: the directory places its local header elsewhere than the map; the directory is not used"
+                    ));
+                    return plan;
                 }
             }
+            headers.push(spot.and_then(|(spot, len)| {
+                let fixed = (LOCAL_LEN + c.name.len()) as u64;
+                (len >= fixed && len - fixed <= MAX16).then_some(Header { spot, len, c })
+            }));
         }
-        let seen_of = |class: Class| seen.iter().find(|(c, _)| *c == class).map(|(_, s)| s);
 
-        // Where structures start, to bound a data descriptor: local headers where the map or the directory places
-        // them, the directory, and the end of a spanned volume the next of which starts with a header.
-        let mut starts: Vec<Spot> = map
-            .members
-            .iter()
-            .filter_map(|m| m.pieces.first())
-            .filter(|p| p.header.start > 0 || p.volume == 0)
-            .filter_map(|p| layout.spot(p.volume, p.header.start))
-            .chain(headers.iter().flatten().map(|h| h.spot))
-            .chain([dir.spot])
-            .collect();
+        // Where structures start, to bound a data descriptor: local headers where the map places them, the
+        // directory, and the end of a spanned disk when the map places a local header or the directory at the
+        // next disk's start.
+        let mut starts: Vec<Spot> = headers.iter().flatten().map(|h| h.spot).chain([dir.spot]).collect();
         if layout.kind == Kind::Spanned
             && let Some(len) = sib.volume_len
-            && held_at(&sib.held, v.saturating_add(1), 0..4).is_some_and(|s| s == LOCAL_SIG || s == CENTRAL_SIG)
         {
-            starts.push((v, len));
+            let next = v.saturating_add(1);
+            let header_there = map
+                .members
+                .iter()
+                .filter_map(|m| m.pieces.first())
+                .any(|p| p.volume == next && p.header.start == 0 && !p.header.is_empty());
+            if header_there || dir.spot == (next, 0) {
+                starts.push((v, len));
+            }
         }
         starts.sort_unstable();
         starts.dedup();
 
         // A spanned set's first disk starts with the spanning signature (APPNOTE 8.5.4).
-        if layout.kind == Kind::Spanned && v == 0 && starts.iter().find(|s| s.0 == 0).map(|s| s.1) == Some(4) {
+        if layout.kind == Kind::Spanned
+            && map.volumes > 1
+            && v == 0
+            && starts.iter().find(|s| s.0 == 0) == Some(&(0, 4))
+        {
             plan.fill(0, SPAN_SIG.to_vec(), rebuilt(HeaderSource::Fixed));
         }
 
@@ -1165,17 +1127,15 @@ mod zip {
                     if !agrees(c, member) {
                         plan.refusals
                             .push(format!("local header of member {m}: the directory record differs from the map"));
-                    } else if let Some(fill) = local_fill(h, seen_of(h.class), &described) {
-                        for (from, bytes, state) in fill {
-                            layout.put(&mut plan, v, (h.spot.0, h.spot.1 + from as u64), &bytes, state);
+                    } else if let Some(fields) = local_fields(h) {
+                        for (from, bytes, state, alts) in fields {
+                            layout.put(&mut plan, v, (h.spot.0, h.spot.1 + from as u64), &bytes, state, &alts);
                         }
                     }
                 }
                 Some(_) => {}
                 None if member.pieces.first().is_some_and(|p| p.volume == v) => {
-                    plan.refusals.push(format!(
-                        "local header of member {m}: the directory record does not place it where the map does"
-                    ));
+                    plan.refusals.push(format!("local header of member {m}: the map does not place it whole"));
                 }
                 None => {}
             }
@@ -1183,18 +1143,15 @@ mod zip {
             if c.flags() & FLAG_DESCRIPTOR == 0 {
                 continue;
             }
-            let Some(last) = member.pieces.last().filter(|p| p.final_part) else {
-                continue;
-            };
-            let Some(start) = layout.spot(last.volume, last.packed.end) else {
-                continue;
-            };
+            let Some(last) = member.pieces.last().filter(|p| p.final_part) else { continue };
+            let Some(start) = layout.spot(last.volume, last.packed.end) else { continue };
             if !layout.touches(v, start, 24) {
                 continue;
             }
             let Some(values) = c.values() else { continue };
             // The descriptor's length shows whether it is signed and whether its sizes are 8 bytes (ZIP64).
-            let gap = starts.iter().filter(|s| s.0 == start.0 && s.1 >= start.1).map(|s| s.1 - start.1).min();
+            let gap =
+                starts.get(starts.partition_point(|s| *s < start)).filter(|s| s.0 == start.0).map(|s| s.1 - start.1);
             let narrow_fits = values.csize <= MAX32 && values.usize_ <= MAX32;
             let (signed, wide, certain) = match gap {
                 Some(12) if narrow_fits => (false, false, true),
@@ -1217,61 +1174,65 @@ mod zip {
             }
             let state =
                 if certain { rebuilt(HeaderSource::Directory) } else { doubtful(SiblingDoubt::DescriptorLayout) };
-            layout.put(&mut plan, v, start, &bytes, state);
+            layout.put(&mut plan, v, start, &bytes, state, &[]);
         }
         plan
     }
 
-    /// A member's local header as runs of (offset in the header, bytes, state): what the record gives, doubted
-    /// where no other member of its class shows the writer copies the record.
-    fn local_fill(
-        h: &Header<'_, '_>,
-        seen: Option<&Seen>,
-        described: &[((Class, bool), Option<Described>)],
-    ) -> Option<Vec<(usize, Vec<u8>, ByteState)>> {
+    /// A member's local header as fields: (offset in the header, likeliest bytes, state, other candidates). Only
+    /// what APPNOTE makes the local header repeat of the directory, and the map checked, is certain: the signature,
+    /// the method, and the CRC32 and sizes of an entry with neither a data descriptor nor ZIP64. The version needed,
+    /// flags, time and date, the name and its length (the map proves only the name and extra lengths' sum) and the
+    /// extra field are guesses, for an article check to confirm.
+    #[allow(clippy::type_complexity)]
+    fn local_fields(h: &Header<'_, '_>) -> Option<Vec<(usize, Vec<u8>, ByteState, Vec<Vec<u8>>)>> {
         let c = h.c;
+        let r = c.record;
+        let values = c.values()?;
         let n = c.name.len();
-        let extra_len = (h.len as usize) - LOCAL_LEN - n;
-        let is_described = c.flags() & FLAG_DESCRIPTOR != 0;
-        let how = described.iter().find(|(k, _)| *k == (h.class, h.crosses)).and_then(|(_, d)| *d);
-        let (bytes, extra_sure) = local(c, extra_len, how)?;
-        let mut states = vec![rebuilt(HeaderSource::Directory); bytes.len()];
-        let mut doubt = |r: Range<usize>, d: SiblingDoubt| {
-            for s in &mut states[r] {
-                *s = doubtful(d);
-            }
+        let extra_len = (h.len as usize).checked_sub(LOCAL_LEN + n)?;
+        let described = c.flags() & FLAG_DESCRIPTOR != 0;
+        let zip64 = c.zip64() || extra_len != c.extra.len();
+        let directory = || rebuilt(HeaderSource::Directory);
+        let mut out = vec![(0, LOCAL_SIG.to_vec(), directory(), Vec::new())];
+        let vneed = r[6..8].to_vec();
+        let (vneed_doubt, vneed_alts) = if zip64 {
+            (SiblingDoubt::Zip64, vec![45u16.to_le_bytes().to_vec()])
+        } else {
+            (SiblingDoubt::LocalFields, Vec::new())
         };
-        // version needed, flags, time, date, lengths and name: trusted only on another member's evidence
-        if seen.and_then(|s| s.fields) != Some(true) {
-            doubt(4..8, SiblingDoubt::LocalFields);
-            doubt(10..14, SiblingDoubt::LocalFields);
-            doubt(26..LOCAL_LEN + n, SiblingDoubt::LocalFields);
+        out.push((4, vneed, doubtful(vneed_doubt), vneed_alts));
+        out.push((6, r[8..10].to_vec(), doubtful(SiblingDoubt::LocalFields), Vec::new()));
+        out.push((8, r[10..12].to_vec(), directory(), Vec::new()));
+        out.push((10, r[12..16].to_vec(), doubtful(SiblingDoubt::LocalFields), Vec::new()));
+        let crc = values.crc.to_le_bytes().to_vec();
+        let narrow = r[20..28].to_vec();
+        let saturated = vec![0xff; 8];
+        if described {
+            // zeros (a streaming writer) or the values
+            out.push((14, vec![0; 4], doubtful(SiblingDoubt::Descriptor), vec![crc]));
+            let doubt = if zip64 { SiblingDoubt::Zip64 } else { SiblingDoubt::Descriptor };
+            out.push((18, vec![0; 8], doubtful(doubt), vec![narrow, saturated]));
+        } else if zip64 {
+            out.push((14, crc, directory(), Vec::new()));
+            let (first, other) = if c.zip64() { (saturated, narrow) } else { (narrow, saturated) };
+            out.push((18, first, doubtful(SiblingDoubt::Zip64), vec![other]));
+        } else {
+            out.push((14, [crc, narrow].concat(), directory(), Vec::new()));
         }
-        if is_described && how.is_none() {
-            doubt(14..26, SiblingDoubt::Descriptor);
-        }
-        // ZIP64: a writer may put ZIP64 sizes and version 4.5 in the local header whatever the record says
-        if c.zip64() || (h.class.extra_diff != 0 && seen.and_then(|s| s.sizes) != Some(true)) {
-            doubt(4..6, SiblingDoubt::Zip64);
-            doubt(18..26, SiblingDoubt::Zip64);
-        }
-        if !extra_sure {
-            doubt(LOCAL_LEN + n..bytes.len(), SiblingDoubt::LocalExtra);
-        }
-        // runs of one state
-        let mut out = Vec::new();
-        let mut at = 0;
-        while at < bytes.len() {
-            let mut to = at + 1;
-            while to < bytes.len() && states[to] == states[at] {
-                to += 1;
-            }
-            out.push((at, bytes[at..to].to_vec(), states[at].clone()));
-            at = to;
+        let mut names = Vec::with_capacity(4 + n);
+        names.extend_from_slice(&(n as u16).to_le_bytes());
+        names.extend_from_slice(&(extra_len as u16).to_le_bytes());
+        names.extend_from_slice(c.name);
+        out.push((26, names, doubtful(SiblingDoubt::LocalFields), Vec::new()));
+        if extra_len > 0 {
+            let (extra, alts) = local_extra(c, &values, extra_len);
+            out.push((LOCAL_LEN + n, extra, doubtful(SiblingDoubt::LocalExtra), alts));
         }
         Some(out)
     }
 }
+
 // ---------------------------------------------------------------------------------------------------------------
 // 7z
 

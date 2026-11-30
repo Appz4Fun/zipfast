@@ -211,8 +211,7 @@ fn whole_volumes(set: &Set) {
                 at = at.max(d.end);
             }
         }
-        let mut options =
-            RebuildOptions { headers: Some(headers), checks: set.checks(vi), known, ..Default::default() };
+        let mut options = RebuildOptions::new().headers(headers).checks(set.checks(vi)).known(known);
         let got = rb.rebuild(vi, 0..vol.len() as u64, &mut held, &mut options).unwrap();
         let ok = assert_exact(&got, vol, &format!("{} volume {v}", set.name));
         let data_len: u64 = data.iter().map(|d| d.end - d.start).sum();
@@ -289,7 +288,7 @@ fn holes(set: &Set) {
     assert_exact(&got, vol, "after the hole");
     let chain = got.len_where(|s| *s == ByteState::Missing(Missing::Chain));
     let known = vec![KnownBytes { volume: v, offset: from - 64, bytes: &vol[from as usize - 64..from as usize] }];
-    let mut options = RebuildOptions { known, ..Default::default() };
+    let mut options = RebuildOptions::new().known(known);
     let got2 = rb.rebuild(v, range.clone(), &mut held, &mut options).unwrap();
     let n = assert_exact(&got2, vol, "after the hole, with known bytes");
     let want: u64 = set.data(v).iter().map(|d| overlap(d, &range)).sum();
@@ -312,7 +311,7 @@ fn compressed(set: &Set) {
     let mut held = set.held_members(None);
     let (mut unneeded, mut total) = (0, 0);
     for (v, vol) in set.vols.iter().enumerate() {
-        let mut options = RebuildOptions { plans: &plans, ..Default::default() };
+        let mut options = RebuildOptions::new().plans(&plans);
         let got = rb.rebuild(v as u32, 0..vol.len() as u64, &mut held, &mut options).unwrap();
         assert_eq!(got.rebuilt_len(), 0);
         unneeded += got.unneeded_len();

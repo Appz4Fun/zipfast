@@ -166,14 +166,17 @@ pub struct VolumeHeaders<'a> {
     pub sibling: Option<&'a [u8]>,
 }
 
-/// Options for [`ContainerRebuilder::rebuild`].
+/// Options for [`ContainerRebuilder::rebuild`]: `RebuildOptions::new()` (or `default()`) and the builder methods,
+/// or set the public fields.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct RebuildOptions<'a> {
     /// Only this member's bytes; other members' bytes are [`Missing::OtherMember`].
     pub member: Option<usize>,
     /// Volume bytes held, see [`KnownBytes`].
     pub known: Vec<KnownBytes<'a>>,
-    /// Checks that find a RAR final block's random padding.
+    /// CRC32s of volume ranges (yEnc article CRCs): they find a RAR final block's random padding, and confirm
+    /// doubtful header guesses ([`HeaderSource::Confirmed`]) when every other byte of their range is rebuilt or known.
     pub checks: Vec<Crc32Check>,
     /// The caller's own test of a final block candidate (a par2 slice hash, say), tried when no [`Crc32Check`] can
     /// decide. It may be called up to 2^24 times.
@@ -192,6 +195,65 @@ pub struct RebuildOptions<'a> {
     /// is computed by internal passes of 4 MiB at a time over the bytes it covers (a part's data, or the volume's
     /// bytes before its end block), whatever this is.
     pub max_range: Option<u64>,
+    /// The caller's own test of the call's range with its doubtful header guesses filled in (a par2 slice hash, when
+    /// the call covers exactly a slice). Tried on up to 256 candidates when every other byte is rebuilt or known; the
+    /// guesses are confirmed when exactly one candidate passes.
+    pub confirm: Option<&'a mut dyn FnMut(&Candidate<'_>) -> bool>,
+}
+
+/// A candidate offered to [`RebuildOptions::confirm`]: the call's range with one choice of its header guesses.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Candidate<'b> {
+    pub volume: u32,
+    pub range: Range<u64>,
+    pub bytes: &'b [u8],
+}
+
+impl<'a> RebuildOptions<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn member(mut self, member: usize) -> Self {
+        self.member = Some(member);
+        self
+    }
+    pub fn known(mut self, known: Vec<KnownBytes<'a>>) -> Self {
+        self.known = known;
+        self
+    }
+    pub fn checks(mut self, checks: Vec<Crc32Check>) -> Self {
+        self.checks = checks;
+        self
+    }
+    pub fn accept(mut self, accept: &'a mut dyn FnMut(&FinalBlock) -> bool) -> Self {
+        self.accept = Some(accept);
+        self
+    }
+    pub fn headers(mut self, headers: VolumeHeaders<'a>) -> Self {
+        self.headers = Some(headers);
+        self
+    }
+    pub fn siblings(mut self, siblings: SiblingHeaders<'a>) -> Self {
+        self.siblings = Some(siblings);
+        self
+    }
+    pub fn plans(mut self, plans: &'a [OpenAt]) -> Self {
+        self.plans = plans;
+        self
+    }
+    pub fn max_chain(mut self, max_chain: u64) -> Self {
+        self.max_chain = Some(max_chain);
+        self
+    }
+    pub fn max_range(mut self, max_range: u64) -> Self {
+        self.max_range = Some(max_range);
+        self
+    }
+    pub fn confirm(mut self, confirm: &'a mut dyn FnMut(&Candidate<'_>) -> bool) -> Self {
+        self.confirm = Some(confirm);
+        self
+    }
 }
 
 /// What became of a run of volume bytes.
@@ -248,6 +310,9 @@ pub enum HeaderSource {
     /// 7z: next header bytes (or an encoded header's packed stream) that pass the signature header's CRC (or decode
     /// to the header the encoded header states).
     Verified,
+    /// RAR 4.x, ZIP or 7z: a doubtful guess confirmed by a [`Crc32Check`] over its article (or by
+    /// [`RebuildOptions::confirm`]): the one candidate whose bytes give the check's CRC32.
+    Confirmed,
 }
 
 /// Why bytes were not rebuilt.
@@ -290,8 +355,9 @@ pub enum Missing {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum HeaderGap {
-    /// Headers of a format not rebuilt. Deprecated: RAR 5.0, RAR 4.x, ZIP and 7z (every format a map has) are
-    /// rebuilt, so no rebuild reports it any more; it is kept so existing matches still compile.
+    /// Headers of a format not rebuilt. RAR 5.0, RAR 4.x, ZIP and 7z (every format a map has) are rebuilt, so no
+    /// rebuild reports it any more; it is kept so existing matches still compile.
+    #[deprecated(note = "no rebuild reports it: RAR 4.x, ZIP and 7z headers are NoSource without `siblings`")]
     NotRar5,
     /// Encrypted headers (`-hp`) start with random IVs.
     Encrypted,
@@ -517,6 +583,10 @@ pub struct ContainerRebuilder<'m> {
     crcs: HashMap<CrcNeed, u32>,
     /// CRC32s that could not be computed in this call: held output does not change within one.
     failed: HashSet<CrcNeed>,
+    /// CRC32s this call computed with [`KnownBytes`] (which another call may not give): kept for the call only.
+    call_crcs: HashMap<CrcNeed, u32>,
+    /// A confirming pass is running: it does not confirm in turn.
+    confirming: bool,
     /// This call's sibling header plan, by volume.
     plan: Option<(u32, Arc<Plan>)>,
     /// The last sibling header plan and what it was planned from, for the next call with the same inputs.
@@ -584,6 +654,8 @@ impl<'m> ContainerRebuilder<'m> {
             auth: HashMap::new(),
             crcs: HashMap::new(),
             failed: HashSet::new(),
+            call_crcs: HashMap::new(),
+            confirming: false,
             plan: None,
             plan_cache: None,
         }
@@ -625,6 +697,7 @@ impl<'m> ContainerRebuilder<'m> {
         }
         // held output and the options may differ from the last call's
         self.failed.clear();
+        self.call_crcs.clear();
         self.plan = None;
         let mut out = self.run(volume, range.clone(), held, options, Pass::Full);
         self.plan = None;
@@ -654,6 +727,7 @@ impl<'m> ContainerRebuilder<'m> {
             bytes: vec![0; len],
             regions: vec![Region { range: range.clone(), member: None, output: None, state: HEADER_PLACEHOLDER }],
             conflicts: Vec::new(),
+            guesses: Vec::new(),
         };
         let mut pending = Vec::new();
         for sid in 0..self.streams.len() {
@@ -682,7 +756,54 @@ impl<'m> ContainerRebuilder<'m> {
                 self.finish_final(p, &mut out, options);
             }
         }
+        if pass == Pass::Full && !self.confirming {
+            self.confirm(&mut out, held, options);
+        }
         out
+    }
+
+    /// Confirms doubtful header guesses: where every byte of a [`Crc32Check`]'s range is rebuilt, known or guessed,
+    /// and exactly one choice of the guesses gives its CRC32, those guesses are rebuilt. Likewise with
+    /// [`RebuildOptions::confirm`] over the call's range.
+    fn confirm(&mut self, out: &mut Out, held: &mut dyn HeldOutput, options: &mut RebuildOptions<'_>) {
+        if out.guesses.is_empty() {
+            return;
+        }
+        let checks: Vec<Crc32Check> = options
+            .checks
+            .iter()
+            .filter(|c| {
+                c.volume == out.volume
+                    && c.range.start < c.range.end
+                    && c.range.end - c.range.start <= CONFIRM_MAX
+                    && out.doubt_in(&c.range)
+            })
+            .cloned()
+            .collect();
+        for check in checks {
+            let inside = check.range.start >= out.range.start && check.range.end <= out.range.end;
+            let choice = if inside {
+                Candidates::new(out, &check.range, &options.known)
+                    .and_then(|c| c.by_crc(check.crc32).map(|ch| c.chosen(&ch)))
+            } else {
+                // the article reaches past the call's range: a pass over all of it
+                self.confirming = true;
+                let view = self.run(out.volume, check.range.clone(), held, options, Pass::Full);
+                self.confirming = false;
+                Candidates::new(&view, &check.range, &options.known)
+                    .and_then(|c| c.by_crc(check.crc32).map(|ch| c.chosen(&ch)))
+            };
+            if let Some(choice) = choice {
+                out.confirm(&choice);
+            }
+        }
+        if let Some(hook) = options.confirm.as_deref_mut()
+            && out.doubt_in(&out.range.clone())
+            && let Some(c) = Candidates::new(out, &out.range.clone(), &options.known)
+            && let Some(choice) = c.by_hook(out.volume, hook)
+        {
+            out.confirm(&c.chosen(&choice));
+        }
     }
 
     /// The CRC32 a header needs over volume bytes, when every one of them is rebuilt (by a pass of its own) or
@@ -694,20 +815,28 @@ impl<'m> ContainerRebuilder<'m> {
         options: &mut RebuildOptions<'_>,
         pass: Pass,
     ) -> Option<u32> {
-        if let Some(&crc) = self.crcs.get(&need) {
+        if let Some(&crc) = self.crcs.get(&need).or_else(|| self.call_crcs.get(&need)) {
             return Some(crc);
         }
         // only a caller's pass computes a volume prefix
         if self.failed.contains(&need) || (matches!(need, CrcNeed::Prefix { .. }) && pass != Pass::Full) {
             return None;
         }
-        let crc = self.compute_crc(&need, held, options);
-        if let Some(crc) = crc {
-            self.crcs.insert(need, crc);
-        } else {
-            self.failed.insert(need);
+        match self.compute_crc(&need, held, options) {
+            // from rebuilt bytes alone: true in every later call
+            Some((crc, true)) => {
+                self.crcs.insert(need, crc);
+                Some(crc)
+            }
+            Some((crc, false)) => {
+                self.call_crcs.insert(need, crc);
+                Some(crc)
+            }
+            None => {
+                self.failed.insert(need);
+                None
+            }
         }
-        crc
     }
 
     fn compute_crc(
@@ -715,7 +844,7 @@ impl<'m> ContainerRebuilder<'m> {
         need: &CrcNeed,
         held: &mut dyn HeldOutput,
         options: &mut RebuildOptions<'_>,
-    ) -> Option<u32> {
+    ) -> Option<(u32, bool)> {
         let (volume, range, inner) = match *need {
             CrcNeed::Data { volume, ref range } => (volume, range.clone(), Pass::Data),
             CrcNeed::Prefix { volume, end } => (volume, 0..end, Pass::Prefix),
@@ -724,25 +853,26 @@ impl<'m> ContainerRebuilder<'m> {
             return None;
         }
         let mut hasher = crate::crc32::Hasher::new();
+        let mut pure = true;
         let mut at = range.start;
         while at < range.end {
             let to = at.saturating_add(CRC_CHUNK).min(range.end);
             let out = self.run(volume, at..to, held, options, inner);
             for r in &out.regions {
                 let slice = &out.bytes[(r.range.start - at) as usize..(r.range.end - at) as usize];
-                if matches!(r.state, ByteState::Rebuilt(_)) {
+                if matches!(r.state, ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed))) {
+                    pure = false;
+                    hasher.update(slice);
+                } else if matches!(r.state, ByteState::Rebuilt(_)) {
                     hasher.update(slice);
                 } else {
-                    let mut buf = Vec::with_capacity(slice.len());
-                    for o in r.range.clone() {
-                        buf.push(known_byte(&options.known, volume, o)?);
-                    }
-                    hasher.update(&buf);
+                    pure = false;
+                    hasher.update(&known_range(&options.known, volume, r.range.clone())?);
                 }
             }
             at = to;
         }
-        Some(hasher.finalize())
+        Some((hasher.finalize(), pure))
     }
 
     fn stream_part(
@@ -1297,20 +1427,27 @@ impl<'m> ContainerRebuilder<'m> {
                 plan
             }
         };
-        for fill in &plan.fills {
+        for fill in plan.touching(&out.range) {
             let Some(end) = fill.at.checked_add(fill.bytes.len() as u64) else { continue };
             if fill.at >= out.range.end || end <= out.range.start {
                 continue;
             }
             let mut bytes = fill.bytes.clone();
+            let guess = matches!(fill.state, ByteState::Missing(Missing::Header(HeaderGap::Doubtful(_))));
             let Some(patch) = &fill.crc else {
                 out.fill_headers(fill.at, &bytes, &fill.state);
+                if guess {
+                    out.guesses.push(Guess { at: fill.at, alts: [vec![bytes], fill.alts.clone()].concat() });
+                }
                 continue;
             };
             match patch.need.clone().and_then(|need| self.need_crc(need, held, options, pass)) {
                 Some(crc) => {
                     patch_crc(&mut bytes, patch.field, crc);
                     out.fill_headers(fill.at, &bytes, &fill.state);
+                    if guess {
+                        out.guesses.push(Guess { at: fill.at, alts: vec![bytes] });
+                    }
                 }
                 None => {
                     // the CRC field and the header CRC are not known; the rest is
@@ -1464,12 +1601,240 @@ struct Out {
     bytes: Vec<u8>,
     regions: Vec<Region>,
     conflicts: Vec<Range<u64>>,
+    /// The doubtful header guesses written.
+    guesses: Vec<Guess>,
+}
+
+/// A doubtful header guess: its offset and candidate bytes, the first of them the ones written.
+#[derive(Clone, Debug)]
+struct Guess {
+    at: u64,
+    alts: Vec<Vec<u8>>,
+}
+
+/// The longest check range a guess is confirmed over.
+const CONFIRM_MAX: u64 = 64 << 20;
+/// The most choices of guesses tried against a check: past it, only the likeliest.
+const CONFIRM_COMBOS: u64 = 1 << 16;
+/// The most choices offered to [`RebuildOptions::confirm`].
+const CONFIRM_HOOK_COMBOS: u64 = 256;
+
+fn is_doubt(state: &ByteState) -> bool {
+    matches!(state, ByteState::Missing(Missing::Header(HeaderGap::Doubtful(_))))
+}
+
+/// The guesses over a check range: every byte of it rebuilt, known or guessed. Offsets are within the range.
+struct Candidates {
+    range: Range<u64>,
+    base: Vec<u8>,
+    /// (offset in the range, candidates: the first is in `base`)
+    fields: Vec<(usize, Vec<Vec<u8>>)>,
+}
+
+impl Candidates {
+    fn new(view: &Out, range: &Range<u64>, known: &[KnownBytes<'_>]) -> Option<Self> {
+        if range.start < view.range.start || range.end > view.range.end {
+            return None;
+        }
+        let len = usize::try_from(range.end - range.start).ok()?;
+        let mut base = Vec::new();
+        base.try_reserve_exact(len).ok()?;
+        let mut doubt = vec![false; len];
+        for r in &view.regions {
+            let (a, b) = (r.range.start.max(range.start), r.range.end.min(range.end));
+            if a >= b {
+                continue;
+            }
+            let slice = &view.bytes[(a - view.range.start) as usize..(b - view.range.start) as usize];
+            match &r.state {
+                ByteState::Rebuilt(_) => base.extend_from_slice(slice),
+                s if is_doubt(s) => {
+                    base.extend_from_slice(slice);
+                    doubt[(a - range.start) as usize..(b - range.start) as usize].fill(true);
+                }
+                _ => base.extend_from_slice(&known_range(known, view.volume, a..b)?),
+            }
+        }
+        // every doubtful byte is one guess's, as written
+        let mut covered = vec![false; len];
+        let mut fields = Vec::new();
+        for g in &view.guesses {
+            let n = g.alts[0].len() as u64;
+            let (a, b) = (g.at.max(range.start), g.at.saturating_add(n).min(range.end));
+            if a >= b {
+                continue;
+            }
+            let (from, to) = ((a - range.start) as usize, (b - range.start) as usize);
+            let (ga, gb) = ((a - g.at) as usize, (b - g.at) as usize);
+            if covered[from..to].iter().any(|&c| c)
+                || !doubt[from..to].iter().all(|&d| d)
+                || base[from..to] != g.alts[0][ga..gb]
+            {
+                return None;
+            }
+            covered[from..to].fill(true);
+            let mut alts: Vec<Vec<u8>> = Vec::with_capacity(g.alts.len());
+            for x in &g.alts {
+                let x = x[ga..gb].to_vec();
+                if !alts.contains(&x) {
+                    alts.push(x);
+                }
+            }
+            fields.push((from, alts));
+        }
+        if doubt.iter().zip(&covered).any(|(&d, &c)| d && !c) || fields.is_empty() {
+            return None;
+        }
+        Some(Self { range: range.clone(), base, fields })
+    }
+
+    fn combos(&self) -> u64 {
+        self.fields.iter().try_fold(1u64, |n, (_, a)| n.checked_mul(a.len() as u64)).unwrap_or(u64::MAX)
+    }
+
+    /// The choice (an index per field) whose CRC32 is `crc`, when exactly one is.
+    fn by_crc(&self, crc: u32) -> Option<Vec<usize>> {
+        let base = crate::crc32::hash(&self.base);
+        let len = self.base.len();
+        // each candidate's effect on the CRC: CRC32 is affine, so a change's effect is its own CRC run through the
+        // zero bytes after it
+        let effects: Vec<Vec<u32>> = self
+            .fields
+            .iter()
+            .map(|(at, alts)| {
+                let after = zero_bytes((len - at - alts[0].len()) as u64);
+                alts.iter()
+                    .map(|x| {
+                        let delta: Vec<u8> = x.iter().zip(&alts[0]).map(|(a, b)| a ^ b).collect();
+                        gf2_apply(&after, crc_linear(&delta))
+                    })
+                    .collect()
+            })
+            .collect();
+        let total = self.combos();
+        if total > CONFIRM_COMBOS {
+            return (base == crc).then(|| vec![0; self.fields.len()]);
+        }
+        let mut found = None;
+        for n in 0..total {
+            let (mut c, mut k, mut choice) = (base, n, Vec::with_capacity(self.fields.len()));
+            for e in &effects {
+                let i = (k % e.len() as u64) as usize;
+                k /= e.len() as u64;
+                c ^= e[i];
+                choice.push(i);
+            }
+            if c == crc {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(choice);
+            }
+        }
+        found
+    }
+
+    /// The choice the caller's test accepts, when exactly one is.
+    fn by_hook(&self, volume: u32, hook: &mut dyn FnMut(&Candidate<'_>) -> bool) -> Option<Vec<usize>> {
+        let total = self.combos().min(CONFIRM_HOOK_COMBOS);
+        let mut found = None;
+        let mut bytes = self.base.clone();
+        for n in 0..total {
+            let (mut k, mut choice) = (n, Vec::with_capacity(self.fields.len()));
+            for (at, alts) in &self.fields {
+                let i = (k % alts.len() as u64) as usize;
+                k /= alts.len() as u64;
+                bytes[*at..at + alts[i].len()].copy_from_slice(&alts[i]);
+                choice.push(i);
+            }
+            if hook(&Candidate { volume, range: self.range.clone(), bytes: &bytes }) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(choice);
+            }
+        }
+        found
+    }
+
+    /// The bytes a choice gives, at their volume offsets.
+    fn chosen(&self, choice: &[usize]) -> (Range<u64>, Vec<(u64, Vec<u8>)>) {
+        let picks = self
+            .fields
+            .iter()
+            .zip(choice)
+            .map(|((at, alts), &i)| (self.range.start + *at as u64, alts[i].clone()))
+            .collect();
+        (self.range.clone(), picks)
+    }
+}
+
+/// CRC32's linear part over `d`: the register change it makes from zero.
+fn crc_linear(d: &[u8]) -> u32 {
+    d.iter().fold(0u32, |r, &b| crc_table((r as u8) ^ b) ^ (r >> 8))
+}
+
+/// The bytes of `range` of `volume` from known pieces, when they cover all of it.
+fn known_range(known: &[KnownBytes<'_>], volume: u32, range: Range<u64>) -> Option<Vec<u8>> {
+    let mut pieces: Vec<&KnownBytes<'_>> = known
+        .iter()
+        .filter(|k| {
+            k.volume == volume && k.offset < range.end && k.offset.saturating_add(k.bytes.len() as u64) > range.start
+        })
+        .collect();
+    pieces.sort_by_key(|k| k.offset);
+    let mut out = Vec::new();
+    out.try_reserve_exact(usize::try_from(range.end.checked_sub(range.start)?).ok()?).ok()?;
+    let mut at = range.start;
+    for k in pieces {
+        if at >= range.end {
+            break;
+        }
+        let end = k.offset.saturating_add(k.bytes.len() as u64);
+        if k.offset > at {
+            return None;
+        }
+        if end <= at {
+            continue;
+        }
+        let to = end.min(range.end);
+        out.extend_from_slice(&k.bytes[(at - k.offset) as usize..(to - k.offset) as usize]);
+        at = to;
+    }
+    (at >= range.end).then_some(out)
 }
 
 /// Marks the bytes no data stream covers until [`ContainerRebuilder::headers`] says what they are. Never returned.
 const HEADER_PLACEHOLDER: ByteState = ByteState::Missing(Missing::Unmapped("header placeholder"));
 
 impl Out {
+    /// Whether doubtful header bytes lie in `range` (and this call's range).
+    fn doubt_in(&self, range: &Range<u64>) -> bool {
+        self.regions.iter().any(|r| is_doubt(&r.state) && r.range.start < range.end && r.range.end > range.start)
+    }
+
+    /// Writes a confirmed choice of guesses (from [`Candidates`] over a range) and rebuilds those bytes.
+    fn confirm(&mut self, choice: &(Range<u64>, Vec<(u64, Vec<u8>)>)) {
+        let confirmed = ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed));
+        for (at, bytes) in &choice.1 {
+            let range = *at..at + bytes.len() as u64;
+            let hits: Vec<Range<u64>> = self
+                .regions
+                .iter()
+                .filter(|r| r.member.is_none() && is_doubt(&r.state))
+                .filter_map(|r| {
+                    let (a, b) = (r.range.start.max(range.start), r.range.end.min(range.end));
+                    (a < b).then_some(a..b)
+                })
+                .collect();
+            for h in hits {
+                self.write(h.start, &bytes[(h.start - at) as usize..(h.end - at) as usize]);
+                self.set(h, None, None, confirmed.clone());
+            }
+        }
+        self.regions = coalesce(std::mem::take(&mut self.regions));
+    }
+
     fn write(&mut self, at: u64, bytes: &[u8]) {
         let a = at.max(self.range.start);
         let b = (at + bytes.len() as u64).min(self.range.end);

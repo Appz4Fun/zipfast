@@ -1662,7 +1662,7 @@ fn the_member_filter_applies_inside_a_shared_folder() {
         let map = map_set(std::slice::from_ref(&archive), None).unwrap();
         let mut rb = ContainerRebuilder::new(&map, Some("secret"));
         let mut held = held_all(&map, &[&a, &b, &c]);
-        let mut options = RebuildOptions { member: Some(1), ..Default::default() };
+        let mut options = RebuildOptions::new().member(1);
         let got = rb.rebuild(0, 0..archive.len() as u64, &mut held, &mut options).unwrap();
         assert_rebuilt_exact(&got, &archive);
         // only b's bytes are rebuilt (its CBC chain runs through a's output internally)
@@ -1724,7 +1724,7 @@ fn plans_on_one_folder_skip_only_what_the_earliest_restart_does_not_need() {
     let plans = [late.clone(), early.clone()];
     let mut rb = ContainerRebuilder::new(&map, None);
     let mut held = HeldMembers::new();
-    let mut ro = RebuildOptions { plans: &plans, ..Default::default() };
+    let mut ro = RebuildOptions::new().plans(&plans);
     let got = rb.rebuild(0, 0..archive.len() as u64, &mut held, &mut ro).unwrap();
     assert_eq!(got.unneeded_len(), early.fetch_from);
 }

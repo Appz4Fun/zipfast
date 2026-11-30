@@ -69,12 +69,14 @@ salt in every header costs one derivation.
 
 ## The map
 
-`MemberMap { format, header_encrypted, header_cipher, complete, end, volumes, members, folders, seven_zip, zip_layout }`
+`MemberMap { format, header_encrypted, header_cipher, complete, end, volumes, members, folders, seven_zip, zip_layout, end_blocks }`
 (`folders` is empty except for 7z). `seven_zip` is a 7z map's `SevenZipLayout { start, volume_lens }`: the signature
 header as read (`sevenzip::header::StartHeader`) and the lengths of the volumes opened; None for other formats and
 for a 7z map read without its signature header. [Container rebuilds](container-rebuild.md#headers-7z) rebuild the
 signature header from it. `zip_layout` is a ZIP map's `ZipLayout`: `Single`, `Spanned` (`.z01` ... `.zip`, each
-disk's own offsets) or `ByteSplit { volume_lens }` (`.zip.001` ..., the joined archive's offsets); None for other
+disk's own offsets) or `ByteSplit { volume_lens, local_starts }` (`.zip.001` ..., the joined archive's offsets, and
+each member's local header offset in it); None for other formats. `end_blocks` is a RAR map's end of archive block
+offset per volume, where the walk read one (a service block may lie between the last data and it); empty for other
 formats. [Container rebuilds](container-rebuild.md#headers-zip) place local headers and descriptors by it.
 
 `MapMember` carries the ordinal, `raw_name` (bytes as stored; for ZIP, the UTF-8 bytes of the decoded name) and

@@ -117,14 +117,16 @@ headers follow from the map, which says where each header lies in the volume, an
 of the set's other volumes:
 
 ```rust
-let siblings = SiblingHeaders {
-    volume_len: Some(len),                      // the dead volume's length (par2, yEnc size=)
-    held: vec![KnownBytes { volume: 3, offset: 0, bytes: &vol3_first_article }, /* ... */],
-    ..SiblingHeaders::default()
-};
-let mut options = RebuildOptions { siblings: Some(siblings), ..RebuildOptions::default() };
+let siblings = SiblingHeaders::new()
+    .volume_len(len)                            // the dead volume's length (par2, yEnc size=)
+    .held(vec![KnownBytes { volume: 3, offset: 0, bytes: &vol3_first_article } /* , ... */]);
+// the dead volume's yEnc article CRC32s confirm the guesses
+let mut options = RebuildOptions::new().siblings(siblings).checks(article_crcs);
 let got = rebuilder.rebuild(dead, 0..len, &mut held, &mut options)?;
 ```
+
+`RebuildOptions` and `SiblingHeaders` are `#[non_exhaustive]`: build them with `new()` (or `default()`) and the
+builder methods, or set their public fields.
 
 `SiblingHeaders { volume_len, held, more_volumes, next_header, encoded_packed, donor_confirmed }`:
 
@@ -141,6 +143,23 @@ header bytes are `Missing::Header(HeaderGap::Doubtful(HeaderDoubt::Sibling(doubt
 Whatever a plan refuses is `Refused(text)`, and bytes no plan covers are `NotCovered`. With `siblings` None, header
 bytes are `NoSource`.
 
+### Confirming guesses
+
+A guess is never inferred into a certainty from what other headers show. It becomes rebuilt only when confirmed:
+
+- **Article CRC32s** (`RebuildOptions::checks`, the `Crc32Check`s of yEnc articles): when every byte of a check's
+  range is rebuilt, `known` or guessed, every guess in it is tried with each of its candidates (one per field
+  usually, a few where writers differ: zeros or the values for a described entry's CRC and sizes, ZIP64 or plain
+  sizes, where a ZIP64 extra field goes). CRC32 is affine, so a candidate costs a few XORs, not a hash of the
+  article; up to 65,536 choices are tried, past that only the likeliest. When exactly one choice gives the check's
+  CRC32, its bytes are rebuilt (`Header(Confirmed)`). A check range reaching past the call's range is rebuilt whole
+  in a pass of its own (up to 64 MiB).
+- **The caller's own test** (`RebuildOptions::confirm`, a par2 slice hash when the call covers exactly a slice): it
+  is offered the call's range with each choice (up to 256) and the guesses are confirmed when exactly one passes.
+
+RustyGet always has its articles' CRC32s, so a dead volume's header guesses are confirmed wherever the article's
+other bytes are rebuilt or known.
+
 ### Headers (RAR 4.x)
 
 Every volume of a RAR 4.x set has the same shape: the 7-byte signature, the 13-byte main header, one file header
@@ -151,11 +170,12 @@ technote's block layout and checked against rar 6.24 and WinRAR sets:
 |---|---|---|
 | signature and main header | the start (`held` at offset 0) of a vouched volume: one whose held file header passed the map check below, and whose main header ends where the map places its first file header | the same kind of volume (first or not) gives it byte for byte. From the other kind the first volume flag (0x0100) is set or cleared and the CRC resealed; setting it is certain only when a sibling's end block records its volume number (RAR 3.0 and later, which set the flag), and the old comment flag makes it a guess (`FirstVolumeFlag`). The first file header must start right after it (`Layout` otherwise: a comment or an SFX module). With the authenticity flag (0x0020) the volumes' main headers may differ: `Authenticity` |
 | a part's file header | another part's header of the same member, in another volume | always, but for its CRC: the header is the other part's with this part's split flags (0x01, 0x02), packed size (and high half with 0x0100) and CRC32. A continuing part records the CRC32 of its own packed bytes: the map's part check when it has one, else computed from the part's data when the call rebuilds all of it (`NeedsData` for the 4 CRC bytes and the 2 header CRC bytes otherwise). The last part records the whole file's CRC32, from the map (`NoSource` without it) |
-| end block | a vouched sibling's end block (flags and reserved bytes), the map (volume number, more volumes) | its data CRC32 covers every byte of the volume before it: computed when all of them are rebuilt (or `known`), `NeedsData` for those 6 bytes otherwise. It lies right after the data only if the volume ends there: `volume_len` must equal its end (`VolumeLength` otherwise), or without `volume_len` the map must go on past the volume (complete, or parts in later volumes), `Layout` otherwise. Without a sibling's end block, the layout rar 3.0 and later write is assumed (`Layout`); a last member ending in the volume with neither `more_volumes` nor a complete map is `MoreVolumes` |
+| end block | a vouched sibling's end block (flags and reserved bytes), the map (volume number, more volumes) | its data CRC32 covers every byte of the volume before it: computed when all of them are rebuilt (or `known`), `NeedsData` for those 6 bytes otherwise. Its place is where the walk read it (`MemberMap::end_blocks`), else right after the last data, which is a guess (`Layout`): the walk does not list service blocks (a comment, a recovery record, 0x75 to 0x7a) that may lie between. `volume_len` equal to its end makes it certain (`VolumeLength` when it differs), and so does an article CRC32 (`Confirmed`). Without a sibling's end block, the layout rar 3.0 and later write is assumed (`Layout`); a last member ending in the volume with neither `more_volumes` nor a complete map is `MoreVolumes` |
 
 A part CRC or the end block's data CRC rebuilds the bytes it covers in a pass of its own (4 MiB at a time, whatever
-`max_range` is), so a call that covers the end block of a large volume rebuilds the whole volume once. The CRCs are
-kept between calls; one that cannot be computed is not tried again within the call. The plan is made once per call
+`max_range` is), so a call that covers the end block of a large volume rebuilds the whole volume once. A CRC computed
+from rebuilt bytes alone is kept between calls; one that used `known` bytes or confirmed guesses only for the call;
+one that cannot be computed is not tried again within the call. The plan is made once per call
 and kept for the next call with the same `siblings` (up to 16 MiB of them), so a set rebuilt article by article plans
 (and decodes a 7z header) once.
 
@@ -188,17 +208,18 @@ are where the directory actually lies, it is whole on the end record's disk, and
 is complete; an end record inside a member's data (a nested zip) does not place its directory where it lies. Two
 such directories in the held bytes are refused, and so are more than 16 end records that pass the cheap checks.
 Each map member is matched to its record by ordinal and name, and the record must agree with everything the map
-read: sizes, CRC32, method, encryption flag and external attributes, and the local header's disk and offset must be
-where the map places it (`Refused` otherwise).
+read: sizes, CRC32, method, encryption flag and external attributes (`Refused` otherwise). Every record must place
+its local header where the map has it (in a byte split the map keeps each header's archive offset,
+`ZipLayout::ByteSplit::local_starts`); a single record that does not makes the whole directory unused.
 
 | bytes | rebuilt as | certain |
 |---|---|---|
-| local header | signature, then the record's version needed, flags, method, time, date, CRC32 and sizes, name length, the extra length the map's header extent leaves, the name, the extra field | the signature, the method and the CRC32 always (the map checks them). The version needed, flags, time, date, lengths and name only when another member of the same class (ZIP64 in its record or not, and the same difference between its local and directory extra lengths) has a held local header that matches its record (`LocalFields` otherwise). With ZIP64 involved (a ZIP64 extra field in the record, a saturated size, offset or disk, or a local extra field of another length than the record's) the version needed and the sizes are a guess (`Zip64`): a writer such as Python's zipfile puts version 4.5, saturated sizes and a ZIP64 extra field in the local header whatever the record says; a different extra length alone is trusted for the sizes when a member of the same class shows them. With a data descriptor (flag 0x0008) the CRC32 and sizes are zeros or the values as described members in the same situation (class, and whether the data crosses volumes) show, a guess otherwise (`Descriptor`). The extra field is certain only when it is the directory's and holds only fields stored alike (WinZip AES, Info-ZIP Unicode path); otherwise a guess, zeros when its length differs (`LocalExtra`) |
-| data descriptor | its signature (optional), CRC32 and sizes from the record | when the next structure leaves exactly 12, 16, 20 or 24 bytes, which pin the signature and the size width; a guess otherwise (`DescriptorLayout`). The next structures are the local headers and the directory where the map and the directory place them; in a byte split they are in the joined archive's offsets, so a descriptor cut by a volume boundary is placed too. A volume's end counts only in a spanned set, with `volume_len`, when the next volume's held first bytes are a local header or directory record signature |
-| spanning signature | `PK\x07\x08` at the start of a spanned set's first disk (APPNOTE 8.5.4) | when the first local header starts at offset 4; never in a byte split or a single file |
+| local header | signature, then the record's version needed, flags, method, time, date, CRC32 and sizes, name length, the extra length the map's header extent leaves, the name, the extra field | certain by construction: the signature, the method (the map checks it), and the CRC32 and sizes of an entry with neither a data descriptor nor ZIP64 (APPNOTE 4.4.7-4.4.9 make the local header carry them). Every other field is a guess until an article check confirms it: the version needed, flags, time and date (`LocalFields`; a writer may write them otherwise in the local header); the name and its length (`LocalFields`: the map proves only the sum of the name and extra lengths); with ZIP64 involved (a ZIP64 extra field in the record, a saturated size, offset or disk, or a local extra field of another length than the record's) the version needed and the sizes (`Zip64`: Python's zipfile writes version 4.5, saturated sizes and a ZIP64 extra field in the local header whatever the record says); with a data descriptor (flag 0x0008) the CRC32 and sizes, zeros or the values (`Descriptor`); the extra field (`LocalExtra`) |
+| data descriptor | its signature (optional), CRC32 and sizes from the record | when the next structure leaves exactly 12, 16, 20 or 24 bytes, which pin the signature and the size width; a guess otherwise (`DescriptorLayout`). The next structures are the local headers and the directory where the map and the directory place them; in a byte split they are in the joined archive's offsets, so a descriptor cut by a volume boundary is placed too. A volume's end counts only in a spanned set, with `volume_len`, when the map places a local header or the directory at the next disk's start |
+| spanning signature | `PK\x07\x08` at the start of a spanned set's first disk (APPNOTE 8.5.4) | when the set has more than one disk and the first local header starts at offset 4; never in a byte split or a single file |
 
-A local header cut by a byte split's volume boundary is rebuilt in both volumes: its start is the directory's offset,
-its end the map's.
+A local header cut by a byte split's volume boundary is rebuilt in both volumes: its start is the map's archive
+offset, its end the map's.
 
 Not rebuilt: the central directory and end records when they lie in the dead volume (`NotCovered`; hold them, as
 `known` bytes, from a read before the volume died), and in a spanned set a local header that starts at offset 0 of a
@@ -222,7 +243,7 @@ Bytes from `held` are the set's own: once checked, they are rebuilt (`Header(Ver
 (`next_header`, `encoded_packed`) pass the same checks, but these prove the header they give, not each byte: a
 CRC32 can be forged, a decoder does not read every byte (an LZMA decoder ignores the stream's first byte and stops at
 the output's end), and another encoder's stream decodes to the same header. They are `Doubtful(Sibling(Donor))`
-unless `donor_confirmed`.
+unless `donor_confirmed` or an article check confirms them.
 
 A map's `header_encrypted` (`-mhe`) does not block 7z headers: the signature and encoded headers are plain.
 
@@ -275,13 +296,13 @@ the other volumes' bytes around their data, and checks every rebuilt byte agains
 | RAR 4.x rar 6.24 old-style names (`.rar`, `.r00`...) and WinRAR AES (`rar4-archiver`) | every byte of every volume | none |
 | RAR 4.x rar 6.24 AES, 4 volumes (`rar4-tail/aes`) | volumes 1-3 whole | volume 4: `info.nfo`'s header and its final block (12 random padding bytes), so the end block's data CRC |
 | RAR 4.x WinRAR, compressed `file2.txt` (`rar4-volumes`) | every header but those below | the compressed data, the end blocks' data CRCs, the headers of the members whole in one volume |
-| Info-ZIP stored split (`zip-split/stored`) | `.z01` and `.z02` whole; the `.zip` but its directory | the directory and end record; from the directory alone the local fields are doubted |
-| Info-ZIP ZipCrypto split | the descriptor before the directory | the local header's CRC, sizes and fields (descriptor flag, no other member to show the writer): doubtful |
-| 7-Zip byte-split ZIP (`zip-bytesplit`) | the data, `noise.bin`'s local header and `tiny.txt`'s, cut by a volume boundary | none of the headers |
-| Info-ZIP single zips (`zip-rename`) | every local header, with another member's held | from the directory alone, the local fields: doubtful |
-| hand-built ZIPs | a Python-style ZIP64 member, a nested zip in a held piece, a byte-split descriptor cut by a boundary, a spanned descriptor at a disk's end | the ZIP64 member's version needed, sizes, extra field and fields: doubtful |
+| Info-ZIP stored split (`zip-split/stored`) | `.z01` and `.z02` whole, and the `.zip` but its directory, with article CRC32s | the directory and end record; without the checks the local header guesses stay doubtful (right, here) |
+| Info-ZIP ZipCrypto split | the descriptor before the directory | the local header's guesses: the article holds ZipCrypto data not rebuilt, so no check confirms them |
+| 7-Zip byte-split ZIP (`zip-bytesplit`) | the data, `noise.bin`'s local header and `tiny.txt`'s, cut by a volume boundary, with CRC32s over them | none of the headers |
+| Info-ZIP single zips (`zip-rename`) | every local header, with CRC32s over them | the deflated data |
+| hand-built ZIPs | a Python-style ZIP64 member (its saturated sizes picked by the check), a nested zip in a held piece, a byte-split descriptor cut by a boundary, a spanned descriptor at a disk's end | without checks, the guesses |
 | 7z split Copy (`7z/multi_volume`) | both volumes whole, the next header from the set's held bytes or a confirmed donor | an unconfirmed donor's next header: doubtful |
-| 7z split, encoded header (`7z-header-rebuild/enc`) and `-mhe` (`hdrenc`) | every byte with a confirmed donor | an unconfirmed donor's next header and packed stream: doubtful |
+| 7z split, encoded header (`7z-header-rebuild/enc`) and `-mhe` (`hdrenc`) | every byte with a donor confirmed by the caller or by article CRC32s | an unconfirmed donor's next header and packed stream: doubtful |
 
 It also runs every refusal and doubt: siblings of the other volume kind, a wrong or missing volume length, a map
 that stops at the volume, `more_volumes`, no siblings, `-hp`, unvouched and authenticity-flagged main headers, end
@@ -289,8 +310,12 @@ blocks whose reserved bytes differ, every single-byte change of every RAR 4.x si
 each) and of the ZIP directory (three values each), resealed forged headers (refused when the map or a second
 sibling contradicts them), two directories that both place themselves, cut and noise siblings, a changed byte in a
 7z donor's next header (refused) and in its encoded packed stream (refused, or doubted where the decode cannot see
-it), and a donor packed stream with trailing junk (refused). A volume rebuilt in 500-byte calls gives the same bytes
-and states as one call, with the CRC passes run once. No changed input ever gives a wrong rebuilt byte.
+it), a donor packed stream with trailing junk (refused), a directory with one record placing its header elsewhere
+(unused), wrong article CRC32s (nothing confirmed), an article with a byte neither rebuilt nor known (nothing
+confirmed), an article reaching past the call's range, the caller's test accepting or rejecting every candidate, and a
+CRC computed with `known` bytes (not kept for a later call without them). A volume rebuilt in 500-byte calls gives
+the same bytes and states as one call, with the CRC passes run once. No changed input ever gives a wrong rebuilt
+byte.
 
 `tests/container_rebuild_z.rs` (with `ZIPFAST_Z_FIXTURES`) rebuilds every volume of RustyGet's stored z-fixture
 sets from the payloads. Header sources are only the bytes before and after each volume's data, with the data

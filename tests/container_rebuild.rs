@@ -157,7 +157,7 @@ fn plain_rar5_volumes_rebuild_their_data_and_tails() {
             more_volumes: Some(v as usize + 1 < vols.len()),
             ..Default::default()
         };
-        let mut options = RebuildOptions { headers: Some(headers), ..Default::default() };
+        let mut options = RebuildOptions::new().headers(headers);
         let got = rb.rebuild(v, 0..vol.len() as u64, &mut held, &mut options).unwrap();
         let rebuilt = assert_exact(&got, vol);
         let tail = got.regions.last().unwrap();
@@ -258,7 +258,7 @@ fn aes_rar5_volumes_rebuild_byte_for_byte_with_the_final_block_from_a_crc() {
                 KnownBytes { volume: vi, offset: d.end, bytes: &vol[d.end as usize..] },
             ];
             let check = Crc32Check { volume: vi, range: 0..vol.len() as u64, crc32: crc32fast::hash(vol) };
-            let mut options = RebuildOptions { known, checks: vec![check], ..Default::default() };
+            let mut options = RebuildOptions::new().known(known).checks(vec![check]);
             let got = rb.rebuild(vi, 0..vol.len() as u64, &mut held, &mut options).unwrap();
             assert_eq!(assert_exact(&got, vol), d.end - d.start);
             let fin = got.regions.iter().find(|r| r.range.contains(&(d.end - 1))).unwrap();
@@ -267,7 +267,7 @@ fn aes_rar5_volumes_rebuild_byte_for_byte_with_the_final_block_from_a_crc() {
             // or a callback of the caller's
             let real: [u8; 16] = vol[d.end as usize - 16..d.end as usize].try_into().unwrap();
             let mut accept = |b: &zipfast::map::FinalBlock| b.block == real;
-            let mut options = RebuildOptions { accept: Some(&mut accept), ..Default::default() };
+            let mut options = RebuildOptions::new().accept(&mut accept);
             let got = rb.rebuild(vi, d.end - 40..d.end, &mut held, &mut options).unwrap();
             assert!(got.complete());
             assert_eq!(&got.bytes[..], &vol[d.end as usize - 40..d.end as usize]);
@@ -297,7 +297,7 @@ fn a_final_block_cut_by_an_article_boundary_needs_both_articles_crcs() {
     let mut held = HeldMembers::new().with(0, &data, None);
     // the first article's CRC sees one byte of the block: about 256 paddings pass it
     let mut rb = ContainerRebuilder::new(&map, Some(PASSWORD));
-    let mut options = RebuildOptions { known: known(), checks: vec![first.clone()], ..Default::default() };
+    let mut options = RebuildOptions::new().known(known()).checks(vec![first.clone()]);
     let got = rb.rebuild(vi, 0..vol.len() as u64, &mut held, &mut options).unwrap();
     assert_exact(&got, vol);
     let block: Vec<&zipfast::map::Region> =
@@ -313,7 +313,7 @@ fn a_final_block_cut_by_an_article_boundary_needs_both_articles_crcs() {
     assert_eq!(ambiguous, 15);
     // both articles' CRCs together leave one padding
     let mut rb = ContainerRebuilder::new(&map, Some(PASSWORD));
-    let mut options = RebuildOptions { known: known(), checks: vec![first, second], ..Default::default() };
+    let mut options = RebuildOptions::new().known(known()).checks(vec![first, second]);
     let got = rb.rebuild(vi, 0..vol.len() as u64, &mut held, &mut options).unwrap();
     assert_eq!(assert_exact(&got, vol), d.end - d.start);
     assert_eq!(&got.bytes[d.end as usize - 16..d.end as usize], real);
@@ -365,14 +365,14 @@ fn a_hole_breaks_the_cbc_chain_until_known_bytes_give_the_previous_block() {
     let at = d.start + (29_984 - 16_000);
     let known = vec![KnownBytes { volume: 1, offset: at, bytes: &vol[at as usize..at as usize + 16] }];
     let mut rb = ContainerRebuilder::new(&map, Some(PASSWORD));
-    let mut options = RebuildOptions { known, ..Default::default() };
+    let mut options = RebuildOptions::new().known(known);
     let got = rb.rebuild(1, d.start + 14_000..d.end, &mut held, &mut options).unwrap();
     assert_eq!(assert_exact(&got, vol), 2_000);
     assert!(got.conflicts.is_empty());
     // a chain limit leaves the range unrebuilt rather than encrypting far
     let mut rb = ContainerRebuilder::new(&map, Some(PASSWORD));
     let mut held = HeldMembers::new().with(0, &data, None);
-    let mut options = RebuildOptions { max_chain: Some(1_000), ..Default::default() };
+    let mut options = RebuildOptions::new().max_chain(1_000);
     let got = rb.rebuild(2, 0..vols[2].len() as u64, &mut held, &mut options).unwrap();
     assert_eq!(got.rebuilt_len(), 0);
     assert!(got.missing().any(|r| r.state == ByteState::Missing(Missing::Chain)));
@@ -391,7 +391,7 @@ fn a_wrong_password_shows_as_conflicts_with_known_bytes_and_none_without_one() {
     let mut held = HeldMembers::new().with(0, &data, None);
     let mut rb = ContainerRebuilder::new(&map, Some("not-it"));
     let known = vec![KnownBytes { volume: 0, offset: 0, bytes: &vols[0] }];
-    let mut options = RebuildOptions { known, ..Default::default() };
+    let mut options = RebuildOptions::new().known(known);
     let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut options).unwrap();
     assert!(!got.conflicts.is_empty());
     let mut rb = ContainerRebuilder::new(&map, None);
@@ -409,13 +409,13 @@ fn a_member_filter_leaves_other_members_bytes() {
     let mut rb = ContainerRebuilder::new(&map, None);
     assert_eq!(rb.members_on(0), [0, 1]);
     let mut held = HeldMembers::new().with(0, &a, None).with(1, &b, None);
-    let mut options = RebuildOptions { member: Some(1), ..Default::default() };
+    let mut options = RebuildOptions::new().member(1);
     let got = rb.rebuild(0, 0..archive.len() as u64, &mut held, &mut options).unwrap();
     assert_eq!(assert_exact(&got, &archive), 4_000);
     assert!(got.missing().any(|r| r.state == ByteState::Missing(Missing::OtherMember) && r.member == Some(0)));
     let got = rb.rebuild(0, 0..archive.len() as u64, &mut held, &mut RebuildOptions::default()).unwrap();
     assert_eq!(assert_exact(&got, &archive), 7_000);
-    let mut options = RebuildOptions { member: Some(2), ..Default::default() };
+    let mut options = RebuildOptions::new().member(2);
     assert!(rb.rebuild(0, 0..10, &mut held, &mut options).is_err());
     assert!(rb.rebuild(0, 10..10, &mut held, &mut RebuildOptions::default()).is_err());
 }
@@ -441,7 +441,7 @@ fn compressed_members_are_missing_except_what_a_handover_plan_skips() {
     let skipped = skipped_spans(&map, &plan);
     assert_eq!(skipped.iter().map(|s| s.stream.end - s.stream.start).sum::<u64>(), 175_000);
     let plans = [plan];
-    let mut options = RebuildOptions { plans: &plans, ..Default::default() };
+    let mut options = RebuildOptions::new().plans(&plans);
     for v in 0..4u32 {
         let got = rb.rebuild(v, 0..vols[v as usize].len() as u64, &mut held, &mut options).unwrap();
         let data = data_ranges(&map, v)[0].clone();

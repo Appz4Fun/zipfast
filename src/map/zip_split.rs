@@ -738,6 +738,7 @@ impl ZipSplitWalker {
             folders: Vec::new(),
             seven_zip: None,
             zip_layout: Some(super::ZipLayout::Spanned),
+            end_blocks: Vec::new(),
         }
     }
 

@@ -50,6 +50,8 @@ pub(super) struct ZipWalker {
     /// The current entry's local header range and payload range, once parsed.
     local: Option<(std::ops::Range<u64>, std::ops::Range<u64>, LocalHeader)>,
     members: Vec<MapMember>,
+    /// Each member's local header offset in the joined archive.
+    local_starts: Vec<u64>,
     /// Lengths of the volumes of a byte split, which the walk reads as one concatenated volume.
     volumes: Option<Vec<u64>>,
 }
@@ -143,6 +145,7 @@ impl ZipWalker {
             scratch: Vec::new(),
             local: None,
             members: Vec::new(),
+            local_starts: Vec::new(),
             volumes: None,
         }
     }
@@ -239,9 +242,13 @@ impl ZipWalker {
                             folders: Vec::new(),
                             seven_zip: None,
                             zip_layout: Some(match &self.volumes {
-                                Some(lens) => super::ZipLayout::ByteSplit { volume_lens: lens.clone() },
+                                Some(lens) => super::ZipLayout::ByteSplit {
+                                    volume_lens: lens.clone(),
+                                    local_starts: std::mem::take(&mut self.local_starts),
+                                },
                                 None => super::ZipLayout::Single,
                             }),
+                            end_blocks: Vec::new(),
                         }));
                     };
                     let local_at = entry.local_at;
@@ -257,6 +264,7 @@ impl ZipWalker {
                             _ => {
                                 let member = self.member(&entry, aes_prefix)?;
                                 self.members.push(member);
+                                self.local_starts.push(entry.local_at);
                                 self.local = None;
                                 self.scratch.clear();
                                 let Phase::Locals { index, .. } = &mut self.phase else { unreachable!() };
