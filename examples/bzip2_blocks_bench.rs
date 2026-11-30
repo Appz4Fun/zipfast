@@ -85,7 +85,7 @@ fn main() {
     println!("ratio (zipfast / crate time) {:.2}", own.as_secs_f64() / crate_.as_secs_f64());
 
     if ours.blocks > 1 {
-        let options = ScanOptions { level: level as u8, ..ScanOptions::default() };
+        let options = ScanOptions::default();
         let scan = best(runs, || match next_block(&packed, 33, &options).unwrap() {
             Found::Block(b) => b.data.len(),
             Found::End(_) => 0,

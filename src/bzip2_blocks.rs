@@ -95,6 +95,8 @@ pub enum Bzip2BlockError {
     EntryLimit { limit: u64 },
     /// Memory for the block could not be had.
     Allocation,
+    /// [`Bzip2Scanner::extend`] was given data that is shorter than, or does not start with, the data it had.
+    NotExtension,
 }
 
 impl fmt::Display for Bzip2BlockError {
@@ -117,6 +119,7 @@ impl fmt::Display for Bzip2BlockError {
             Self::EntryLimit { limit } => write!(f, "BZip2 result passes the {limit}-entry limit"),
             Self::BudgetSpent => f.write_str("BZip2 scan budget already spent"),
             Self::Allocation => f.write_str("BZip2 block allocation failed"),
+            Self::NotExtension => f.write_str("BZip2 scanner data replaced by data that does not extend it"),
         }
     }
 }
@@ -201,22 +204,26 @@ impl StreamCrc {
 
 /// How a [`Bzip2Scanner`] scans, and its bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// A scanner always decodes candidates with the level-9 bound (900,000 bytes before the final RLE stage): a stream
+/// header's level digit is one damaged byte away from losing every block, so it is not trusted to lower the bound.
+/// Only [`decode_stream`] and [`decode_block_at`] apply a level strictly.
 pub struct ScanOptions {
-    /// The level (1..=9) used when the data does not start with a stream header (a valid one's level is used
-    /// instead): blocks may hold at most `level * 100_000` bytes before the final RLE stage. Use 9 when the header is
-    /// lost. A scan that crosses a byte-aligned `BZh1`-`BZh9` header with a higher level (a later stream's) uses that
-    /// level from there on; it never lowers it.
-    pub level: u8,
     /// How many net false candidates (magics whose block does not decode or fails its CRC, less one for each block
     /// accepted) a scanner's [`Budget`] allows before it is spent with [`Bzip2BlockError::TooManyCandidates`]. Real
     /// damage almost never yields one; this bounds what crafted data can cost.
     pub max_candidates: u32,
-    /// The scanner's work budget. A rejected candidate, or a block that fails after a restart, is charged one unit per
-    /// bit it read, per BWT entry and per output byte, plus [`CANDIDATE_COST`]; a block that is accepted gives its
-    /// work back as credit. So the work a scanner does is at most `max_work` plus the work of the blocks it accepts,
-    /// and every intact block pays for a damaged neighbour. Running out spends the budget with
-    /// [`Bzip2BlockError::WorkLimit`]. Values below [`MAX_BLOCK_WORK`] count as [`MAX_BLOCK_WORK`], so a fresh budget
-    /// always decides at least one candidate.
+    /// The scanner's work budget. While any is left, a candidate is decoded to the end (no block can take more than
+    /// [`MAX_BLOCK_WORK`], plus the bits it reads), so a real block is never cut off by what is left. A rejected
+    /// candidate, or a block that fails after a restart, is then charged one unit per bit it read, per BWT entry and
+    /// per output byte, plus [`CANDIDATE_COST`]; a block that is accepted gives its work back as credit, up to
+    /// `max_work + MAX_BLOCK_WORK` in hand. So the work a scanner does is at most `max_work + MAX_BLOCK_WORK` plus the
+    /// work of the blocks it accepts, and every intact block pays for a damaged neighbour. Running out spends the
+    /// budget with [`Bzip2BlockError::WorkLimit`]. Values below [`MAX_BLOCK_WORK`] count as [`MAX_BLOCK_WORK`].
+    ///
+    /// A candidate the data ends inside ([`Bzip2BlockError::Truncated`]) is charged too, but refunded (work and
+    /// candidate count) when it is decoded again after [`Bzip2Scanner::extend`] gave the scanner more data, so a
+    /// file read as it grows is charged each block once.
     pub max_work: u64,
     /// The most output bytes one call returns: [`Bzip2Scanner::next_block`]'s block, or everything
     /// [`Bzip2Scanner::resume`] or [`Bzip2Scanner::resume_streams`] decodes. Output past it is never stored; a
@@ -235,7 +242,6 @@ pub const DEFAULT_MAX_ENTRIES: u64 = 1 << 18;
 impl Default for ScanOptions {
     fn default() -> Self {
         Self {
-            level: 9,
             max_candidates: DEFAULT_MAX_CANDIDATES,
             max_work: DEFAULT_MAX_WORK,
             max_output: u64::MAX,
@@ -314,21 +320,34 @@ pub fn next_block(data: &[u8], from_bit: u64, options: &ScanOptions) -> Result<F
 }
 
 /// What a [`Bzip2Scanner`] may still spend. Rejected candidates and blocks that fail after a restart are charged to
-/// it; accepted blocks give their work back and lower the false-candidate count by one. Once spent (by
-/// [`Bzip2BlockError::WorkLimit`] or [`Bzip2BlockError::TooManyCandidates`]) it stays spent, and every later call
-/// returns [`Bzip2BlockError::BudgetSpent`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// it; accepted blocks give their work back (up to `max_work + MAX_BLOCK_WORK` in hand) and lower the false-candidate
+/// count by one. Once spent (by [`Bzip2BlockError::WorkLimit`] or [`Bzip2BlockError::TooManyCandidates`]) it stays
+/// spent, and every later call returns [`Bzip2BlockError::BudgetSpent`].
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Budget {
     work: u64,
+    cap: u64,
     tried: u32,
     max_candidates: u32,
+    /// Candidates charged because the data ended inside them: start bit, charge, and the data's length then.
+    pending: Vec<(u64, u64, usize)>,
 }
+
+/// How many truncated candidates a [`Budget`] remembers for a refund; older ones stay charged.
+const MAX_PENDING: usize = 64;
 
 impl Budget {
     /// A full budget for `options`: its `max_work` (at least [`MAX_BLOCK_WORK`]) and `max_candidates`, fixed for the
     /// budget's life.
     pub fn new(options: &ScanOptions) -> Self {
-        Self { work: options.max_work.max(MAX_BLOCK_WORK), tried: 0, max_candidates: options.max_candidates }
+        let work = options.max_work.max(MAX_BLOCK_WORK);
+        Self {
+            work,
+            cap: work.saturating_add(MAX_BLOCK_WORK),
+            tried: 0,
+            max_candidates: options.max_candidates,
+            pending: Vec::new(),
+        }
     }
 
     /// The work left.
@@ -359,9 +378,31 @@ impl Budget {
         Ok(())
     }
 
-    /// Gives back an accepted block's work.
+    /// [`Budget::reject`] for the candidate at `bit` that `len` bytes of data end inside, remembered so that it is
+    /// refunded if more data lets it be decoded again.
+    fn reject_truncated(&mut self, bit: u64, cost: u64, len: usize) -> Result<(), Bzip2BlockError> {
+        let result = self.reject(cost, bit + 1);
+        if result.is_ok() && self.pending.len() < MAX_PENDING {
+            self.pending.push((bit, cost.saturating_add(CANDIDATE_COST), len));
+        }
+        result
+    }
+
+    /// Before the candidate at `bit` is decoded from `len` bytes: gives back what it was charged when the data ended
+    /// inside it, if the data has grown since (on the same data it is simply charged again).
+    fn refund(&mut self, bit: u64, len: usize) {
+        if let Some(i) = self.pending.iter().position(|p| p.0 == bit) {
+            let (_, cost, then) = self.pending.swap_remove(i);
+            if len > then && !self.is_spent() {
+                self.work = self.work.saturating_add(cost).min(self.cap);
+                self.tried = self.tried.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Gives back an accepted block's work, up to the cap.
     fn accept(&mut self, work: u64) {
-        self.work = self.work.saturating_add(work);
+        self.work = self.work.saturating_add(work).min(self.cap);
         self.tried = self.tried.saturating_sub(1);
     }
 }
@@ -370,23 +411,33 @@ impl Budget {
 /// every call: a repair loop keeps one scanner for the whole member and calls it again from each result's resume
 /// point ([`Resumed::rescan_bit`], or the `next_bit` of a block or marker found) until it reaches the end or a
 /// call fails with an error that ends the loop ([`Bzip2BlockError::BudgetSpent`], [`Bzip2BlockError::WorkLimit`],
-/// [`Bzip2BlockError::TooManyCandidates`], [`Bzip2BlockError::NotFound`]).
+/// [`Bzip2BlockError::TooManyCandidates`], [`Bzip2BlockError::NotFound`]). A member that is still arriving keeps the
+/// same scanner too, handing it each longer view of the buffer with [`Bzip2Scanner::extend`].
 #[derive(Clone, Debug)]
 pub struct Bzip2Scanner<'a> {
     data: &'a [u8],
     options: ScanOptions,
     budget: Budget,
-    /// Byte offset of a valid stream header at the start of the data.
-    header: Option<u64>,
 }
 
 impl<'a> Bzip2Scanner<'a> {
-    /// A scanner over `data` with a full budget. A valid stream header at the start of `data` sets the level;
-    /// otherwise `options.level` does.
+    /// A scanner over `data` with a full budget.
     pub fn new(data: &'a [u8], options: ScanOptions) -> Self {
-        let header = stream_level(data).ok();
-        let options = ScanOptions { level: header.unwrap_or(options.level), ..options };
-        Self { data, options, budget: Budget::new(&options), header: header.map(|_| 0) }
+        Self { data, options, budget: Budget::new(&options) }
+    }
+
+    /// Goes on with `longer`, the same member's data with more of it arrived, keeping the budget. `longer` must be the
+    /// data this scanner had followed by more: the caller passes the same buffer grown, not other data. That is
+    /// checked cheaply (its length, and the old data's first, last and some evenly spaced bytes); a slice that fails
+    /// the check is refused with [`Bzip2BlockError::NotExtension`] and the scanner is unchanged. A new member needs a
+    /// new scanner.
+    pub fn extend(&mut self, longer: &'a [u8]) -> Result<(), Bzip2BlockError> {
+        let old = self.data;
+        if longer.len() < old.len() || !samples_match(old, longer) {
+            return Err(Bzip2BlockError::NotExtension);
+        }
+        self.data = longer;
+        Ok(())
     }
 
     /// The data scanned.
@@ -394,7 +445,7 @@ impl<'a> Bzip2Scanner<'a> {
         self.data
     }
 
-    /// The options, with the level the header gave.
+    /// The options.
     pub fn options(&self) -> &ScanOptions {
         &self.options
     }
@@ -410,19 +461,18 @@ impl<'a> Bzip2Scanner<'a> {
     /// When nothing is found, the error is [`Bzip2BlockError::Truncated`] if the last candidate ran off the end of
     /// the data (so more data may complete it), else [`Bzip2BlockError::NotFound`].
     pub fn next_block(&mut self, from_bit: u64) -> Result<Found, Bzip2BlockError> {
-        let options = self.options;
-        scan(self.data, from_bit, &options, options.max_output, &mut self.budget).map(|(found, _)| found)
+        scan(self.data, from_bit, &self.options, self.options.max_output, &mut self.budget)
     }
 
     /// Restarts decoding at the first intact block at or after `from_bit`, then decodes each following block where
     /// the last ended, up to the end marker. A block after the first that does not decode stops decoding (see
     /// [`Resumed::stopped`]) and is charged; the next call goes on from [`Resumed::rescan_bit`], past it, so each
     /// block is decoded once. When the scan finds an end marker before any intact block, the result has no blocks
-    /// and [`Resumed::end`] set. Errors only when the scan finds neither, or the budget is spent.
+    /// and [`Resumed::end`] set. Errors only when the scan finds neither, the budget is spent, or `max_entries` is 0.
     pub fn resume(&mut self, from_bit: u64) -> Result<Resumed, Bzip2BlockError> {
         let options = self.options;
         let mut entries = options.max_entries;
-        resume_in(self.data, from_bit, &options, options.max_output, &mut entries, self.header, &mut self.budget)
+        resume_in(self.data, from_bit, &options, options.max_output, &mut entries, &mut self.budget)
     }
 
     /// [`Bzip2Scanner::resume`] that reads on across concatenated streams, as a 7z BZip2 coder's output may span
@@ -434,7 +484,9 @@ impl<'a> Bzip2Scanner<'a> {
     /// stream that yields nothing (its header cut short, no block found after it, or a bound reached) is a last entry
     /// with no blocks, `stopped` saying why and `next_bit` at its header. The only quiet stop is bytes after an end
     /// marker that do not start `BZh1`-`BZh9`: data after the end. A stream that yields no block, followed by
-    /// another, counts as a false candidate. `max_output` and `max_entries` bound the whole call.
+    /// another, counts as a false candidate. `max_output` and `max_entries` bound the whole call; the first stream
+    /// takes an entry and its first block another, so a `max_entries` below 2 is refused with
+    /// [`Bzip2BlockError::EntryLimit`].
     pub fn resume_streams(&mut self, from_bit: u64) -> Result<Vec<Resumed>, Bzip2BlockError> {
         let failed = |e: Bzip2BlockError, next_bit: u64| Resumed {
             data: Vec::new(),
@@ -451,8 +503,7 @@ impl<'a> Bzip2Scanner<'a> {
         let Some(mut entries) = options.max_entries.checked_sub(1) else {
             return Err(Bzip2BlockError::EntryLimit { limit: options.max_entries });
         };
-        let first =
-            resume_in(self.data, from_bit, &options, options.max_output, &mut entries, self.header, &mut self.budget)?;
+        let first = resume_in(self.data, from_bit, &options, options.max_output, &mut entries, &mut self.budget)?;
         let mut left = options.max_output - first.data.len() as u64;
         let mut streams = vec![first];
         while let Some(last) = streams.last()
@@ -465,15 +516,15 @@ impl<'a> Bzip2Scanner<'a> {
             if rest.is_empty() {
                 break;
             }
-            let level = match stream_level(rest) {
-                Ok(level) => level,
+            match stream_level(rest) {
+                Ok(_) => {}
                 // data after the end
                 Err(Bzip2BlockError::Level) => break,
                 Err(e) => {
                     streams.push(failed(e, byte * 8));
                     break;
                 }
-            };
+            }
             // another stream follows: an empty one before it counts as a false candidate
             if empty && let Err(e) = self.budget.reject(0, byte * 8) {
                 streams.push(failed(e, byte * 8));
@@ -485,10 +536,9 @@ impl<'a> Bzip2Scanner<'a> {
                 break;
             }
             entries -= 1;
-            let options = ScanOptions { level, ..options };
             let start = byte * 8 + FIRST_BLOCK_BIT;
             // a following stream with a damaged first block restarts at its next intact block, as the first did
-            match resume_in(self.data, start, &options, left, &mut entries, Some(byte), &mut self.budget) {
+            match resume_in(self.data, start, &options, left, &mut entries, &mut self.budget) {
                 Ok(next) => {
                     left -= next.data.len() as u64;
                     streams.push(next);
@@ -503,34 +553,48 @@ impl<'a> Bzip2Scanner<'a> {
     }
 }
 
-/// [`Bzip2Scanner::next_block`], spending from `budget`, with `room` bytes of output; also gives the level the found
-/// block was decoded with.
+/// Whether `longer` plausibly starts with `old`: their first and last 64 bytes and 64 evenly spaced ones agree.
+fn samples_match(old: &[u8], longer: &[u8]) -> bool {
+    let n = old.len();
+    let head = n.min(64);
+    if old[..head] != longer[..head] || old[n - head..] != longer[n - head..n] {
+        return false;
+    }
+    (1..64).map(|k| n / 64 * k).filter(|&i| i < n).all(|i| old[i] == longer[i])
+}
+
+/// Whether a block or marker at `bit` is a stream's first: byte-aligned, just after a valid `BZh1`-`BZh9` header.
+fn at_stream_start(data: &[u8], bit: u64) -> bool {
+    bit.is_multiple_of(8)
+        && bit >= FIRST_BLOCK_BIT
+        && usize::try_from((bit - FIRST_BLOCK_BIT) / 8)
+            .ok()
+            .and_then(|b| data.get(b..))
+            .is_some_and(|rest| stream_level(rest).is_ok())
+}
+
+/// The level a scanner decodes with: the largest, whatever a header says (see [`ScanOptions`]).
+const SCAN_LEVEL: u8 = 9;
+
+/// [`Bzip2Scanner::next_block`], spending from `budget`, with `room` bytes of output.
 fn scan(
     data: &[u8],
     from_bit: u64,
     options: &ScanOptions,
     room: u64,
     budget: &mut Budget,
-) -> Result<(Found, u8), Bzip2BlockError> {
-    let mut level = options.level;
-    max_block_len(level)?;
+) -> Result<Found, Bzip2BlockError> {
     if budget.is_spent() {
         return Err(Bzip2BlockError::BudgetSpent);
     }
     let mut at = from_bit;
     let mut truncated = false;
-    // headers are looked for from the one whose first block could be at `from_bit`
-    let mut header = usize::try_from(from_bit.saturating_sub(FIRST_BLOCK_BIT) / 8).unwrap_or(usize::MAX);
     while let Some((kind, bit)) = find_marker(data, at) {
-        while header < data.len() && header as u64 * 8 + FIRST_BLOCK_BIT <= bit {
-            if let Ok(l) = stream_level(&data[header..]) {
-                level = level.max(l);
-            }
-            header += 1;
-        }
+        budget.refund(bit, data.len());
         let mut used = 48;
+        // while any budget is left a candidate runs to the end: no block takes more than MAX_BLOCK_WORK
         let result = match kind {
-            MarkerKind::Block => decode_block(data, bit, level, room, budget.work, &mut used).map(Found::Block),
+            MarkerKind::Block => decode_block(data, bit, SCAN_LEVEL, room, MAX_BLOCK_WORK, &mut used).map(Found::Block),
             MarkerKind::End => read_end_at(data, bit).map(Found::End),
         };
         match result {
@@ -538,19 +602,18 @@ fn scan(
                 if matches!(found, Found::Block(_)) {
                     budget.accept(used);
                 }
-                return Ok((found, level));
-            }
-            Err(e @ Bzip2BlockError::WorkLimit { .. }) => {
-                // the candidate was cut off by the budget, which is now spent
-                budget.work = 0;
-                return Err(e);
+                return Ok(found);
             }
             Err(Bzip2BlockError::OutputLimit { .. }) => {
                 return Err(Bzip2BlockError::OutputLimit { limit: options.max_output });
             }
             Err(Bzip2BlockError::Allocation) => return Err(Bzip2BlockError::Allocation),
-            Err(e) => {
-                truncated = e == Bzip2BlockError::Truncated;
+            Err(Bzip2BlockError::Truncated) => {
+                truncated = true;
+                budget.reject_truncated(bit, used, data.len())?;
+            }
+            Err(_) => {
+                truncated = false;
                 budget.reject(used, bit + 1)?;
             }
         }
@@ -608,8 +671,21 @@ fn decode_block(
     let mut work = 0;
     let result = decode_block_from(&mut r, bit, level, max_output, max_work, &mut work);
     *used = work.saturating_add(r.pos().saturating_sub(bit));
-    result
+    match result {
+        // Bits past the end read as zeros, and a Huffman code may look 20 bits ahead: a block that fails that near
+        // the end may only be cut short, so more data must be able to retry it.
+        Err(Bzip2BlockError::Corrupt(_) | Bzip2BlockError::Crc { .. })
+            if r.pos().saturating_add(TRUNCATION_SLACK) > data.len() as u64 * 8 =>
+        {
+            Err(Bzip2BlockError::Truncated)
+        }
+        other => other,
+    }
 }
+
+/// How near the end of the data a block's failure counts as the data being cut short: more than a Huffman code's
+/// look-ahead.
+const TRUNCATION_SLACK: u64 = 32;
 
 /// [`decode_block`] with its reader at `bit`; `used` gets the BWT entries plus output bytes.
 fn decode_block_from(
@@ -920,7 +996,7 @@ pub struct Resumed {
     /// past the end marker.
     pub next_bit: u64,
     /// Where the next call goes on from. Past a block that was decoded and failed (it starts at `next_bit`, and is
-    /// not decoded again); at `next_bit` when decoding stopped for want of data or room (so more of either retries
+    /// not decoded again); at `next_bit` when decoding stopped for want of data, room or entries (so more retries
     /// it); past the end marker when decoding reached it.
     pub rescan_bit: u64,
     /// Whether the first block decoded is the stream's first (it starts at [`FIRST_BLOCK_BIT`] after a valid header
@@ -946,21 +1022,22 @@ pub fn resume(data: &[u8], from_bit: u64, options: &ScanOptions) -> Result<Resum
     Bzip2Scanner::new(data, *options).resume(from_bit)
 }
 
-/// [`Bzip2Scanner::resume`], for a stream whose header (when known valid) starts at byte `header` of `data`, with
-/// `room` output bytes and `entries` entries left, and the scan's candidates and work spent from `budget`.
+/// [`Bzip2Scanner::resume`], with `room` output bytes and `entries` entries left, and the scan's candidates and work
+/// spent from `budget`.
 fn resume_in(
     data: &[u8],
     from_bit: u64,
     options: &ScanOptions,
     room: u64,
     entries: &mut u64,
-    header: Option<u64>,
     budget: &mut Budget,
 ) -> Result<Resumed, Bzip2BlockError> {
-    let first_bit = header.map(|byte| byte * 8 + FIRST_BLOCK_BIT);
-    let (first, level) = match scan(data, from_bit, options, room, budget)? {
-        (Found::Block(block), level) => (block, level),
-        (Found::End(end), _) => {
+    if *entries == 0 {
+        return Err(Bzip2BlockError::EntryLimit { limit: options.max_entries });
+    }
+    let first = match scan(data, from_bit, options, room, budget)? {
+        Found::Block(block) => block,
+        Found::End(end) => {
             return Ok(Resumed {
                 data: Vec::new(),
                 blocks: Vec::new(),
@@ -969,7 +1046,7 @@ fn resume_in(
                 stopped: None,
                 next_bit: end.end_bit,
                 rescan_bit: end.end_bit,
-                from_stream_start: first_bit == Some(end.start_bit),
+                from_stream_start: at_stream_start(data, end.start_bit),
             });
         }
     };
@@ -981,7 +1058,7 @@ fn resume_in(
         stopped: None,
         next_bit: first.start_bit,
         rescan_bit: first.start_bit,
-        from_stream_start: first_bit == Some(first.start_bit),
+        from_stream_start: at_stream_start(data, first.start_bit),
     };
     let stop = |resumed: &mut Resumed, e: Bzip2BlockError, past: bool| {
         resumed.stopped = Some(e);
@@ -989,10 +1066,6 @@ fn resume_in(
     };
     let mut block = first;
     loop {
-        if *entries == 0 {
-            stop(&mut resumed, Bzip2BlockError::EntryLimit { limit: options.max_entries }, false);
-            return Ok(resumed);
-        }
         let offset = resumed.data.len() as u64;
         if append(&mut resumed.data, &block.data, room).is_err() {
             stop(&mut resumed, Bzip2BlockError::OutputLimit { limit: options.max_output }, false);
@@ -1012,10 +1085,19 @@ fn resume_in(
         let bit = block.end_bit;
         let left = room - resumed.data.len() as u64;
         let mut used = 0;
-        let next = marker_at(data, bit).and_then(|kind| match kind {
-            MarkerKind::End => read_end_at(data, bit).map(Found::End),
-            MarkerKind::Block => decode_block(data, bit, level, left, budget.work, &mut used).map(Found::Block),
-        });
+        let next = match marker_at(data, bit) {
+            Ok(MarkerKind::End) => read_end_at(data, bit).map(Found::End),
+            // no room for its entry: the next call decodes it, so it is decoded once
+            Ok(MarkerKind::Block) if *entries == 0 => {
+                stop(&mut resumed, Bzip2BlockError::EntryLimit { limit: options.max_entries }, false);
+                return Ok(resumed);
+            }
+            Ok(MarkerKind::Block) => {
+                budget.refund(bit, data.len());
+                decode_block(data, bit, SCAN_LEVEL, left, MAX_BLOCK_WORK, &mut used).map(Found::Block)
+            }
+            Err(e) => Err(e),
+        };
         match next {
             Ok(Found::Block(b)) => {
                 budget.accept(used);
@@ -1029,19 +1111,20 @@ fn resume_in(
             }
             Err(e) => {
                 match e {
-                    // cut off by the budget, which is now spent; a new scanner would decide it from its start
-                    Bzip2BlockError::WorkLimit { .. } => {
-                        budget.work = 0;
-                        stop(&mut resumed, e, false);
-                    }
                     Bzip2BlockError::OutputLimit { .. } => {
                         stop(&mut resumed, Bzip2BlockError::OutputLimit { limit: options.max_output }, false);
                     }
-                    Bzip2BlockError::Truncated | Bzip2BlockError::Allocation => stop(&mut resumed, e, false),
-                    // decoded and failed (or no magic there): charged once, and the next call goes on past it
+                    Bzip2BlockError::Allocation => stop(&mut resumed, e, false),
+                    // more data retries it, and refunds this charge
+                    Bzip2BlockError::Truncated => {
+                        let charged = if used > 0 { budget.reject_truncated(bit, used, data.len()) } else { Ok(()) };
+                        stop(&mut resumed, charged.err().unwrap_or(e), false);
+                    }
+                    // decoded and failed (or no magic there): charged once, and the next call goes on past it; a
+                    // charge that spends the budget is what is reported
                     _ => {
-                        let _ = budget.reject(used, bit + 1);
-                        stop(&mut resumed, e, true);
+                        let charged = budget.reject(used, bit + 1);
+                        stop(&mut resumed, charged.err().unwrap_or(e), true);
                     }
                 }
                 return Ok(resumed);

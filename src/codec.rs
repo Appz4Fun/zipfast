@@ -177,9 +177,9 @@ pub(crate) fn decode(
 
 /// Restart decoding of a 7z BZip2 coder's packed bytes at the first intact block at or after bit `from_bit`, for a
 /// repair tool holding a packed stream with a hole or damage before that point: [`Bzip2Scanner::resume_streams`] on
-/// a scanner over the packed bytes. The block-size bound comes from the `BZh?` header at the start of the packed
-/// bytes when it is intact, else the scanner's `ScanOptions::level`; a coder's output may span several concatenated
-/// streams, and decoding reads on into each.
+/// a scanner over the packed bytes. Blocks are decoded with the level-9 bound whatever a `BZh?` header says (a
+/// damaged level digit must not lose the blocks); a coder's output may span several concatenated streams, and
+/// decoding reads on into each.
 ///
 /// Keep one scanner for the whole coder stream and call this again from the last entry's `rescan_bit` after a stop:
 /// its budget lasts across calls, so crafted data can't make a repair loop cost a fresh budget per call.

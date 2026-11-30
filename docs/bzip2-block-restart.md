@@ -23,6 +23,7 @@ loop {
             }
             from = r.rescan_bit; // past a block that failed, so it is not decoded again
         }
+        // the data ends inside a block: when more has arrived, scanner.extend(&longer) and call again from `from`
         // the budget is spent (now or by an earlier call), or nothing more is there
         Err(e) => break,
     }
@@ -62,8 +63,9 @@ block's bytes in order.
 | `scanner.next_block(from_bit) -> Result<Found, _>` | scans and decodes, passing over false candidates |
 | `scanner.resume(from_bit) -> Result<Resumed, _>` | first intact block, then each following block in turn, to the end marker |
 | `scanner.resume_streams(from_bit) -> Result<Vec<Resumed>, _>` | the same across concatenated streams |
+| `scanner.extend(longer) -> Result<(), _>` | goes on with the same buffer grown, keeping the budget (`NotExtension` otherwise) |
 | `scanner.budget() -> &Budget` (`remaining`, `tried`, `is_spent`) | what the scanner may still spend |
-| `ScanOptions { level, max_candidates, max_work, max_output, max_entries }` | the level and the bounds (see below) |
+| `ScanOptions { max_candidates, max_work, max_output, max_entries }` | the bounds (see below) |
 | `zipfast::codec::bzip2_resume(&mut scanner, from_bit)` | the 7z hook (below) |
 | `next_block`, `resume` (`data, from_bit, &ScanOptions`), `codec::bzip2_resume_once(packed, from_bit, max_output)` | single-call conveniences, each with a scanner of its own; not for a loop |
 | `find_marker(data, from_bit) -> Option<(MarkerKind, u64)>` | first block or end magic at or after a bit, at any bit offset |
@@ -75,8 +77,14 @@ block's bytes in order.
 | `stream_level`, `max_block_len`, `crc` | header level, block bound, CRC-32/BZIP2 |
 
 - **`Block::end_bit`** is the bit just past the block: where the next block's magic, or the end marker, starts.
-- **The level.** A scanner takes it from a valid stream header at the start of its data, and from
-  `ScanOptions::level` otherwise.
+- **The level.** A scanner always decodes with the level-9 bound (900,000 bytes before the last RLE stage), whatever
+  a header says. A level digit is one damaged byte: `BZh9` read as `BZh1` would otherwise reject every block of the
+  stream, and a level-1 stream before a level-9 one would bound the later stream's blocks. Only `decode_stream` and
+  `decode_block_at` apply a level strictly. The level-9 bound costs a 3.6 MB BWT reservation per
+  candidate, which is only touched as far as the block fills it.
+- **`from_stream_start`** is true when the first block decoded (or the end marker, for an empty stream) sits
+  byte-aligned right after a valid `BZh1`-`BZh9` header, so the end marker's CRC can be checked. Pages that start
+  at a later stream's header keep that check.
 - **Checking the stream CRC after a restart.** `Resumed::stream_crc_verified()` gives an answer only when decoding
   began at the stream's first block. After a restart, fold in the CRCs of the blocks before it yourself. A damaged
   block whose header survived still gives its stored CRC through `peek_block_crc`. Fold those CRCs, then
@@ -86,7 +94,8 @@ block's bytes in order.
 - **After the first block,** `resume` decodes each block where the last one ended. A later block that doesn't decode
   stops it, and `Resumed::stopped` says why. `Resumed::rescan_bit` is where the next call goes on:
   - past a block that was decoded and failed, which was charged once and is not decoded again;
-  - at `next_bit` when decoding stopped for want of data or room, so that more of either retries it;
+  - at `next_bit` when decoding stopped for want of data, room or entries, so that more of either retries it (a
+    block past the entry limit is not decoded until that call);
   - past the end marker otherwise.
 - **An end marker carries no check of its own.** In damaged data a false one has a chance of 2^-48 per bit. A caller
   that doubts it scans on from `start_bit + 1`.
@@ -111,21 +120,36 @@ The bounds below limit what crafted data can cost. Real damage almost never yiel
   - **Charges.** A rejected candidate, or a block that fails after a restart, is charged one unit for each bit it
     read, BWT entry and output byte, plus `CANDIDATE_COST` (256). So a candidate that fails while its selectors or
     tables are parsed still pays for what it read.
-  - **Credit.** An accepted block gives its work back. So the work a scanner does is at most `max_work` plus the
-    work of the blocks it accepts, and each intact block pays for a damaged neighbour.
+  - **Credit.** An accepted block gives its work back, up to `max_work + MAX_BLOCK_WORK` in hand, and each intact
+    block pays for a damaged neighbour.
+  - **A candidate runs to its end.** While any budget is left, a candidate is decoded in full: no block can take
+    more than `MAX_BLOCK_WORK`, about 47.5 million units, since a block outputs at most 259 bytes for every 5
+    entries. So a real block is never cut off by what is left. If it is accepted it is credited; if it fails, its
+    charge spends the budget. The work a scanner does is at most `max_work + MAX_BLOCK_WORK` (plus the bits its
+    last candidate read) plus the work of the blocks it accepts.
   - **Measured.** Four damaged blocks among eleven blocks of near-zero data (396 MB unpacked), each costing a full
     block's expansion to reject, all come back with one scanner: 7 of 7 intact blocks in 0.36 s. A fixed pot
-    returned 2.
-  - **Running out.** A candidate decodes only as far as the budget left allows. Running out spends the budget with
-    `WorkLimit { next_bit }`: the candidate that was cut off, or just past the last one rejected.
-  - **Smaller values.** One block costs at most `MAX_BLOCK_WORK`, about 47.5 million units, since a block outputs at
-    most 259 bytes for every 5 entries. Values below it count as `MAX_BLOCK_WORK`, so a fresh scanner always decides
-    its first candidate.
+    returned 2. Four blocks in a row that each decode in full and then fail their CRC use up all but about 3
+    million units of the default budget; the intact block after them still decodes, where a candidate limited to
+    what was left would have been cut off and every later block lost.
+  - **Running out.** Running out spends the budget with `WorkLimit { next_bit }`, just past the candidate whose
+    charge spent it. A rejection after a restart that spends it is what `Resumed::stopped` reports.
+  - **Smaller values.** Values below `MAX_BLOCK_WORK` count as `MAX_BLOCK_WORK`.
+  - **Data that is still arriving.** A candidate the data ends inside (`Truncated`; a block that fails within a
+    Huffman code's look-ahead of the end counts too, since the zeros read past the end may be what failed it) is
+    charged like any other, and remembered (up to 64 of them). When `Bzip2Scanner::extend` has given the scanner
+    more data and the candidate is decoded again, that charge and its count are refunded, so a member read as it
+    grows is charged each block once and never runs into `max_candidates`. On the same data there is no refund, so
+    a caller that keeps asking spends the budget. `extend` takes only the same buffer grown: it checks the length
+    and samples the old bytes (the first and last 64, and 63 evenly spaced), and refuses anything else with
+    `NotExtension`. A spent budget is not revived by a refund.
 - **`max_candidates`** (default 1024) bounds net false candidates: rejected ones, plus streams that yielded nothing,
   less one for each block accepted. Passing it spends the budget with `TooManyCandidates { tried, next_bit }`. This
   limit is fixed in the budget when the scanner is made, and so is `max_work`.
 - **`max_entries`** (default 2^18) bounds what one call returns apart from its output. Each `BlockSpan`, and each
-  `Resumed` of `resume_streams`, is one entry. Passing it stops the call with `EntryLimit`. 1M one-block streams
+  `Resumed` of `resume_streams`, is one entry. Passing it stops the call with `EntryLimit`, before the block that
+  would not fit is decoded. A call that could return nothing is an error: `max_entries: 0` for `resume`, and below 2
+  for `resume_streams` (its first stream and that stream's first block). 1M one-block streams
   (37 MB) give 131,073 entries, about 60 MB; 1M empty streams give 1,026 entries.
 
 **A spent budget stays spent.** After `WorkLimit` or `TooManyCandidates`, every later call on that scanner returns
@@ -146,18 +170,13 @@ the next header.
 The tests keep the constructions these bounds were sized against:
 
 - **A 32-byte block that expands to 46 MB.** 1,025 copies, each with one stored-CRC bit flipped (32,800 bytes in
-  all), took 40 s and 3 GB before the bounds. The default budget now stops them after four candidates.
+  all), took 40 s and 3 GB before the bounds. The default budget now stops them after five candidates.
 - **Candidates that fail in their selector loop.** 50 streams, each of 1,000 candidates with six tables and 21,845
   selectors over a `111110` filler (1.8 MB in all), took 4.6 s before candidates were charged for the bits they read
   and before one count covered every stream. A scanner loop over them now ends in 2 calls and 90 ms.
 
 When the scan finds nothing, the error is `Truncated` if the last candidate ran off the end of the data (more data may
 complete it), otherwise `NotFound`.
-
-**Levels across streams.** The level bounds a block's size. A scan that crosses a byte-aligned `BZh1`-`BZh9` header
-with a higher level (a later stream, after a hole that swallowed the end of the earlier one) uses that level from
-there on, so a level-9 block after a level-1 stream isn't rejected. A header never lowers the level. Blocks found
-after the first one, in the same stream, use the level the first was found with.
 
 ## Randomised blocks: refused
 
@@ -167,13 +186,13 @@ Supporting it would need the derandomisation table, which isn't worth adding wit
 
 ## Hostile input
 
-- **Bounds from the level.** `level` (from the header, or 9 when the header is lost) caps the block at
-  `level * 100_000` bytes before the last RLE stage. That cap is also the only up-front allocation (4 bytes per byte,
-  for the BWT). A block that would pass it is `Corrupt`.
+- **Bounds from the level.** The scanner's level-9 bound (or `level` for `decode_block_at`, and the header's for
+  `decode_stream`) caps the block at `level * 100_000` bytes before the last RLE stage. That cap is also the only
+  up-front allocation (4 bytes per byte, for the BWT). A block that would pass it is `Corrupt`.
 - **Output growth.** The last RLE stage can grow the output to 259 bytes for every 5, so the output grows as it is
   produced. It never allocates past `max_output`; `decode_block_at` and `decode_stream` take `max_output` too.
-- **Scan work.** It is bounded by the scanner's budget (`max_work` plus the credit of accepted blocks, and
-  `max_candidates`), across every call. That includes the bits read by candidates that fail early.
+- **Scan work.** It is bounded by the scanner's budget (`max_work + MAX_BLOCK_WORK` plus the credit of accepted
+  blocks, and `max_candidates`), across every call. That includes the bits read by candidates that fail early.
 - **Result size.** It is bounded by `max_output` and `max_entries`.
 - **Field checks.** Table count must be 2..=6 and code lengths 1..=20; at most 64 delta steps are allowed per length.
   At least one byte value must be in use. A selector must be below the table count. The BWT origin must be below the
@@ -181,7 +200,8 @@ Supporting it would need the derandomisation table, which isn't worth adding wit
 - **Selectors.** No more selectors are kept than the block size can use (`(len + 1) / 50`, rounded up, plus 1).
   Extras, which some encoders write, are read and dropped. The count field is 15 bits, so that work is bounded too.
 - **Reading past the end.** Reads past the data return zeros and are caught as `Truncated`: when the header and
-  tables are parsed, at every 50-symbol group, and at the block's end.
+  tables are parsed, at every 50-symbol group, and at the block's end. A block that fails as corrupt, or on its CRC,
+  within 32 bits of the end is `Truncated` too: the zeros may be what failed it.
 - **No panics.** Every loop is bounded by the block size, the selector count or the data length. The tests truncate a
   stream at every byte, mutate streams at random 1,500 times, and scan pure garbage with planted magics. None panics.
 
@@ -190,8 +210,7 @@ Supporting it would need the derandomisation table, which isn't worth adding wit
 - **7z BZip2 coders: `zipfast::codec::bzip2_resume(&mut scanner, from_bit)`.** This sits next to
   `codec::lzma_decode` for repair tools that hold a coder's packed bytes, and is `Bzip2Scanner::resume_streams` on a
   scanner over them.
-  - **Level.** It takes the block bound from the packed stream's header when the header is intact, and
-    `ScanOptions::level` otherwise.
+  - **Level.** It decodes every block with the level-9 bound, whatever the headers say.
   - **Concatenated streams.** Like 7-Zip's decoder, it goes on into concatenated streams. A later stream whose first
     block is damaged restarts at its next intact block. It returns one `Resumed` per stream, with bits relative to
     `packed`.

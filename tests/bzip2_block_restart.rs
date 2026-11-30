@@ -19,9 +19,9 @@
 use std::io::{Read, Write};
 
 use zipfast::bzip2_blocks::{
-    BLOCK_MAGIC, Bzip2BlockError, Bzip2Scanner, DEFAULT_MAX_CANDIDATES, FIRST_BLOCK_BIT, Found, MAX_BLOCK_WORK,
-    MarkerKind, ScanOptions, StreamCrc, decode_block_at, decode_stream, find_marker, next_block, peek_block_crc,
-    read_end_at, resume, stream_level,
+    BLOCK_MAGIC, Bzip2BlockError, Bzip2Scanner, DEFAULT_MAX_CANDIDATES, DEFAULT_MAX_WORK, FIRST_BLOCK_BIT, Found,
+    MAX_BLOCK_WORK, MarkerKind, ScanOptions, StreamCrc, decode_block_at, decode_stream, find_marker, next_block,
+    peek_block_crc, read_end_at, resume, stream_level,
 };
 
 const MAX: u64 = 1 << 30;
@@ -125,7 +125,7 @@ fn every_block_in_turn_reproduces_the_input_at_level_1() {
     let mut crc = StreamCrc::new();
     let mut bit = FIRST_BLOCK_BIT;
     loop {
-        match next_block(&packed, bit, &ScanOptions { level, ..Default::default() }).unwrap() {
+        match next_block(&packed, bit, &ScanOptions::default()).unwrap() {
             Found::Block(b) => {
                 assert_eq!(b.start_bit, bit, "blocks follow each other");
                 out.extend_from_slice(&b.data);
@@ -215,7 +215,7 @@ fn restart_after_corruption_in_block_1() {
     assert!(sp.len() >= 4, "{} blocks", sp.len());
     let (b1_start, b1_end, _) = sp[0].clone();
     let (b2_start, _, ref b2_out) = sp[1];
-    let options = ScanOptions { level: 1, ..Default::default() };
+    let options = ScanOptions::default();
 
     // bytes in the middle of block 1 overwritten
     let mut bad = packed.clone();
@@ -516,19 +516,24 @@ fn a_flood_of_expanding_false_candidates_stops_quickly() {
     assert_eq!(buf.len(), 32_800);
 
     // Past a 1000-byte room each candidate's CRC is still taken, unstored, so each is told false and charged its
-    // expansion: with the smallest budget, one candidate is decided and the next runs the budget out at its start.
+    // expansion: with the smallest budget, one candidate is decided and leaves a little; a candidate always runs to
+    // its end while any is left, so the second is decided too, and its charge spends the budget.
     let one = ScanOptions { max_output: 1000, max_work: MAX_BLOCK_WORK, ..Default::default() };
     let t = std::time::Instant::now();
-    let budget_out = Bzip2BlockError::WorkLimit { next_bit: 256 };
+    let budget_out = Bzip2BlockError::WorkLimit { next_bit: 257 };
     assert_eq!(Bzip2Scanner::new(&buf, one).resume_streams(0), Err(budget_out));
-    // a budget below one block's counts as one block's, so a scan always decides its first candidate
+    // a budget below one block's counts as one block's
     let tiny = ScanOptions { max_work: 1, ..Default::default() };
     assert_eq!(next_block(&buf, 0, &tiny).err(), Some(budget_out));
     eprintln!("smallest budget: {:?}", t.elapsed());
 
-    // the default budget (four blocks' work) and output limit, through the 7z hook, in bounded time
+    // the default budget (four blocks' work) and output limit, through the 7z hook, in bounded time: four candidates
+    // leave a little, the fifth spends it (the bound is max_work + MAX_BLOCK_WORK)
     let t = std::time::Instant::now();
-    assert_eq!(zipfast::codec::bzip2_resume_once(&buf, 0, 1000), Err(Bzip2BlockError::WorkLimit { next_bit: 4 * 256 }));
+    assert_eq!(
+        zipfast::codec::bzip2_resume_once(&buf, 0, 1000),
+        Err(Bzip2BlockError::WorkLimit { next_bit: 4 * 256 + 1 })
+    );
     eprintln!("default budget: {:?}", t.elapsed());
 }
 
@@ -682,7 +687,7 @@ fn a_cut_second_stream_is_reported_not_dropped() {
 }
 
 #[test]
-fn the_scan_takes_a_higher_level_from_a_header_it_crosses() {
+fn the_scan_decodes_a_bzh1_streams_neighbour_with_the_level_9_bound() {
     let a = mixed(300_000, 14);
     let mut rng = Rng(15);
     // little to shorten, so the level-9 block holds far more than a level-1 one may
@@ -701,7 +706,7 @@ fn the_scan_takes_a_higher_level_from_a_header_it_crosses() {
     let from = hole as u64 * 8;
     let start = pa.len() as u64 * 8 + FIRST_BLOCK_BIT;
 
-    let r = resume(&buf, from, &ScanOptions { level: 1, ..Default::default() }).unwrap();
+    let r = resume(&buf, from, &ScanOptions::default()).unwrap();
     assert_eq!(r.blocks[0].start_bit, start);
     assert_eq!(r.data, b);
     let streams = zipfast::codec::bzip2_resume_once(&buf, from, MAX).unwrap();
@@ -947,8 +952,8 @@ fn one_scanner_bounds_a_rescan_loop_over_the_whole_member() {
             Err(e) => break e,
         }
     };
-    // the first false candidate is decided, the next runs the budget out
-    assert_eq!(stop, Bzip2BlockError::WorkLimit { next_bit: 256 });
+    // the first false candidate is decided; the second runs to its end (budget was left) and spends the rest
+    assert_eq!(stop, Bzip2BlockError::WorkLimit { next_bit: 257 });
     assert!(scanner.budget().is_spent());
     // and then the loop can't go on, anywhere, at no cost
     let quick = std::time::Instant::now();
@@ -988,7 +993,8 @@ fn a_failed_follow_on_block_is_decoded_and_charged_once() {
     let r = scanner.resume(r.rescan_bit).unwrap();
     assert_eq!(r.blocks[0].start_bit, starts[1]);
     assert_eq!(r.data, b"a");
-    // its own false follow-on spends what was left, and the loop ends
+    // its own false follow-on spends what was left: that is the reported stop, and the loop ends
+    assert_eq!(r.stopped, Some(Bzip2BlockError::WorkLimit { next_bit: r.next_bit + 1 }));
     assert!(scanner.budget().is_spent());
     assert_eq!(scanner.resume(r.rescan_bit), Err(Bzip2BlockError::BudgetSpent));
 }
@@ -1102,4 +1108,202 @@ fn an_empty_stream_counts_only_when_another_follows() {
     assert_eq!(streams.len(), 2);
     assert_eq!(streams[1].stopped, Some(Bzip2BlockError::TooManyCandidates { tried: 1, next_bit: 14 * 8 }));
     assert_eq!(streams[1].next_bit, 14 * 8);
+}
+
+#[test]
+fn a_damaged_level_digit_loses_no_block() {
+    // "BZh9" read as "BZh1": the level-9 blocks would all pass a level-1 bound
+    let (mut data, starts) = zero_stream(3);
+    data[3] = b'1';
+    assert!(matches!(decode_stream(&data, MAX), Err(Bzip2BlockError::Corrupt(_))), "strict where it is asked for");
+    let mut scanner = Bzip2Scanner::new(&data, ScanOptions::default());
+    let r = scanner.resume(0).unwrap();
+    assert_eq!(r.blocks.iter().map(|b| b.start_bit).collect::<Vec<_>>(), starts);
+    assert_eq!(r.data.len(), 3 * 45_899_235);
+    assert_eq!(r.stopped, None);
+    assert_eq!(r.stream_crc_verified(), Some(true));
+    // the credit the accepted blocks gave back is capped at max_work + MAX_BLOCK_WORK in hand
+    assert_eq!(scanner.budget().remaining(), DEFAULT_MAX_WORK + MAX_BLOCK_WORK);
+    let streams = zipfast::codec::bzip2_resume_once(&data, 0, MAX).unwrap();
+    assert_eq!(streams[0].blocks.len(), 3);
+}
+
+#[test]
+fn a_bzh1_stream_does_not_bound_a_damaged_bzh9_stream_after_it() {
+    let small = mixed(600_000, 19);
+    let first = compress(&small, 1);
+    assert!(spans(&first).len() >= 3);
+    let (mut second, starts) = zero_stream(4);
+    // block 1 of the level-9 stream fails its CRC
+    second[(starts[1] / 8) as usize + 6] ^= 1;
+    let data = [first.clone(), second].concat();
+    let base = first.len() as u64 * 8;
+    let mut scanner = Bzip2Scanner::new(&data, ScanOptions::default());
+    let (mut from, mut found, mut calls) = (0u64, Vec::new(), 0);
+    loop {
+        calls += 1;
+        assert!(calls < 10, "the loop runs on");
+        let streams = zipfast::codec::bzip2_resume(&mut scanner, from).unwrap();
+        found.extend(streams.iter().flat_map(|s| s.blocks.iter().map(|b| b.start_bit)));
+        let last = streams.last().unwrap();
+        if last.stopped.is_none() {
+            break;
+        }
+        from = last.rescan_bit;
+    }
+    let level9: Vec<u64> = found.into_iter().filter(|&b| b >= base).collect();
+    assert_eq!(level9, [0usize, 2, 3].map(|i| base + starts[i]), "every intact level-9 block, after the damage too");
+}
+
+#[test]
+fn a_last_candidate_is_never_cut_short_by_what_is_left() {
+    // four blocks that decode in full and then fail their CRC (damage at the very end: the costliest kind), then
+    // intact ones. The default budget covers four rejections with a little left; the first intact block after them
+    // still runs to its end and is accepted, and its credit pays for the rest.
+    let (mut data, starts) = zero_stream(8);
+    for &start in &starts[..4] {
+        data[(start / 8) as usize + 6] ^= 1;
+    }
+    let mut scanner = Bzip2Scanner::new(&data, ScanOptions::default());
+    let r = scanner.resume(0).unwrap();
+    assert_eq!(r.blocks.iter().map(|b| b.start_bit).collect::<Vec<_>>(), starts[4..]);
+    assert!(r.end.is_some() && r.stopped.is_none());
+    assert_eq!(r.data.len(), 4 * 45_899_235);
+    // a fifth damaged block in a row is one past the bound, and spends the budget
+    let (mut data, starts) = zero_stream(6);
+    for &start in &starts[..5] {
+        data[(start / 8) as usize + 6] ^= 1;
+    }
+    assert_eq!(resume(&data, 0, &ScanOptions::default()), Err(Bzip2BlockError::WorkLimit { next_bit: starts[4] + 1 }));
+}
+
+#[test]
+fn a_member_read_as_it_grows_loses_nothing() {
+    let input = mixed(1_300_000, 20);
+    let packed = compress(&input, 1);
+    let blocks = spans(&packed).len();
+    assert!(blocks >= 10, "{blocks} blocks");
+    // far more calls end inside a block than the candidate count allows, and the work they did adds up past the
+    // budget: each charge for a cut-off candidate is refunded once more data decodes it again
+    let step = packed.len() / 400;
+    let options = ScanOptions { max_candidates: 4, max_work: MAX_BLOCK_WORK, ..Default::default() };
+    let mut scanner = Bzip2Scanner::new(&packed[..0], options);
+    let (mut from, mut out, mut truncated, mut done) = (0u64, Vec::new(), 0, false);
+    let mut len = 0;
+    while !done {
+        len = (len + step).min(packed.len());
+        scanner.extend(&packed[..len]).unwrap();
+        // every call either reaches the end or stops where the data does
+        match scanner.resume(from) {
+            Ok(r) => {
+                out.extend_from_slice(&r.data);
+                from = r.rescan_bit;
+                match r.stopped {
+                    None if r.end.is_some() => done = true,
+                    Some(Bzip2BlockError::Truncated) => truncated += 1,
+                    other => panic!("at {len}: {other:?}"),
+                }
+            }
+            Err(Bzip2BlockError::Truncated) => truncated += 1,
+            Err(Bzip2BlockError::NotFound) if len < 16 => {}
+            Err(e) => panic!("at {len} of {}: {e:?}", packed.len()),
+        }
+    }
+    assert!(truncated > 300, "{truncated}");
+    assert_eq!(out, input);
+    assert_eq!(scanner.budget().tried(), 0);
+
+    // the same buffer, not grown: no refund, so a caller that keeps asking spends the budget
+    let cut = &packed[..packed.len() / 2];
+    let mut scanner = Bzip2Scanner::new(cut, options);
+    let mut from = 0;
+    let stop = (0..20)
+        .find_map(|_| match scanner.resume(from) {
+            Ok(r) => {
+                from = r.rescan_bit;
+                None
+            }
+            Err(Bzip2BlockError::Truncated) => {
+                scanner.extend(cut).unwrap();
+                None
+            }
+            Err(e) => Some(e),
+        })
+        .unwrap();
+    assert!(matches!(stop, Bzip2BlockError::TooManyCandidates { tried: 5, .. }), "{stop:?}");
+}
+
+#[test]
+fn extend_takes_only_the_same_data_grown() {
+    let packed = compress(&mixed(10_000, 21), 9);
+    let mut scanner = Bzip2Scanner::new(&packed[..100], ScanOptions::default());
+    assert_eq!(scanner.extend(&packed[..99]), Err(Bzip2BlockError::NotExtension));
+    let (mut head, mut tail) = (packed.clone(), packed.clone());
+    head[0] ^= 1;
+    tail[99] ^= 1;
+    assert_eq!(scanner.extend(&head), Err(Bzip2BlockError::NotExtension));
+    assert_eq!(scanner.extend(&tail), Err(Bzip2BlockError::NotExtension));
+    assert_eq!(scanner.data().len(), 100, "unchanged");
+    scanner.extend(&packed[..100]).unwrap();
+    scanner.extend(&packed).unwrap();
+    assert_eq!(scanner.resume(0).unwrap().stream_crc_verified(), Some(true));
+    // from nothing
+    let mut scanner = Bzip2Scanner::new(&[], ScanOptions::default());
+    scanner.extend(&packed).unwrap();
+    assert_eq!(scanner.resume_streams(0).unwrap()[0].stream_crc_verified(), Some(true));
+}
+
+#[test]
+fn paging_by_entries_keeps_the_stream_crc_checks() {
+    let one = compress(&mixed(3000, 22), 9);
+    let k = 12;
+    let buf: Vec<u8> = one.iter().copied().cycle().take(one.len() * k).collect();
+    let mut scanner = Bzip2Scanner::new(&buf, ScanOptions { max_entries: 5, ..Default::default() });
+    let (mut from, mut verified, mut calls) = (0u64, 0, 0);
+    loop {
+        calls += 1;
+        assert!(calls < 50, "the loop runs on");
+        let streams = scanner.resume_streams(from).unwrap();
+        verified += streams.iter().filter(|s| s.stream_crc_verified() == Some(true)).count();
+        let last = streams.last().unwrap();
+        match last.stopped {
+            None => break,
+            Some(Bzip2BlockError::EntryLimit { limit: 5 }) => from = last.rescan_bit,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(verified, k, "every stream checked against its end marker, across pages");
+
+    // within a stream, the block past the entry limit is not decoded until the next call
+    let input = mixed(500_000, 23);
+    let packed = compress(&input, 1);
+    let sp = spans(&packed);
+    let mut scanner = Bzip2Scanner::new(&packed, ScanOptions { max_entries: 1, ..Default::default() });
+    let (mut from, mut out) = (0u64, Vec::new());
+    for (i, span) in sp.iter().enumerate() {
+        let r = scanner.resume(from).unwrap();
+        assert_eq!(r.blocks.len(), 1);
+        assert_eq!(r.blocks[0].start_bit, span.0);
+        assert_eq!(r.from_stream_start, i == 0);
+        out.extend_from_slice(&r.data);
+        if i + 1 < sp.len() {
+            assert_eq!(r.stopped, Some(Bzip2BlockError::EntryLimit { limit: 1 }));
+            assert_eq!(r.rescan_bit, span.1, "at the next block, which was not decoded");
+        } else {
+            assert!(r.end.is_some());
+        }
+        from = r.rescan_bit;
+    }
+    assert_eq!(out, input);
+}
+
+#[test]
+fn no_entries_is_an_error_not_a_spin() {
+    let packed = compress(b"abc", 9);
+    let none = ScanOptions { max_entries: 0, ..Default::default() };
+    assert_eq!(resume(&packed, 0, &none), Err(Bzip2BlockError::EntryLimit { limit: 0 }));
+    assert_eq!(Bzip2Scanner::new(&packed, none).resume_streams(0), Err(Bzip2BlockError::EntryLimit { limit: 0 }));
+    let one = ScanOptions { max_entries: 1, ..Default::default() };
+    assert_eq!(Bzip2Scanner::new(&packed, one).resume_streams(0), Err(Bzip2BlockError::EntryLimit { limit: 1 }));
+    assert_eq!(resume(&packed, 0, &one).unwrap().data, b"abc");
 }
