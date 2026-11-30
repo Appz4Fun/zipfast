@@ -17,7 +17,7 @@ from the new copy's [member map](member-map.md), built from header bytes alone:
 | `layer` | `grain` | restart points | what `open_at` gives |
 |---|---|---|---|
 | `Stored` (RAR, ZIP, 7z Copy) | `AnyByte` | any byte, from the map | `Start::At { output: offset }` and exact spans |
-| `StoredCbc` (RAR 5.0 / 4.x AES, 7zAES over Copy) | `Block16` | any 16-byte block; the ciphertext block before it is the IV (the member's IV for block 0) | `Start::At { output: offset & !15 }`; the spans start with the IV block |
+| `StoredCbc` (RAR 5.0 / 4.x AES, every member of a 7zAES-over-Copy folder) | `Block16` | any 16-byte block of the decoder's stream; the ciphertext block before it is the IV (the member's IV for block 0) | `Start::At { output }`, the block start at or before `offset` (`offset & !15` when `stream_start` is 0); the spans start with the IV block |
 | `StoredCounter` (WinZip AES) | `AnyByte` | any byte | `Start::At { output: offset }` |
 | `StoredSequential` (ZipCrypto) | `StartOnly` | the start only | `OpenAtError::StartOnly` |
 | `Rar5Compressed` (methods 1-5, AES under them too) | `Rar5Blocks` | block starts, found by `resync_near` over held packed bytes and known plaintext | `Start::Rar5 { stream_target, estimate, first, donor }` |
@@ -27,6 +27,13 @@ from the new copy's [member map](member-map.md), built from header bytes alone:
 
 For stored layers `spans` are exactly `MapMember::packed_spans(output..size)`: the packed bytes from the restart to
 the member's end, per volume. Nothing before them is needed.
+
+A later member of a 7zAES-over-Copy folder (`OutputMapping::CbcSkip`, folder offset `s` > 0) has its folder's
+blocks: `member_restart` gives `StoredCbc` / `Block16` with `stream_start: s`, and `open_at` restarts at the member
+output offset where the folder block holding byte `s + offset` starts, `((s + offset) & !15) - s`, or at 0 when that
+block begins before the member. Decrypt the spans from their first block (its IV is the 16 bytes before it, or the
+folder IV for folder block 0) and drop the plaintext before stream offset `output + skip`. The folder's first member
+is `CbcBlocks` with `stream_start: 0`, as before.
 
 ## Compressed members
 

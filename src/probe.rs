@@ -650,14 +650,16 @@ fn decide(
             (_, false) if header_encrypted => Borrowable::YesWithPassword(PasswordProof::Headers),
             (_, false) => Borrowable::Yes,
             (_, true) => match c.mapping {
-                OutputMapping::CbcBlocks | OutputMapping::Counter { .. } => match password {
-                    None => Borrowable::NeedsPassword(PasswordNeed::DataEncrypted),
-                    Some(password) => {
-                        let (verdict, plain) = judge(head, c, password, name_kind, header_encrypted, kdf)?;
-                        sniffed = sniffed.or(plain);
-                        verdict
+                OutputMapping::CbcBlocks | OutputMapping::CbcSkip { .. } | OutputMapping::Counter { .. } => {
+                    match password {
+                        None => Borrowable::NeedsPassword(PasswordNeed::DataEncrypted),
+                        Some(password) => {
+                            let (verdict, plain) = judge(head, c, password, name_kind, header_encrypted, kdf)?;
+                            sniffed = sniffed.or(plain);
+                            verdict
+                        }
                     }
-                },
+                }
                 OutputMapping::Sequential { .. } => Borrowable::No(NotBorrowable::SequentialCipher),
                 _ => Borrowable::No(NotBorrowable::UnsupportedCipher),
             },
@@ -853,8 +855,12 @@ fn prove(head: &[u8], c: &Candidate, password: &str, kdf: &mut KdfMeter) -> Resu
     };
     let cbc = |key: &[u8], iv: &[u8; 16]| {
         let bytes = data_in_head(head, c)?;
-        let n = bytes.len().min(SNIFF_DECRYPT) & !15;
-        crate::crypto::decrypt_cbc(key, iv, bytes.get(..n).filter(|b| !b.is_empty())?).map(size_cap)
+        // a later member of a 7zAES-over-Copy folder: its stream starts up to 31 bytes before its output
+        let skip = usize::try_from(c.mapping.cbc_skip().unwrap_or(0)).ok()?;
+        let n = bytes.len().min(SNIFF_DECRYPT.saturating_add(skip)) & !15;
+        let mut plain = crate::crypto::decrypt_cbc(key, iv, bytes.get(..n).filter(|b| !b.is_empty())?)?;
+        plain.drain(..skip.min(plain.len()));
+        Some(size_cap(plain))
     };
     kdf.start();
     match &c.cipher {

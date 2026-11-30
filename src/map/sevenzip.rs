@@ -1384,7 +1384,9 @@ impl SevenZipWalker {
                 folder_offset = (folder_index, 0);
             }
             let offset = folder_offset.1;
-            folder_offset.1 += size;
+            // where the member's output ends in its folder's
+            let end = offset.checked_add(size).ok_or_else(|| malformed(volume, "7z member sizes overflow"))?;
+            folder_offset.1 = end;
             let (shape, pack_start, pack_index) = shapes[folder_index];
             let folder = &folders[folder_index];
             let checks = MapChecks { crc32: crc, blake2sp: None, keyed: false };
@@ -1398,17 +1400,28 @@ impl SevenZipWalker {
             };
             let direct = match (shape, pack_start) {
                 (Shape::Copy, Some(start)) => {
-                    if offset + size > streams.pack_sizes[pack_index] {
+                    if end > streams.pack_sizes[pack_index] {
                         return Err(malformed(volume, "7z member data past its folder's packed stream"));
                     }
                     Some((OutputMapping::Direct, start + offset, size))
                 }
-                (Shape::AesCopy, Some(start)) if offset == 0 => {
-                    let len = size.checked_next_multiple_of(16).ok_or_else(|| malformed(volume, "7z member size"))?;
-                    if len > streams.pack_sizes[pack_index] {
+                (Shape::AesCopy, Some(start)) => {
+                    // Folder plaintext byte `p` is in AES block `p / 16`, which decrypts with the ciphertext block
+                    // before it (the folder IV for block 0): the member needs its blocks and the one before them.
+                    let blocks_end =
+                        end.checked_next_multiple_of(16).ok_or_else(|| malformed(volume, "7z member size"))?;
+                    if blocks_end > streams.pack_sizes[pack_index] {
                         return Err(malformed(volume, "7z member data past its folder's packed stream"));
                     }
-                    Some((OutputMapping::CbcBlocks, start, len))
+                    if offset == 0 {
+                        Some((OutputMapping::CbcBlocks, start, blocks_end))
+                    } else {
+                        let from = (offset & !15).saturating_sub(16);
+                        let at = start
+                            .checked_add(from)
+                            .ok_or_else(|| malformed(volume, "7z member data past its folder's packed stream"))?;
+                        Some((OutputMapping::CbcSkip { skip: offset - from }, at, blocks_end - from))
+                    }
                 }
                 _ => None,
             };

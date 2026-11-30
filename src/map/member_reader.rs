@@ -220,9 +220,11 @@ impl Plan {
         let whole = out_offset == 0;
         let stream = match mapping {
             OutputMapping::Direct => out_offset..size,
-            OutputMapping::CbcBlocks => {
-                let end = size.checked_next_multiple_of(16).ok_or(overflow)?;
-                let block = out_offset & !15;
+            OutputMapping::CbcBlocks | OutputMapping::CbcSkip { .. } => {
+                // stream offsets are output offsets past the prefix (none for CbcBlocks)
+                let skip = mapping.cbc_skip().unwrap_or(0);
+                let end = skip.checked_add(size).and_then(|n| n.checked_next_multiple_of(16)).ok_or(overflow)?;
+                let block = (skip + out_offset) & !15;
                 if out_offset == size { end..end } else { block.saturating_sub(16)..end }
             }
             OutputMapping::Counter { skip } => {
@@ -266,7 +268,9 @@ impl Plan {
     /// The output offset a stream offset maps to, clipped to the member.
     fn out_of(&self, stream: u64) -> u64 {
         let out = match self.mapping {
-            OutputMapping::Counter { skip } | OutputMapping::Sequential { skip } => stream.saturating_sub(skip),
+            OutputMapping::Counter { skip } | OutputMapping::Sequential { skip } | OutputMapping::CbcSkip { skip } => {
+                stream.saturating_sub(skip)
+            }
             _ => stream,
         };
         out.min(self.size)
@@ -286,7 +290,7 @@ pub(super) fn validate(member: &MapMember, mapping: OutputMapping, size: u64) ->
         (mapping, &member.cipher),
         (OutputMapping::Direct, None)
             | (
-                OutputMapping::CbcBlocks,
+                OutputMapping::CbcBlocks | OutputMapping::CbcSkip { .. },
                 Some(
                     CipherParams::Rar5 { iv: Some(_), .. }
                         | CipherParams::Rar4 { .. }
@@ -321,7 +325,10 @@ pub(super) fn validate(member: &MapMember, mapping: OutputMapping, size: u64) ->
     let overflow = Malformed("member size overflows");
     let expected = match mapping {
         OutputMapping::Direct => size,
-        OutputMapping::CbcBlocks => size.checked_next_multiple_of(16).ok_or(overflow)?,
+        OutputMapping::CbcBlocks | OutputMapping::CbcSkip { .. } => {
+            let skip = mapping.cbc_skip().unwrap_or(0);
+            skip.checked_add(size).and_then(|n| n.checked_next_multiple_of(16)).ok_or(overflow)?
+        }
         OutputMapping::Counter { skip } => {
             skip.checked_add(size).and_then(|n| n.checked_add(AES_TAG)).ok_or(overflow)?
         }
@@ -349,6 +356,8 @@ enum Cipher {
         rem: Vec<u8>,
         /// Stream offset of `rem[0]`.
         rem_at: u64,
+        /// Stream bytes before output offset 0 ([`OutputMapping::CbcSkip`]; 0 for [`OutputMapping::CbcBlocks`]).
+        skip: u64,
     },
     Ctr {
         aes: crate::crypto::AesKey,
@@ -404,6 +413,8 @@ pub(super) fn derive_keys(
     control: &crate::progressive::SessionControl,
 ) -> Result<DerivedKeys, ExtractFromError> {
     let password = || password.filter(|p| !p.is_empty()).ok_or(ExtractFromError::PasswordRequired);
+    // the key is the same wherever the stream starts
+    let mapping = if mapping.cbc_skip().is_some() { OutputMapping::CbcBlocks } else { mapping };
     let mut hash_key = None;
     let mut verified = false;
     let key = match (&member.cipher, mapping) {
@@ -544,6 +555,7 @@ pub(super) fn derive_keys_reusing(
     reuse: Option<&FeedKeys>,
 ) -> Result<(DerivedKeys, Option<FeedKeys>), ExtractFromError> {
     let identity = kdf_identity(member);
+    let mapping = if mapping.cbc_skip().is_some() { OutputMapping::CbcBlocks } else { mapping };
     if let (Some(keys), Some(id)) = (reuse, identity.as_ref())
         && keys.0.identity == *id
     {
@@ -782,7 +794,8 @@ impl Core {
         // Block 0 decrypts with the member IV; any later block with the ciphertext block before it, read first.
         let iv = (start == 0).then_some(member_iv);
         let rem_at = if start == 0 { 0 } else { start + 16 };
-        Cipher::Cbc { aes, iv, collect: Vec::new(), rem: Vec::new(), rem_at }
+        let skip = self.plan.mapping.cbc_skip().unwrap_or(0);
+        Cipher::Cbc { aes, iv, collect: Vec::new(), rem: Vec::new(), rem_at, skip }
     }
 
     fn volume_name(&mut self, index: u32) -> Result<OsString, ExtractFromError> {
@@ -927,7 +940,7 @@ impl Core {
                 let key = self.hash_key.as_ref().filter(|_| piece.checks.keyed);
                 if let Some(which) = part.verify(&piece.checks, key) {
                     let out = piece.out.clone().unwrap_or(self.reached..self.reached);
-                    let tail = if self.plan.mapping == OutputMapping::CbcBlocks { 16 } else { 0 };
+                    let tail = if self.plan.mapping.cbc_skip().is_some() { 16 } else { 0 };
                     let bad = out.start.max(self.plan.out_offset)..(out.end + tail).min(self.plan.size);
                     return Err(ExtractFromError::PartBad {
                         out: self.reached.min(bad.start),
@@ -965,7 +978,7 @@ impl Core {
                 let at = self.produced;
                 self.emit(at, bytes);
             }
-            Cipher::Cbc { aes, iv, collect, rem, rem_at } => {
+            Cipher::Cbc { aes, iv, collect, rem, rem_at, skip } => {
                 let mut bytes = bytes;
                 if iv.is_none() {
                     let take = (16 - collect.len()).min(bytes.len());
@@ -985,7 +998,10 @@ impl Core {
                 aes.decrypt_cbc_in_place(iv.as_mut().expect("IV known"), scratch);
                 let at = *rem_at;
                 *rem_at += aligned as u64;
-                self.emit(at, scratch);
+                // plaintext of the prefix maps to no output
+                let skip = *skip;
+                let cut = skip.saturating_sub(at).min(aligned as u64);
+                self.emit((at + cut).saturating_sub(skip), &scratch[cut as usize..]);
             }
             Cipher::Ctr { aes, skip, hmac, tag, ct_end } => {
                 // Ciphertext runs to `skip + size`; with the whole member read, the authentication code follows.
@@ -1149,8 +1165,8 @@ impl Core {
 /// [`RangeRead::Hole`](crate::progressive::RangeRead::Hole) is [`ExtractFromError::Hole`] with the output offset
 /// reached, so the caller can switch copies again from there.
 ///
-/// Supported: stored members, plain or encrypted with RAR 5.0 AES-256-CBC, RAR 4.x AES-128-CBC or WinZip AES, and
-/// ZipCrypto from offset 0. See `docs/extract-member-from.md` for what is verified while streaming.
+/// Supported: stored members, plain or encrypted with RAR 5.0 AES-256-CBC, RAR 4.x AES-128-CBC, 7zAES over Copy (any
+/// member of the folder) or WinZip AES, and ZipCrypto from offset 0. See `docs/extract-member-from.md` for what is verified while streaming.
 pub struct MemberReader {
     input: SourceInput,
     core: Core,
