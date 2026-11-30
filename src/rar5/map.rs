@@ -94,7 +94,7 @@ pub(crate) struct RarWalker {
     rar4_keys: Option<([u8; 8], [u8; 16], [u8; 16])>,
     members: Vec<MapMember>,
     /// Each volume's end of archive block offset, where the walk read one.
-    end_blocks: Vec<Option<u64>>,
+    end_blocks: Vec<Option<crate::map::EndBlock>>,
     open: Option<PhysicalMember>,
     /// Single-volume mode: one volume, read without regard to its position.
     single: Option<Box<Single>>,
@@ -520,7 +520,11 @@ impl RarWalker {
                         }
                         self.end_blocks.resize(v + 1, None);
                     }
-                    self.end_blocks[v] = Some(frame.extent.start);
+                    self.end_blocks[v] = Some(crate::map::EndBlock {
+                        offset: frame.extent.start,
+                        size: frame.extent.end.saturating_sub(frame.extent.start),
+                        flags: frame.end_record.as_ref().map(|r| r.flags),
+                    });
                 }
                 if more_volumes {
                     self.volume = self.volume.checked_add(1).ok_or_else(|| {

@@ -96,9 +96,9 @@ pub use open_at::{
     SEED_SEARCH, Seed, Start, complete_lzma2, complete_rar5, member_restart, open_at,
 };
 pub use rebuild::{
-    ByteState, Candidate, ContainerRebuilder, Crc32Check, FinalBlock, HeaderDoubt, HeaderGap, HeaderSource,
-    HeldMembers, HeldOutput, KeyProblem, KnownBytes, Missing, RebuildError, RebuildOptions, Rebuilt, RebuiltRange,
-    Region, SiblingDoubt, SiblingHeaders, VolumeHeaders, skipped_spans,
+    ByteState, Candidate, ConfirmedBy, ContainerRebuilder, Crc32Check, FinalBlock, HeaderDoubt, HeaderGap,
+    HeaderSource, HeldMembers, HeldOutput, KeyProblem, KnownBytes, Missing, RebuildError, RebuildOptions, Rebuilt,
+    RebuiltRange, Region, SiblingDoubt, SiblingHeaders, VolumeHeaders, skipped_spans,
 };
 pub use zip_live::{
     DescriptorForm, SizeSource, StreamedSink, SuppliedEnd, Undelimited, WalkPart, ZipDirectoryMismatch, ZipLiveError,
@@ -235,9 +235,21 @@ pub struct MemberMap {
     pub seven_zip: Option<SevenZipLayout>,
     /// ZIP: how the archive is laid over its volumes. None for other formats.
     pub zip_layout: Option<ZipLayout>,
-    /// RAR: each volume's end of archive block offset, where the walk read one (a service block, such as a recovery
-    /// record, can lie between the last data and it). Empty for other formats.
-    pub end_blocks: Vec<Option<u64>>,
+    /// RAR: each volume's end of archive block, where the walk read one (a service block, such as a recovery record,
+    /// can lie between the last data and it). Empty for other formats.
+    pub end_blocks: Vec<Option<EndBlock>>,
+}
+
+/// A RAR volume's end of archive block, as the walk read it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct EndBlock {
+    /// Where its header starts in the volume.
+    pub offset: u64,
+    /// Its header's length.
+    pub size: u64,
+    /// Its header flags (RAR 4.x: the 16-bit block flags), when read.
+    pub flags: Option<u64>,
 }
 
 /// How a ZIP archive lies over its volumes.

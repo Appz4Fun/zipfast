@@ -106,15 +106,56 @@ pub(super) struct CrcPatch {
     pub unmet: HeaderGap,
 }
 
+/// Which writer's choice a guess's candidates follow. In one check every guess of a form takes the same candidate
+/// index: a writer fills every local header alike, so the choices stay few however many headers an article holds.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(super) enum Form {
+    /// One candidate.
+    One,
+    /// ZIP version needed: the directory's, or 4.5 when ZIP64 may be involved.
+    Version,
+    /// ZIP local CRC32 of a described entry: zeros, or the value.
+    LocalCrc,
+    /// ZIP local sizes: zeros for a described entry (else the record's), the record's, or saturated (ZIP64).
+    Sizes,
+    /// ZIP local extra field: the directory's fields, with a ZIP64 field appended, or with one first.
+    Extra,
+}
+
+impl Form {
+    /// How many candidates a guess of this form has.
+    pub fn choices(self) -> usize {
+        match self {
+            Form::One => 1,
+            Form::Version | Form::LocalCrc => 2,
+            Form::Sizes | Form::Extra => 3,
+        }
+    }
+}
+
+/// Whether an article CRC32 may confirm a guess.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CrcUse {
+    /// Yes, when its candidates hold the truth or the search is small enough for a chance match not to count.
+    Yes,
+    /// No, but it does not hurt the others: any other bytes it may be give the same CRC32 over itself (a donor's 7z
+    /// next header passes the signature header's CRC32), so over a range holding all of it it changes no check.
+    Neutral,
+    /// No, and no other guess in the same check either: its candidates may all be wrong.
+    Never,
+}
+
 /// Header bytes to write at a volume offset, with their state. A doubtful fill is a guess: `bytes` the likeliest,
-/// `alts` other values of the same length an article check may pick instead.
+/// `cands` its candidates by [`Form`] choice (the first is `bytes`), `crc_use` whether a check may confirm it.
 #[derive(Clone, Debug)]
 pub(super) struct Fill {
     pub at: u64,
     pub bytes: Vec<u8>,
     pub state: ByteState,
     pub crc: Option<CrcPatch>,
-    pub alts: Vec<Vec<u8>>,
+    pub form: Form,
+    pub cands: Vec<Vec<u8>>,
+    pub crc_use: CrcUse,
 }
 
 /// What the planners found. After [`plan`], `fills` are sorted by offset and none is longer than `max_len`.
@@ -127,12 +168,24 @@ pub(super) struct Plan {
 
 impl Plan {
     fn fill(&mut self, at: u64, bytes: Vec<u8>, state: ByteState) {
-        self.fills.push(Fill { at, bytes, state, crc: None, alts: Vec::new() });
+        self.fill_with(at, bytes, state, CrcUse::Yes);
     }
 
-    fn guess(&mut self, at: u64, bytes: Vec<u8>, state: ByteState, alts: Vec<Vec<u8>>) {
-        let alts = alts.into_iter().filter(|a| a.len() == bytes.len() && *a != bytes).collect();
-        self.fills.push(Fill { at, bytes, state, crc: None, alts });
+    fn fill_with(&mut self, at: u64, bytes: Vec<u8>, state: ByteState, crc_use: CrcUse) {
+        let cands = vec![bytes.clone()];
+        self.fills.push(Fill { at, bytes, state, crc: None, form: Form::One, cands, crc_use });
+    }
+
+    /// A fill whose candidates follow `form`: `cands` holds one per choice, the first the likeliest. A form whose
+    /// candidates do not all have the bytes' length is taken as [`Form::One`].
+    fn guess(&mut self, at: u64, state: ByteState, form: Form, cands: Vec<Vec<u8>>, crc_use: CrcUse) {
+        let Some(bytes) = cands.first().cloned() else { return };
+        let (form, cands) = if cands.len() == form.choices() && cands.iter().all(|c| c.len() == bytes.len()) {
+            (form, cands)
+        } else {
+            (Form::One, vec![bytes.clone()])
+        };
+        self.fills.push(Fill { at, bytes, state, crc: None, form, cands, crc_use });
     }
 
     /// The fills that may touch volume bytes `range`, in order.
@@ -272,7 +325,7 @@ mod rar4 {
 
     /// Where `volume`'s end block lies: where the walk read it, else right after the last data.
     fn end_block_at(map: &MemberMap, volume: u32) -> Option<u64> {
-        map.end_blocks.get(volume as usize).copied().flatten().or_else(|| data_end(map, volume))
+        map.end_blocks.get(volume as usize).copied().flatten().map(|e| e.offset).or_else(|| data_end(map, volume))
     }
 
     /// The first file header the map places in `volume`.
@@ -446,7 +499,8 @@ mod rar4 {
 
         // The end block: where the walk read it, else right after the last data (a guess: a service block such as a
         // recovery record or a comment may lie between, unless the volume's length rules it out).
-        let recorded = map.end_blocks.get(v as usize).copied().flatten();
+        let walked = map.end_blocks.get(v as usize).copied().flatten();
+        let recorded = walked.map(|e| e.offset);
         let Some(end) = recorded.or_else(|| data_end(map, v)) else { return plan };
         if recorded.is_some_and(|r| data_end(map, v).is_some_and(|d| r < d)) {
             plan.refusals.push("end block: the map places it before the volume's last data".into());
@@ -521,6 +575,16 @@ mod rar4 {
             };
             bytes[at..at + 2].copy_from_slice(&number.to_le_bytes());
         }
+        // The walk read this volume's end block: the one built must have its flags and length.
+        if let Some(w) = walked
+            && (w.size != size as u64 || w.flags.is_some_and(|f| f != u64::from(flags)))
+        {
+            plan.refusals.push(format!(
+                "end block: the walk read {} bytes with flags {:?}, the siblings' gives {size} with {flags:#06x}",
+                w.size, w.flags
+            ));
+            return plan;
+        }
         seal(&mut bytes);
         // The block's place is certain where the walk read it, or where it ends the volume at its known length.
         let doubt = match sib.volume_len.map(|len| end.checked_add(size as u64) == Some(len)) {
@@ -529,7 +593,8 @@ mod rar4 {
             _ => more_doubt.or(assumed.then_some(SiblingDoubt::Layout)),
         };
         let state = doubt.map_or_else(|| rebuilt(HeaderSource::Sibling), doubtful);
-        plan.fills.push(Fill { at: end, bytes, state, crc: patch, alts: Vec::new() });
+        let cands = vec![bytes.clone()];
+        plan.fills.push(Fill { at: end, bytes, state, crc: patch, form: Form::One, cands, crc_use: CrcUse::Yes });
         plan
     }
 
@@ -622,7 +687,9 @@ mod rar4 {
             }),
         };
         seal(&mut bytes);
-        Ok(Fill { at: p.header.start, bytes, state: rebuilt(HeaderSource::Sibling), crc: patch, alts: Vec::new() })
+        let cands = vec![bytes.clone()];
+        let state = rebuilt(HeaderSource::Sibling);
+        Ok(Fill { at: p.header.start, bytes, state, crc: patch, form: Form::One, cands, crc_use: CrcUse::Yes })
     }
 }
 
@@ -661,6 +728,8 @@ mod zip {
     const ZIP64_EXTRA: u16 = 0x0001;
     const MAX16: u64 = 0xffff;
     const MAX32: u64 = 0xffff_ffff;
+    /// A ZIP64 extra field with both sizes.
+    const ZIP64_LEN: usize = 20;
     /// How many end records that place a directory where it lies are parsed, at most (one in a real archive).
     const PARSE_BUDGET: u32 = 16;
 
@@ -741,16 +810,17 @@ mod zip {
             }
         }
 
-        /// Writes `bytes` (or, for a guess, one of `alts`) at `spot`, as far as they lie in volume `v`.
-        fn put(&self, plan: &mut Plan, v: u32, spot: Spot, bytes: &[u8], state: ByteState, alts: &[Vec<u8>]) {
+        /// Writes a field (its candidates, the first the likeliest) at `spot`, as far as it lies in volume `v`.
+        fn put(&self, plan: &mut Plan, v: u32, spot: Spot, f: &Field) {
             let Some((key, r)) = self.extent(v) else { return };
-            let Some(end) = spot.1.checked_add(bytes.len() as u64) else { return };
+            let Some(len) = f.cands.first().map(|c| c.len() as u64) else { return };
+            let Some(end) = spot.1.checked_add(len) else { return };
             if key != spot.0 || end <= r.start || spot.1 >= r.end {
                 return;
             }
             let (a, b) = (spot.1.max(r.start), end.min(r.end));
             let cut = |x: &[u8]| x[(a - spot.1) as usize..(b - spot.1) as usize].to_vec();
-            plan.guess(a - r.start, cut(bytes), state, alts.iter().map(|x| cut(x)).collect());
+            plan.guess(a - r.start, f.state.clone(), f.form, f.cands.iter().map(|x| cut(x)).collect(), f.crc_use);
         }
     }
 
@@ -943,10 +1013,10 @@ mod zip {
         Some(Directory { bytes: cd, records, spot: layout.spot(k.volume, at)? })
     }
 
-    /// The local extra field a writer is likeliest to have written from record `c`, `extra_len` bytes long, and
-    /// other candidates: the directory's fields (ZIP64 with both sizes), with a ZIP64 field appended or first when
-    /// the local field is 20 bytes longer (Python's zipfile appends one), else zeros.
-    fn local_extra(c: &Central<'_>, values: &Values, extra_len: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+    /// The local extra field's candidates by [`Form::Extra`] choice, `extra_len` bytes long: the directory's fields
+    /// (a ZIP64 field with both sizes), or with a ZIP64 field appended (Python's zipfile) or first when the local
+    /// field is 20 bytes longer. None when no layout has its length: the field is then unknown.
+    fn local_extra(c: &Central<'_>, values: &Values, extra_len: usize) -> Option<Vec<Vec<u8>>> {
         let mut zip64 = Vec::with_capacity(20);
         zip64.extend_from_slice(&ZIP64_EXTRA.to_le_bytes());
         zip64.extend_from_slice(&16u16.to_le_bytes());
@@ -962,14 +1032,14 @@ mod zip {
                 extra.extend_from_slice(data);
             }
         }
-        let candidates = [extra.clone(), [extra.as_slice(), &zip64].concat(), [zip64.as_slice(), &extra].concat()];
-        let mut fit: Vec<Vec<u8>> = candidates.into_iter().filter(|x| x.len() == extra_len).collect();
-        fit.dedup();
-        if fit.is_empty() {
-            return (vec![0; extra_len], Vec::new());
+        if extra.len() == extra_len {
+            return Some(vec![extra.clone(), extra.clone(), extra]);
         }
-        let first = fit.remove(0);
-        (first, fit)
+        if extra_len < ZIP64_LEN || extra.len().checked_add(ZIP64_LEN) != Some(extra_len) {
+            return None;
+        }
+        let appended = [extra.as_slice(), &zip64].concat();
+        Some(vec![appended.clone(), appended, [zip64.as_slice(), &extra].concat()])
     }
 
     /// Whether record `c` says what the map read from the directory about `member`: its sizes, CRC, method,
@@ -1128,8 +1198,9 @@ mod zip {
                         plan.refusals
                             .push(format!("local header of member {m}: the directory record differs from the map"));
                     } else if let Some(fields) = local_fields(h) {
-                        for (from, bytes, state, alts) in fields {
-                            layout.put(&mut plan, v, (h.spot.0, h.spot.1 + from as u64), &bytes, state, &alts);
+                        for f in &fields {
+                            let Some(at) = h.spot.1.checked_add(f.from as u64) else { continue };
+                            layout.put(&mut plan, v, (h.spot.0, at), f);
                         }
                     }
                 }
@@ -1174,60 +1245,90 @@ mod zip {
             }
             let state =
                 if certain { rebuilt(HeaderSource::Directory) } else { doubtful(SiblingDoubt::DescriptorLayout) };
-            layout.put(&mut plan, v, start, &bytes, state, &[]);
+            layout.put(&mut plan, v, start, &Field::one(0, bytes, state));
         }
         plan
     }
 
-    /// A member's local header as fields: (offset in the header, likeliest bytes, state, other candidates). Only
-    /// what APPNOTE makes the local header repeat of the directory, and the map checked, is certain: the signature,
-    /// the method, and the CRC32 and sizes of an entry with neither a data descriptor nor ZIP64. The version needed,
-    /// flags, time and date, the name and its length (the map proves only the name and extra lengths' sum) and the
-    /// extra field are guesses, for an article check to confirm.
-    #[allow(clippy::type_complexity)]
-    fn local_fields(h: &Header<'_, '_>) -> Option<Vec<(usize, Vec<u8>, ByteState, Vec<Vec<u8>>)>> {
+    /// A local header field: its offset in the header, state, and candidates by `form` choice (the first likeliest).
+    struct Field {
+        from: usize,
+        state: ByteState,
+        form: Form,
+        cands: Vec<Vec<u8>>,
+        crc_use: CrcUse,
+    }
+
+    impl Field {
+        fn one(from: usize, bytes: Vec<u8>, state: ByteState) -> Self {
+            Self { from, state, form: Form::One, cands: vec![bytes], crc_use: CrcUse::Yes }
+        }
+    }
+
+    /// A member's local header as fields. Only what APPNOTE makes the local header repeat of the directory, and the
+    /// map checked, is certain: the signature, the method, and the CRC32 and sizes of an entry with neither a data
+    /// descriptor nor room for a ZIP64 field (a local extra field under 20 bytes). The version needed, flags, time
+    /// and date, the name and its length (the map proves only the name and extra lengths' sum), a described entry's
+    /// CRC32 and sizes, sizes with room for ZIP64 and the extra field are guesses, for an article check to confirm.
+    fn local_fields(h: &Header<'_, '_>) -> Option<Vec<Field>> {
         let c = h.c;
         let r = c.record;
         let values = c.values()?;
         let n = c.name.len();
         let extra_len = (h.len as usize).checked_sub(LOCAL_LEN + n)?;
         let described = c.flags() & FLAG_DESCRIPTOR != 0;
-        let zip64 = c.zip64() || extra_len != c.extra.len();
+        // a ZIP64 field (20 bytes) fits the local extra field: a writer may have written one, whatever the record says
+        let room64 = extra_len >= ZIP64_LEN;
+        let zip64 = room64 && (c.zip64() || extra_len != c.extra.len());
         let directory = || rebuilt(HeaderSource::Directory);
-        let mut out = vec![(0, LOCAL_SIG.to_vec(), directory(), Vec::new())];
-        let vneed = r[6..8].to_vec();
-        let (vneed_doubt, vneed_alts) = if zip64 {
-            (SiblingDoubt::Zip64, vec![45u16.to_le_bytes().to_vec()])
-        } else {
-            (SiblingDoubt::LocalFields, Vec::new())
+        let guess = |from: usize, doubt: SiblingDoubt, form: Form, cands: Vec<Vec<u8>>| Field {
+            from,
+            state: doubtful(doubt),
+            form,
+            cands,
+            crc_use: CrcUse::Yes,
         };
-        out.push((4, vneed, doubtful(vneed_doubt), vneed_alts));
-        out.push((6, r[8..10].to_vec(), doubtful(SiblingDoubt::LocalFields), Vec::new()));
-        out.push((8, r[10..12].to_vec(), directory(), Vec::new()));
-        out.push((10, r[12..16].to_vec(), doubtful(SiblingDoubt::LocalFields), Vec::new()));
+        let mut out = vec![Field::one(0, LOCAL_SIG.to_vec(), directory())];
+        let vneed = r[6..8].to_vec();
+        if zip64 {
+            out.push(guess(4, SiblingDoubt::Zip64, Form::Version, vec![vneed, 45u16.to_le_bytes().to_vec()]));
+        } else {
+            out.push(guess(4, SiblingDoubt::LocalFields, Form::One, vec![vneed]));
+        }
+        out.push(guess(6, SiblingDoubt::LocalFields, Form::One, vec![r[8..10].to_vec()]));
+        out.push(Field::one(8, r[10..12].to_vec(), directory()));
+        out.push(guess(10, SiblingDoubt::LocalFields, Form::One, vec![r[12..16].to_vec()]));
         let crc = values.crc.to_le_bytes().to_vec();
         let narrow = r[20..28].to_vec();
-        let saturated = vec![0xff; 8];
+        // A choice that does not apply to this header (saturated sizes without room for a ZIP64 field) is its first.
+        let saturated = |first: &[u8]| if room64 { vec![0xff; 8] } else { first.to_vec() };
         if described {
             // zeros (a streaming writer) or the values
-            out.push((14, vec![0; 4], doubtful(SiblingDoubt::Descriptor), vec![crc]));
+            out.push(guess(14, SiblingDoubt::Descriptor, Form::LocalCrc, vec![vec![0; 4], crc]));
             let doubt = if zip64 { SiblingDoubt::Zip64 } else { SiblingDoubt::Descriptor };
-            out.push((18, vec![0; 8], doubtful(doubt), vec![narrow, saturated]));
-        } else if zip64 {
-            out.push((14, crc, directory(), Vec::new()));
-            let (first, other) = if c.zip64() { (saturated, narrow) } else { (narrow, saturated) };
-            out.push((18, first, doubtful(SiblingDoubt::Zip64), vec![other]));
+            out.push(guess(18, doubt, Form::Sizes, vec![vec![0; 8], narrow, saturated(&[0; 8])]));
+        } else if room64 || c.zip64() {
+            out.push(Field::one(14, crc, directory()));
+            let sat = saturated(&narrow);
+            out.push(guess(18, SiblingDoubt::Zip64, Form::Sizes, vec![narrow.clone(), narrow, sat]));
         } else {
-            out.push((14, [crc, narrow].concat(), directory(), Vec::new()));
+            out.push(Field::one(14, [crc, narrow].concat(), directory()));
         }
         let mut names = Vec::with_capacity(4 + n);
         names.extend_from_slice(&(n as u16).to_le_bytes());
         names.extend_from_slice(&(extra_len as u16).to_le_bytes());
         names.extend_from_slice(c.name);
-        out.push((26, names, doubtful(SiblingDoubt::LocalFields), Vec::new()));
+        out.push(guess(26, SiblingDoubt::LocalFields, Form::One, vec![names]));
         if extra_len > 0 {
-            let (extra, alts) = local_extra(c, &values, extra_len);
-            out.push((LOCAL_LEN + n, extra, doubtful(SiblingDoubt::LocalExtra), alts));
+            let from = LOCAL_LEN + n;
+            match local_extra(c, &values, extra_len) {
+                Some(cands) => out.push(guess(from, SiblingDoubt::LocalExtra, Form::Extra, cands)),
+                // no layout fits: zeros, which no check may confirm, nor anything in the same check
+                None => out.push(Field {
+                    crc_use: CrcUse::Never,
+                    ..guess(from, SiblingDoubt::LocalExtra, Form::One, vec![vec![0; extra_len]])
+                }),
+            }
         }
         Some(out)
     }
@@ -1248,14 +1349,17 @@ fn gather(held: &[KnownBytes<'_>], lens: &[u64], range: Range<u64>, max: u64) ->
     (out.len() as u64 == n).then_some(out)
 }
 
-fn place(plan: &mut Plan, lens: &[u64], v: u32, range: Range<u64>, bytes: &[u8], state: &ByteState) {
+/// Places archive bytes `range` (`bytes`) in volume `v`. A [`CrcUse::Neutral`] guess split over volumes is
+/// [`CrcUse::Never`]: a part of it may change a check.
+fn place(plan: &mut Plan, lens: &[u64], v: u32, range: Range<u64>, bytes: &[u8], state: &ByteState, crc_use: CrcUse) {
     let Ok(spans) = volume_spans(range.clone(), lens) else { return };
+    let crc_use = if spans.len() > 1 && crc_use == CrcUse::Neutral { CrcUse::Never } else { crc_use };
     for s in spans.into_iter().filter(|s| s.volume as u64 == u64::from(v)) {
         // the span's offset within `bytes`: the archive offset of the volume's start plus the span's, less the range's
         let base: u64 = lens[..s.volume].iter().sum();
         let from = (base + s.range.start - range.start) as usize;
         let to = from + (s.range.end - s.range.start) as usize;
-        plan.fill(s.range.start, bytes[from..to].to_vec(), state.clone());
+        plan.fill_with(s.range.start, bytes[from..to].to_vec(), state.clone(), crc_use);
     }
 }
 
@@ -1295,7 +1399,9 @@ fn seven_zip(map: &MemberMap, v: u32, sib: &SiblingHeaders<'_>, password: Option
         _ => None,
     };
     // Bytes the caller holds of the set are its own: once checked they are rebuilt. A donor's pass the same checks,
-    // which prove the header they give but not each byte, so they stay doubted unless the caller confirms them.
+    // which prove the header they give but not each byte, so they stay doubted unless the caller confirms them. An
+    // article CRC32 never does for the next header: CRC32 is affine, so any bytes that pass the signature header's
+    // CRC32 pass the article's too. The packed stream has no CRC32 of its own, so an article's may confirm it.
     let donor = if sib.donor_confirmed { rebuilt(HeaderSource::Verified) } else { doubtful(SiblingDoubt::Donor) };
     let own = rebuilt(HeaderSource::Verified);
     // Candidates for the next header: the held volumes', then the caller's.
@@ -1320,7 +1426,7 @@ fn seven_zip(map: &MemberMap, v: u32, sib: &SiblingHeaders<'_>, password: Option
             }
         };
         if touches(&next) {
-            place(&mut plan, lens, v, next.clone(), &bytes, next_state);
+            place(&mut plan, lens, v, next.clone(), &bytes, next_state, CrcUse::Neutral);
         }
         let Some(packed_range) = encoded_range(&kind) else {
             return plan;
@@ -1344,7 +1450,8 @@ fn seven_zip(map: &MemberMap, v: u32, sib: &SiblingHeaders<'_>, password: Option
             };
             match verified {
                 Ok(_) => {
-                    place(&mut plan, lens, v, packed_range.clone(), p, if *held_own { &own } else { &donor });
+                    let state = if *held_own { &own } else { &donor };
+                    place(&mut plan, lens, v, packed_range.clone(), p, state, CrcUse::Yes);
                     return plan;
                 }
                 Err(HeaderError::EncryptedHeader) => {
@@ -1353,7 +1460,7 @@ fn seven_zip(map: &MemberMap, v: u32, sib: &SiblingHeaders<'_>, password: Option
                         // the set's own bytes are what they are; a donor's cannot be checked without the password
                         let state =
                             if *held_own { rebuilt(HeaderSource::Sibling) } else { doubtful(SiblingDoubt::Unverified) };
-                        place(&mut plan, lens, v, packed_range.clone(), p, &state);
+                        place(&mut plan, lens, v, packed_range.clone(), p, &state, CrcUse::Yes);
                         return plan;
                     }
                 }

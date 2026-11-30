@@ -76,8 +76,8 @@ for a 7z map read without its signature header. [Container rebuilds](container-r
 signature header from it. `zip_layout` is a ZIP map's `ZipLayout`: `Single`, `Spanned` (`.z01` ... `.zip`, each
 disk's own offsets) or `ByteSplit { volume_lens, local_starts }` (`.zip.001` ..., the joined archive's offsets, and
 each member's local header offset in it); None for other formats. `end_blocks` is a RAR map's end of archive block
-offset per volume, where the walk read one (a service block may lie between the last data and it); empty for other
-formats. [Container rebuilds](container-rebuild.md#headers-zip) place local headers and descriptors by it.
+per volume, where the walk read one: `EndBlock { offset, size, flags }` (a service block may lie between the last data
+and it); empty for other formats. [Container rebuilds](container-rebuild.md#headers-zip) place local headers and descriptors by it.
 
 `MapMember` carries the ordinal, `raw_name` (bytes as stored; for ZIP, the UTF-8 bytes of the decoded name) and
 `name` (decoded, when it decodes), `is_dir`,
