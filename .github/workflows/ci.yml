@@ -45,6 +45,10 @@ jobs:
             runs_on: [self-hosted, Linux, X64, ubuntu-latest]
           - os: macos-latest
             runs_on: [self-hosted, macOS, ARM64, macos-latest]
+    # Every job runs on self-hosted runners, so only PRs by xbmc4lyfe run them (defense in depth; the org fork-PR
+    # approval policy is the real gate). Pushes to main and scheduled runs are not affected. The same `if:` guards
+    # every job below.
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'xbmc4lyfe'
     runs-on: ${{ matrix.runs_on }}
     # Two full test runs (without and with persistent-partials) take 25-45 minutes on the hosted runners
     # (tests/persistent_partials.rs alone ran 21 minutes in one); at 30 the second was cancelled on main and on most
@@ -84,6 +88,7 @@ jobs:
     # GitHub's x86 runners vary. Intel's Software Development Emulator runs the SHA-256 tests on emulated CPUs with
     # known features, so the SHA-NI rounds and the portable fallback are both checked, as in par-rs and Rust's
     # stdarch CI. Sapphire Rapids has SHA-NI; Skylake client (the Coffee Lake instruction set) does not.
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'xbmc4lyfe'
     runs-on: [self-hosted, Linux, X64, ubuntu-latest]
     timeout-minutes: 30
     strategy:
@@ -125,6 +130,7 @@ jobs:
 
   zipview-msrv:
     name: Zipview on Rust 1.100.0
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'xbmc4lyfe'
     runs-on: [self-hosted, Linux, X64, ubuntu-latest]
     timeout-minutes: 15
     steps:
@@ -137,6 +143,7 @@ jobs:
 
   audit:
     name: Audit
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'xbmc4lyfe'
     runs-on: [self-hosted, Linux, X64, ubuntu-latest]
     timeout-minutes: 15
     steps:
@@ -153,6 +160,7 @@ jobs:
     name: Zipview fuzz (smoke)
     env:
       RUSTUP_TOOLCHAIN: nightly
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'xbmc4lyfe'
     runs-on: [self-hosted, Linux, X64, ubuntu-latest]
     timeout-minutes: 25
     defaults:
