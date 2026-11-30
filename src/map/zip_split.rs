@@ -737,6 +737,7 @@ impl ZipSplitWalker {
             members: std::mem::take(&mut self.members),
             folders: Vec::new(),
             seven_zip: None,
+            zip_layout: Some(super::ZipLayout::Spanned),
         }
     }
 

@@ -26,15 +26,16 @@
 //! bytes held of the set's other volumes ([`SiblingHeaders`]).
 
 pub use super::sibling_headers::SiblingHeaders;
-use super::sibling_headers::{CrcNeed, patch_crc};
+use super::sibling_headers::{CrcNeed, Plan, patch_crc};
 use super::{
     CipherParams, CoderKind, Layer, Lzma2Framing, MapFormat, MemberMap, OpenAt, OutputMapping, PackedSpan, Start,
     member_restart,
 };
 use crate::crypto::{AesKey, HmacSha1, aes_derive, derive_7z_key, derive_rar4_key_iv, derive_rar5_key};
 use crate::rar5::{HeadDoubt, HeadOptions, QuickOpenMode, TailDoubt, rebuild_volume_head, rebuild_volume_tail_with};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// How many plaintext bytes are read from a [`HeldOutput`] at a time.
 const READ_CHUNK: usize = 1 << 20;
@@ -187,7 +188,9 @@ pub struct RebuildOptions<'a> {
     /// The most stream bytes encrypted forward from a checkpoint (the IV, an earlier call's blocks or
     /// [`KnownBytes`]) to reach a CBC range's previous block. None: no limit.
     pub max_chain: Option<u64>,
-    /// The largest range accepted (default 1 GiB).
+    /// The largest range accepted (default 1 GiB). A RAR 4.x header CRC over volume bytes ([`RebuildOptions::siblings`])
+    /// is computed by internal passes of 4 MiB at a time over the bytes it covers (a part's data, or the volume's
+    /// bytes before its end block), whatever this is.
     pub max_range: Option<u64>,
 }
 
@@ -326,18 +329,23 @@ pub enum SiblingDoubt {
     /// the first volume flag (RAR 3.0 and later: an end block with a volume number), or it has the old comment flag.
     FirstVolumeFlag,
     /// RAR 4.x: the volume's layout is not the sibling's (something lies between the main header and the first file
-    /// header), or no sibling shows the end block's flags and the layout rar 3.0 and later write is assumed.
+    /// header); no sibling shows the end block's flags and the layout rar 3.0 and later write is assumed; or nothing
+    /// shows the end block ends the volume (no [`SiblingHeaders::volume_len`], and the map stops at this volume).
     Layout,
     /// RAR 4.x: the volume's last member ends in it and nothing says whether volumes follow.
     MoreVolumes,
     /// RAR 4.x: the end block does not end at [`SiblingHeaders::volume_len`].
     VolumeLength,
-    /// ZIP: a local header's fixed fields differ from the directory's in another member's held local header.
+    /// RAR 4.x: the main header has the authenticity verification flag, so the volumes' main headers may differ.
+    Authenticity,
+    /// ZIP: a local header's version needed, flags, time, date, name and field lengths, taken from the directory
+    /// record with no other member of the same kind (ZIP64 or not) whose held local header shows they match.
     LocalFields,
     /// ZIP: a local header's CRC and sizes when the entry has a data descriptor (zeros or the values), not shown by
-    /// another described member's held local header.
+    /// another described member in the same situation (ZIP64 or not, crossing volumes or not).
     Descriptor,
-    /// ZIP: ZIP64 sizes in a local header.
+    /// ZIP: a local header's version needed and sizes when ZIP64 may be involved (a ZIP64 extra field or saturated
+    /// field in the record, or a local extra field of another length than the record's).
     Zip64,
     /// ZIP: a local extra field other than those stored alike in the directory, or of another length.
     LocalExtra,
@@ -345,9 +353,11 @@ pub enum SiblingDoubt {
     DescriptorLayout,
     /// 7z: an encrypted header's packed stream, unchecked without the password.
     Unverified,
-    /// 7z: bytes of an encoded header's packed stream that its decode may not depend on: an LZMA stream's first
-    /// byte and last 8 bytes, or the last 32 bytes under 7zAES. The rest is proved by the decoded header's CRC.
-    UnusedBytes,
+    /// 7z: a next header or encoded header's packed stream from [`SiblingHeaders::next_header`] or
+    /// [`SiblingHeaders::encoded_packed`] that passed its checks, but which the caller has not confirmed are this
+    /// set's ([`SiblingHeaders::donor_confirmed`]): a decode does not read every byte (an LZMA stream's first byte,
+    /// input past the output's end), and another encoder's stream decodes to the same header.
+    Donor,
 }
 
 /// Why a key is not available.
@@ -505,6 +515,44 @@ pub struct ContainerRebuilder<'m> {
     auth: HashMap<usize, [u8; 10]>,
     /// CRC32s over rebuilt volume bytes, once computed.
     crcs: HashMap<CrcNeed, u32>,
+    /// CRC32s that could not be computed in this call: held output does not change within one.
+    failed: HashSet<CrcNeed>,
+    /// This call's sibling header plan, by volume.
+    plan: Option<(u32, Arc<Plan>)>,
+    /// The last sibling header plan and what it was planned from, for the next call with the same inputs.
+    plan_cache: Option<(SiblingKey, Arc<Plan>)>,
+}
+
+/// What a sibling header plan depends on, owned: a call with equal inputs reuses the plan (and its 7z decode).
+#[derive(Debug, Eq, PartialEq)]
+struct SiblingKey {
+    volume: u32,
+    volume_len: Option<u64>,
+    more_volumes: Option<bool>,
+    donor_confirmed: bool,
+    held: Vec<(u32, u64, Vec<u8>)>,
+    next_header: Option<Vec<u8>>,
+    encoded_packed: Option<Vec<u8>>,
+}
+
+/// Inputs larger than this are not kept to compare with the next call's.
+const PLAN_CACHE_BYTES: usize = 16 << 20;
+
+impl SiblingKey {
+    fn of(volume: u32, sib: &SiblingHeaders<'_>) -> Option<Self> {
+        let total = sib.held.iter().map(|k| k.bytes.len()).sum::<usize>()
+            + sib.next_header.map_or(0, <[u8]>::len)
+            + sib.encoded_packed.map_or(0, <[u8]>::len);
+        (total <= PLAN_CACHE_BYTES).then(|| Self {
+            volume,
+            volume_len: sib.volume_len,
+            more_volumes: sib.more_volumes,
+            donor_confirmed: sib.donor_confirmed,
+            held: sib.held.iter().map(|k| (k.volume, k.offset, k.bytes.to_vec())).collect(),
+            next_header: sib.next_header.map(<[u8]>::to_vec),
+            encoded_packed: sib.encoded_packed.map(<[u8]>::to_vec),
+        })
+    }
 }
 
 impl std::fmt::Debug for ContainerRebuilder<'_> {
@@ -535,6 +583,9 @@ impl<'m> ContainerRebuilder<'m> {
             chain: HashMap::new(),
             auth: HashMap::new(),
             crcs: HashMap::new(),
+            failed: HashSet::new(),
+            plan: None,
+            plan_cache: None,
         }
     }
 
@@ -572,7 +623,11 @@ impl<'m> ContainerRebuilder<'m> {
         if len > options.max_range.unwrap_or(1 << 30) || usize::try_from(len).is_err() {
             return Err(RebuildError::BadRange);
         }
+        // held output and the options may differ from the last call's
+        self.failed.clear();
+        self.plan = None;
         let mut out = self.run(volume, range.clone(), held, options, Pass::Full);
+        self.plan = None;
         if let Some(m) = options.member {
             // a shared 7z folder holds the member and others: their plaintext chains the CBC stream, but their
             // bytes are not this call's
@@ -642,9 +697,27 @@ impl<'m> ContainerRebuilder<'m> {
         if let Some(&crc) = self.crcs.get(&need) {
             return Some(crc);
         }
-        let (volume, range, inner) = match need {
+        // only a caller's pass computes a volume prefix
+        if self.failed.contains(&need) || (matches!(need, CrcNeed::Prefix { .. }) && pass != Pass::Full) {
+            return None;
+        }
+        let crc = self.compute_crc(&need, held, options);
+        if let Some(crc) = crc {
+            self.crcs.insert(need, crc);
+        } else {
+            self.failed.insert(need);
+        }
+        crc
+    }
+
+    fn compute_crc(
+        &mut self,
+        need: &CrcNeed,
+        held: &mut dyn HeldOutput,
+        options: &mut RebuildOptions<'_>,
+    ) -> Option<u32> {
+        let (volume, range, inner) = match *need {
             CrcNeed::Data { volume, ref range } => (volume, range.clone(), Pass::Data),
-            CrcNeed::Prefix { .. } if pass != Pass::Full => return None,
             CrcNeed::Prefix { volume, end } => (volume, 0..end, Pass::Prefix),
         };
         if range.start > range.end {
@@ -669,9 +742,7 @@ impl<'m> ContainerRebuilder<'m> {
             }
             at = to;
         }
-        let crc = hasher.finalize();
-        self.crcs.insert(need, crc);
-        Some(crc)
+        Some(hasher.finalize())
     }
 
     fn stream_part(
@@ -1211,18 +1282,32 @@ impl<'m> ContainerRebuilder<'m> {
         };
         out.replace_placeholder(gap(base.clone()));
         let Some(sib) = options.siblings.as_ref().filter(|_| base == HeaderGap::NotCovered) else { return };
-        let plan = super::sibling_headers::plan(self.map, out.volume, sib, self.password.as_deref());
-        for fill in plan.fills {
+        let plan = match &self.plan {
+            Some((v, plan)) if *v == out.volume => plan.clone(),
+            _ => {
+                let key = SiblingKey::of(out.volume, sib);
+                let plan = match (&key, &self.plan_cache) {
+                    (Some(k), Some((cached, plan))) if k == cached => plan.clone(),
+                    _ => Arc::new(super::sibling_headers::plan(self.map, out.volume, sib, self.password.as_deref())),
+                };
+                if let Some(k) = key {
+                    self.plan_cache = Some((k, plan.clone()));
+                }
+                self.plan = Some((out.volume, plan.clone()));
+                plan
+            }
+        };
+        for fill in &plan.fills {
             let Some(end) = fill.at.checked_add(fill.bytes.len() as u64) else { continue };
             if fill.at >= out.range.end || end <= out.range.start {
                 continue;
             }
-            let mut bytes = fill.bytes;
-            let Some(patch) = fill.crc else {
+            let mut bytes = fill.bytes.clone();
+            let Some(patch) = &fill.crc else {
                 out.fill_headers(fill.at, &bytes, &fill.state);
                 continue;
             };
-            match patch.need.and_then(|need| self.need_crc(need, held, options, pass)) {
+            match patch.need.clone().and_then(|need| self.need_crc(need, held, options, pass)) {
                 Some(crc) => {
                     patch_crc(&mut bytes, patch.field, crc);
                     out.fill_headers(fill.at, &bytes, &fill.state);

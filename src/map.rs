@@ -233,6 +233,20 @@ pub struct MemberMap {
     /// 7z: the signature header read and the lengths of the volumes opened, when the signature header was read.
     /// None for other formats.
     pub seven_zip: Option<SevenZipLayout>,
+    /// ZIP: how the archive is laid over its volumes. None for other formats.
+    pub zip_layout: Option<ZipLayout>,
+}
+
+/// How a ZIP archive lies over its volumes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ZipLayout {
+    /// One file.
+    Single,
+    /// A split (spanned) set, `.z01` ... `.zip`: offsets are each disk's own.
+    Spanned,
+    /// A plain byte split (`.zip.001` ...): offsets are the joined archive's; these are the volumes' lengths.
+    ByteSplit { volume_lens: Vec<u64> },
 }
 
 /// Where a 7z archive's structures lie: its signature (start) header and its volumes' lengths.

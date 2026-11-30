@@ -876,6 +876,7 @@ impl SevenZipWalker {
             members,
             folders,
             seven_zip: self.start.map(|start| super::SevenZipLayout { start, volume_lens: self.lens.clone() }),
+            zip_layout: None,
         })
     }
 
@@ -1078,6 +1079,7 @@ impl SevenZipWalker {
                                 members: Vec::new(),
                                 folders: Vec::new(),
                                 seven_zip: None,
+                                zip_layout: None,
                             }));
                         }
                         self.start_job(0, SIGNATURE_LEN)?;

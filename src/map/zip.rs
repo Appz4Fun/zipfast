@@ -238,6 +238,10 @@ impl ZipWalker {
                             members: std::mem::take(&mut self.members),
                             folders: Vec::new(),
                             seven_zip: None,
+                            zip_layout: Some(match &self.volumes {
+                                Some(lens) => super::ZipLayout::ByteSplit { volume_lens: lens.clone() },
+                                None => super::ZipLayout::Single,
+                            }),
                         }));
                     };
                     let local_at = entry.local_at;
