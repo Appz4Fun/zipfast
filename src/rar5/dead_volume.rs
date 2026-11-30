@@ -1130,7 +1130,8 @@ fn parse_template<'a>(head: &'a [u8], tail: &[u8], plan: &DeadVolumePlan) -> Res
 ///
 /// An [`FrameMode::Exact`] plan is rebuilt with [`super::rebuild_volume_headers`]; when that refuses, or its
 /// result is not the plan's layout, the frame is built [`FrameMode::Virtual`] instead and says why
-/// ([`ModeReason::ExactRefused`]), also when the exact frame does not read back. The part bytes are never seen: the caller vouches for them.
+/// ([`ModeReason::ExactRefused`]), also when the exact frame does not read back. The part bytes are never seen:
+/// the caller vouches for them.
 pub fn frame_dead_volume(
     plan: &DeadVolumePlan,
     member: &MemberInfo,
