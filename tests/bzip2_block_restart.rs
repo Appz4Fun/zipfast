@@ -93,7 +93,7 @@ fn spans(packed: &[u8]) -> Vec<(u64, u64, std::ops::Range<usize>)> {
     let mut at = 0;
     let mut out = Vec::new();
     while find_marker(packed, bit) == Some((MarkerKind::Block, bit)) {
-        let b = decode_block_at(packed, bit, level).unwrap();
+        let b = decode_block_at(packed, bit, level, MAX).unwrap();
         out.push((b.start_bit, b.end_bit, at..at + b.data.len()));
         at += b.data.len();
         bit = b.end_bit;
@@ -157,7 +157,7 @@ fn all_levels_decode_like_the_oracle() {
         // the first RLE stage shortens runs before the block size counts them, so this bounds the count from above
         assert!(whole.blocks <= (input.len() as u64).div_ceil(level as u64 * 100_000 - 19), "level {level}");
         assert!(level > 5 || whole.blocks >= 2, "level {level}");
-        let r = resume(&packed, 0, &ScanOptions::default(), MAX).unwrap();
+        let r = resume(&packed, 0, &ScanOptions::default()).unwrap();
         assert_eq!(r.data, input);
         assert_eq!(r.stream_crc_verified(), Some(true));
     }
@@ -222,7 +222,7 @@ fn restart_after_corruption_in_block_1() {
     for (i, b) in bad[mid..mid + 64].iter_mut().enumerate() {
         *b ^= 0x5a ^ i as u8;
     }
-    assert!(decode_block_at(&bad, b1_start, 1).is_err());
+    assert!(decode_block_at(&bad, b1_start, 1, MAX).is_err());
     for from in [0, b1_start, b1_start + 1, b1_start + 12_345] {
         match next_block(&bad, from, &options).unwrap() {
             Found::Block(b) => {
@@ -234,7 +234,7 @@ fn restart_after_corruption_in_block_1() {
     }
 
     // resume decodes to the end; block 1's stored CRC still reads, so the stream CRC can be checked
-    let r = resume(&bad, 0, &options, MAX).unwrap();
+    let r = resume(&bad, 0, &options).unwrap();
     assert_eq!(r.data, input[b2_out.start..]);
     assert_eq!(r.blocks[0].start_bit, b2_start);
     assert_eq!(r.blocks.len(), sp.len() - 1);
@@ -278,7 +278,7 @@ fn restart_after_the_start_is_cut() {
             }
             other => panic!("{other:?}"),
         }
-        let r = resume(tail, 0, &ScanOptions::default(), MAX).unwrap();
+        let r = resume(tail, 0, &ScanOptions::default()).unwrap();
         assert_eq!(r.data, input[b2_out.start..]);
         assert!(r.end.is_some());
     }
@@ -318,7 +318,7 @@ fn planted_magic_fails_its_crc_and_is_passed_over() {
     let real = bits;
     push_bits(&mut buf, &mut bits, &packed, s, e);
 
-    assert!(matches!(decode_block_at(&buf, fake, 1), Err(Bzip2BlockError::Crc { .. })));
+    assert!(matches!(decode_block_at(&buf, fake, 1, MAX), Err(Bzip2BlockError::Crc { .. })));
     match next_block(&buf, 0, &ScanOptions::default()).unwrap() {
         Found::Block(b) => {
             assert_eq!(b.start_bit, real);
@@ -345,12 +345,16 @@ fn planted_magic_fails_its_crc_and_is_passed_over() {
     }
     for &p in &planted {
         assert_eq!(find_marker(&buf, p), Some((MarkerKind::Block, p)));
-        assert!(decode_block_at(&buf, p, 9).is_err());
+        assert!(decode_block_at(&buf, p, 9, MAX).is_err());
     }
     let err = next_block(&buf, 0, &ScanOptions::default()).unwrap_err();
     assert!(matches!(err, Bzip2BlockError::NotFound | Bzip2BlockError::Truncated), "{err:?}");
-    let err = next_block(&buf, 0, &ScanOptions { max_candidates: 5, ..Default::default() }).unwrap_err();
-    assert_eq!(err, Bzip2BlockError::TooManyCandidates { tried: 6 });
+    // the cap says where the scan stopped, so a new scan goes on past the planted candidates
+    let few = ScanOptions { max_candidates: 5, ..Default::default() };
+    let err = next_block(&buf, 0, &few).unwrap_err();
+    assert_eq!(err, Bzip2BlockError::TooManyCandidates { tried: 6, next_bit: planted[5] + 1 });
+    let err = next_block(&buf, planted[5] + 1, &few).unwrap_err();
+    assert_eq!(err, Bzip2BlockError::TooManyCandidates { tried: 6, next_bit: planted[11] + 1 });
 }
 
 #[test]
@@ -361,13 +365,13 @@ fn randomised_blocks_are_refused_and_level_bounds_the_block() {
     // the randomised bit follows the 48-bit magic and 32-bit CRC
     let bit = FIRST_BLOCK_BIT + 80;
     bad[(bit / 8) as usize] |= 0x80 >> (bit % 8);
-    assert_eq!(decode_block_at(&bad, FIRST_BLOCK_BIT, 9), Err(Bzip2BlockError::Randomised));
+    assert_eq!(decode_block_at(&bad, FIRST_BLOCK_BIT, 9, MAX), Err(Bzip2BlockError::Randomised));
     // a 250 KB block passes the 100 KB a level-1 header allows
-    assert!(matches!(decode_block_at(&packed, FIRST_BLOCK_BIT, 1), Err(Bzip2BlockError::Corrupt(_))));
-    assert_eq!(decode_block_at(&packed, FIRST_BLOCK_BIT, 0), Err(Bzip2BlockError::Level));
-    assert_eq!(decode_block_at(&packed, FIRST_BLOCK_BIT, 10), Err(Bzip2BlockError::Level));
-    assert_eq!(decode_block_at(&packed, 0, 9), Err(Bzip2BlockError::NotMagic));
-    assert!(decode_block_at(&packed, FIRST_BLOCK_BIT, 2).is_ok_and(|b| b.data == input[..]));
+    assert!(matches!(decode_block_at(&packed, FIRST_BLOCK_BIT, 1, MAX), Err(Bzip2BlockError::Corrupt(_))));
+    assert_eq!(decode_block_at(&packed, FIRST_BLOCK_BIT, 0, MAX), Err(Bzip2BlockError::Level));
+    assert_eq!(decode_block_at(&packed, FIRST_BLOCK_BIT, 10, MAX), Err(Bzip2BlockError::Level));
+    assert_eq!(decode_block_at(&packed, 0, 9, MAX), Err(Bzip2BlockError::NotMagic));
+    assert!(decode_block_at(&packed, FIRST_BLOCK_BIT, 2, MAX).is_ok_and(|b| b.data == input[..]));
     // the output limit
     assert_eq!(decode_stream(&packed, 1000), Err(Bzip2BlockError::OutputLimit { limit: 1000 }));
     assert_eq!(stream_level(b"BZh0"), Err(Bzip2BlockError::Level));
@@ -382,7 +386,7 @@ fn truncation_at_every_byte_is_an_error() {
     for cut in 0..packed.len() {
         let part = &packed[..cut];
         assert!(decode_stream(part, MAX).is_err(), "cut {cut}");
-        if let Ok(r) = resume(part, 0, &ScanOptions::default(), MAX) {
+        if let Ok(r) = resume(part, 0, &ScanOptions::default()) {
             assert!(r.end.is_none() && r.stopped.is_some(), "cut {cut}");
         }
     }
@@ -392,7 +396,7 @@ fn truncation_at_every_byte_is_an_error() {
     for cut in (0..packed.len()).step_by(997) {
         let part = &packed[..cut];
         assert!(decode_stream(part, MAX).is_err(), "cut {cut}");
-        let _ = resume(part, 0, &ScanOptions::default(), MAX);
+        let _ = resume(part, 0, &ScanOptions::default());
         let _ = zipfast::codec::bzip2_resume(part, 0, MAX);
     }
 }
@@ -427,7 +431,7 @@ fn random_mutations_never_panic() {
         if let Ok(d) = decode_stream(&bad, MAX) {
             assert_eq!(d.data, input, "round {round}");
         }
-        if let Ok(r) = resume(&bad, rng.below(bad.len() as u64 * 8), &ScanOptions::default(), MAX) {
+        if let Ok(r) = resume(&bad, rng.below(bad.len() as u64 * 8), &ScanOptions::default()) {
             for b in &r.blocks {
                 assert_eq!(b.output_len, r.data[b.output_offset as usize..][..b.output_len as usize].len() as u64);
             }
@@ -487,4 +491,317 @@ fn codec_hook_reads_concatenated_streams_and_restarts() {
     let streams = zipfast::codec::bzip2_resume(&both, 0, a.len() as u64 + 1000).unwrap();
     assert_eq!(streams.len(), 2);
     assert_eq!(streams[1].stopped, Some(Bzip2BlockError::OutputLimit { limit: 1000 }));
+}
+
+/// The first block of the `bzip2` crate's level-9 stream of 46,600,000 zero bytes: 32 bytes that expand to
+/// 45,899,235. Captured once so the test doesn't compress 46 MB in a debug build.
+const ZERO_BLOCK: [u8; 32] = [
+    0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0x0e, 0x09, 0xe2, 0xdf, 0x01, 0x5f, 0x8e, 0x40, 0x00, 0xc0, 0x00, 0x00, 0x08,
+    0x20, 0x00, 0x30, 0x80, 0x4d, 0x46, 0x42, 0xa0, 0x25, 0xa9, 0x0a, 0x80, 0x97,
+];
+
+#[test]
+fn a_flood_of_expanding_false_candidates_stops_quickly() {
+    // the block is genuine
+    let mut stream = b"BZh9".to_vec();
+    stream.extend_from_slice(&ZERO_BLOCK);
+    assert_eq!(decode_block_at(&stream, FIRST_BLOCK_BIT, 9, MAX).unwrap().data.len(), 45_899_235);
+    // 1025 copies with a stored CRC bit flipped: each would expand to 46 MB and then fail its CRC
+    let mut bad = ZERO_BLOCK;
+    bad[6] ^= 1;
+    let buf: Vec<u8> = bad.iter().copied().cycle().take(32 * 1025).collect();
+    assert_eq!(buf.len(), 32_800);
+
+    let t = std::time::Instant::now();
+    assert_eq!(zipfast::codec::bzip2_resume(&buf, 0, 1000), Err(Bzip2BlockError::OutputLimit { limit: 1000 }));
+    let small = ScanOptions { max_output: 1000, ..Default::default() };
+    assert_eq!(next_block(&buf, 0, &small), Err(Bzip2BlockError::OutputLimit { limit: 1000 }));
+    assert_eq!(resume(&buf, 0, &small), Err(Bzip2BlockError::OutputLimit { limit: 1000 }));
+    // no output limit: the work budget stops it, at a candidate's start
+    let budget = ScanOptions { max_work: 3_000_000, ..Default::default() };
+    let err = next_block(&buf, 0, &budget).unwrap_err();
+    let Bzip2BlockError::WorkLimit { next_bit } = err else { panic!("{err:?}") };
+    assert_eq!(next_bit % 256, 0);
+    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+
+    // the default budget too, in bounded time
+    let err = next_block(&buf, 0, &ScanOptions::default()).unwrap_err();
+    assert!(matches!(err, Bzip2BlockError::WorkLimit { next_bit } if next_bit > 0 && next_bit % 256 == 0), "{err:?}");
+}
+
+#[test]
+fn a_cut_second_stream_is_reported_not_dropped() {
+    let a = mixed(20_000, 12);
+    let b = mixed(6_000, 13);
+    let pa = compress(&a, 1);
+    let pb = compress(&b, 1);
+    for cut in 0..=pb.len() {
+        let mut both = pa.clone();
+        both.extend_from_slice(&pb[..cut]);
+        let streams = zipfast::codec::bzip2_resume(&both, 0, MAX).unwrap();
+        assert_eq!(streams[0].data, a);
+        assert_eq!(streams[0].stream_crc_verified(), Some(true));
+        if cut == 0 {
+            assert_eq!(streams.len(), 1);
+            continue;
+        }
+        assert_eq!(streams.len(), 2, "cut {cut}");
+        let s = &streams[1];
+        if cut == pb.len() {
+            assert_eq!(s.data, b);
+            assert_eq!(s.stream_crc_verified(), Some(true));
+            continue;
+        }
+        let stopped = s.stopped.unwrap_or_else(|| panic!("cut {cut}: {s:?}"));
+        assert!(s.end.is_none(), "cut {cut}");
+        if s.blocks.is_empty() {
+            assert_eq!(s.next_bit, pa.len() as u64 * 8, "cut {cut}: {stopped:?}");
+        }
+    }
+    // bytes after the end that are no stream header end the output quietly
+    let mut tail = pa.clone();
+    tail.extend_from_slice(b"BZx garbage");
+    assert_eq!(zipfast::codec::bzip2_resume(&tail, 0, MAX).unwrap().len(), 1);
+}
+
+#[test]
+fn the_scan_takes_a_higher_level_from_a_header_it_crosses() {
+    let a = mixed(300_000, 14);
+    let mut rng = Rng(15);
+    // little to shorten, so the level-9 block holds far more than a level-1 one may
+    let b: Vec<u8> = (0..400_000).map(|_| (rng.next() % 16) as u8 + b'a').collect();
+    let pa = compress(&a, 1);
+    let pb = compress(&b, 9);
+    let sp = spans(&pa);
+    let last = sp.last().unwrap();
+    // the BZh1 stream's tail (its last block and end marker) lost in a hole
+    let mut buf = pa.clone();
+    let hole = (last.0 / 8 + 2) as usize;
+    for byte in &mut buf[hole..] {
+        *byte = rng.next() as u8;
+    }
+    buf.extend_from_slice(&pb);
+    let from = hole as u64 * 8;
+    let start = pa.len() as u64 * 8 + FIRST_BLOCK_BIT;
+
+    let r = resume(&buf, from, &ScanOptions { level: 1, ..Default::default() }).unwrap();
+    assert_eq!(r.blocks[0].start_bit, start);
+    assert_eq!(r.data, b);
+    let streams = zipfast::codec::bzip2_resume(&buf, from, MAX).unwrap();
+    assert_eq!(streams[0].blocks[0].start_bit, start);
+    assert_eq!(streams[0].data, b);
+}
+
+/// A bit writer for hand-built blocks.
+#[derive(Default)]
+struct W {
+    buf: Vec<u8>,
+    bits: u64,
+}
+
+impl W {
+    fn put(&mut self, value: u64, n: u32) {
+        for i in (0..n).rev() {
+            push_bits(&mut self.buf, &mut self.bits, &[((value >> i & 1) as u8) << 7], 0, 1);
+        }
+    }
+
+    /// The block's magic, CRC, randomised bit (0), origin and byte-usage bitmap.
+    fn header(&mut self, crc: u32, orig: u32, used: &[u8]) {
+        self.put(BLOCK_MAGIC, 48);
+        self.put(u64::from(crc), 32);
+        self.put(0, 1);
+        self.put(u64::from(orig), 24);
+        let mut ranges = 0u64;
+        for &b in used {
+            ranges |= 0x8000 >> (b / 16);
+        }
+        self.put(ranges, 16);
+        for r in 0..16u8 {
+            if ranges & (0x8000 >> r) != 0 {
+                let mut bits = 0u64;
+                for &b in used.iter().filter(|&&b| b / 16 == r) {
+                    bits |= 0x8000 >> (b % 16);
+                }
+                self.put(bits, 16);
+            }
+        }
+    }
+
+    /// The table count, selector count and the selectors as unary MTF indexes.
+    fn selectors(&mut self, groups: u64, unary: &[u32]) {
+        self.put(groups, 3);
+        self.put(unary.len() as u64, 15);
+        for &j in unary {
+            for _ in 0..j {
+                self.put(1, 1);
+            }
+            self.put(0, 1);
+        }
+    }
+
+    /// One table's code lengths, delta-coded from the first.
+    fn table(&mut self, lens: &[u32]) {
+        let mut cur = lens[0];
+        self.put(u64::from(cur), 5);
+        for &l in lens {
+            while cur < l {
+                self.put(0b10, 2);
+                cur += 1;
+            }
+            while cur > l {
+                self.put(0b11, 2);
+                cur -= 1;
+            }
+            self.put(0, 1);
+        }
+    }
+
+    /// Symbols, in the canonical code `lens` gives.
+    fn symbols(&mut self, lens: &[u32], syms: &[u16]) {
+        for &s in syms {
+            let (mut code, mut at) = (0u64, 0u32);
+            'found: for len in 1..=20 {
+                for (sym, &l) in lens.iter().enumerate() {
+                    if l == len {
+                        if sym == usize::from(s) {
+                            at = len;
+                            break 'found;
+                        }
+                        code += 1;
+                    }
+                }
+                code <<= 1;
+            }
+            self.put(code, at);
+        }
+    }
+
+    fn done(mut self) -> Vec<u8> {
+        self.put(0, 64);
+        self.buf
+    }
+}
+
+/// A block over bytes `a` and `b`: two identical tables of four 2-bit codes (RUNA, RUNB, MTF index 1, end of block),
+/// one selector per 50 symbols.
+fn two_byte_block(crc: u32, orig: u32, syms: &[u16]) -> Vec<u8> {
+    let lens = [2, 2, 2, 2];
+    let mut w = W::default();
+    w.header(crc, orig, b"ab");
+    w.selectors(2, &vec![0; syms.len().div_ceil(50).max(1)]);
+    w.table(&lens);
+    w.table(&lens);
+    w.symbols(&lens, syms);
+    w.done()
+}
+
+/// The RUNA (0) / RUNB (1) digits of a run of `n`.
+fn run_symbols(mut n: u32) -> Vec<u16> {
+    let mut out = Vec::new();
+    while n > 0 {
+        if n % 2 == 1 {
+            out.push(0);
+            n = (n - 1) / 2;
+        } else {
+            out.push(1);
+            n = (n - 2) / 2;
+        }
+    }
+    out
+}
+
+#[test]
+fn hand_built_blocks_hit_each_rejection() {
+    let corrupt = |block: &[u8], level: u8| match decode_block_at(block, 0, level, MAX) {
+        Err(Bzip2BlockError::Corrupt(what)) => what,
+        other => panic!("{other:?}"),
+    };
+
+    // the builder makes blocks that decode: "b", a run of one more "b", then "a"
+    let syms = [2, 0, 2, 3];
+    let Err(Bzip2BlockError::Crc { computed, .. }) = decode_block_at(&two_byte_block(0, 0, &syms), 0, 9, MAX) else {
+        panic!()
+    };
+    let ok = decode_block_at(&two_byte_block(computed, 0, &syms), 0, 9, MAX).unwrap();
+    assert_eq!(ok.data.len(), 3);
+
+    // no byte values in use
+    let mut w = W::default();
+    w.header(0, 0, b"");
+    assert_eq!(corrupt(&w.done(), 9), "no byte values in use");
+
+    // table counts outside 2..=6
+    for groups in [0, 1, 7] {
+        let mut w = W::default();
+        w.header(0, 0, b"ab");
+        w.selectors(groups, &[0]);
+        assert_eq!(corrupt(&w.done(), 9), "Huffman table count outside 2..=6");
+    }
+
+    // no selectors; a selector that reaches the table count
+    let mut w = W::default();
+    w.header(0, 0, b"ab");
+    w.selectors(2, &[]);
+    assert_eq!(corrupt(&w.done(), 9), "no selectors");
+    let mut w = W::default();
+    w.header(0, 0, b"ab");
+    w.selectors(2, &[0, 2]);
+    assert_eq!(corrupt(&w.done(), 9), "selector past the table count");
+
+    // code lengths: past 20, at 0, and too many delta steps
+    for (start, deltas) in [(20u64, vec![0b10u64]), (1, vec![0b11]), (0, vec![])] {
+        let mut w = W::default();
+        w.header(0, 0, b"ab");
+        w.selectors(2, &[0]);
+        w.put(start, 5);
+        for d in deltas {
+            w.put(d, 2);
+        }
+        w.put(0, 1);
+        assert_eq!(corrupt(&w.done(), 9), "Huffman code length outside 1..=20");
+    }
+    let mut w = W::default();
+    w.header(0, 0, b"ab");
+    w.selectors(2, &[0]);
+    w.put(5, 5);
+    for _ in 0..33 {
+        w.put(0b10, 2);
+        w.put(0b11, 2);
+    }
+    assert_eq!(corrupt(&w.done(), 9), "Huffman code length deltas");
+
+    // oversubscribed lengths (three 1-bit codes)
+    let mut w = W::default();
+    w.header(0, 0, b"a");
+    w.selectors(2, &[0]);
+    w.table(&[1, 1, 1]);
+    assert_eq!(corrupt(&w.done(), 9), "Huffman code lengths oversubscribed");
+
+    // an incomplete table (three 2-bit codes) and the code it leaves out
+    let lens = [2, 2, 2];
+    let mut w = W::default();
+    w.header(0, 0, b"a");
+    w.selectors(2, &[0]);
+    w.table(&lens);
+    w.table(&lens);
+    w.put(0b11, 2);
+    assert_eq!(corrupt(&w.done(), 9), "invalid Huffman code");
+
+    // the origin at the block's length
+    assert_eq!(corrupt(&two_byte_block(0, 1, &[2, 3]), 9), "BWT origin outside the block");
+    // a run past the block size (level 1: 100,000), and a block that grows past it
+    assert_eq!(corrupt(&two_byte_block(0, 0, &[1; 17]), 1), "run passes the block size");
+    let mut syms = run_symbols(100_000);
+    syms.extend([2, 2, 3]);
+    assert_eq!(corrupt(&two_byte_block(0, 0, &syms), 1), "block passes its size");
+    // symbols past the last selector's 50
+    let mut w = W::default();
+    let lens = [2, 2, 2, 2];
+    w.header(0, 0, b"ab");
+    w.selectors(2, &[0]);
+    w.table(&lens);
+    w.table(&lens);
+    w.symbols(&lens, &[2; 51]);
+    assert_eq!(corrupt(&w.done(), 9), "data runs past the selectors");
 }

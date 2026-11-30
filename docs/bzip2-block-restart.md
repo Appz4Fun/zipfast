@@ -16,7 +16,7 @@ match next_block(&packed, from_bit, &ScanOptions::default())? {
 }
 
 // Or the whole rest of the stream, from the first intact block on.
-let r = resume(&packed, from_bit, &ScanOptions::default(), max_output)?;
+let r = resume(&packed, from_bit, &ScanOptions { max_output, ..ScanOptions::default() })?;
 // r.data, r.blocks (each with its bits and its output offset), r.crc, r.end, r.stopped, r.next_bit
 ```
 
@@ -32,18 +32,29 @@ These come from public descriptions of the format.
 - The block CRC is CRC-32 with polynomial `0x04C11DB7`, fed MSB first (CRC-32/BZIP2), over the block's final output.
   The stream CRC folds the block CRCs in order: `combined = combined.rotate_left(1) ^ block_crc`.
 
+## The inverse BWT
+
+The block's symbols give the BWT's last column. The original order comes back through the last-to-first mapping
+described by Burrows and Wheeler ("A Block-sorting Lossless Data Compression Algorithm", DEC SRC Research Report 124,
+1994), and in the Wikipedia article on the Burrows-Wheeler transform: the k-th occurrence of a byte in the last
+column is the k-th occurrence of that byte in the sorted first column. One pass over the byte counts gives where each
+byte's run starts in the first column. A second pass stores in `links[i]` both the last column's byte (low 8 bits)
+and the row that follows row `i` (high 24 bits). Walking `links` from the row after the origin then yields the
+block's bytes in order.
+
 ## The API
 
 | item | what it does |
 | --- | --- |
 | `find_marker(data, from_bit) -> Option<(MarkerKind, u64)>` | first block or end magic at or after a bit, at any bit offset |
-| `decode_block_at(data, bit, level) -> Result<Block, _>` | decodes the block whose magic starts at `bit`, with fresh state, and checks its CRC |
+| `decode_block_at(data, bit, level, max_output) -> Result<Block, _>` | decodes the block whose magic starts at `bit`, with fresh state, and checks its CRC |
 | `next_block(data, from_bit, &ScanOptions) -> Result<Found, _>` | scans and decodes, passing over false candidates |
 | `read_end_at(data, bit) -> Result<StreamEnd, _>` | reads an end marker |
 | `peek_block_crc(data, bit) -> Result<u32, _>` | a block's stored CRC, read without decoding the block |
 | `StreamCrc` (`new`, `push`, `value`, `blocks`, `matches`) | folds block CRCs into the stream CRC |
-| `resume(data, from_bit, &ScanOptions, max_output) -> Result<Resumed, _>` | first intact block, then each following block in turn, to the end marker |
+| `resume(data, from_bit, &ScanOptions) -> Result<Resumed, _>` | first intact block, then each following block in turn, to the end marker |
 | `decode_stream(data, max_output) -> Result<DecodedStream, _>` | a whole stream, strictly (each block where the last ended, stream CRC checked) |
+| `ScanOptions { level, max_candidates, max_work, max_output }` | the scan's level and its bounds (see below) |
 | `stream_level`, `max_block_len`, `crc` | header level, block bound, CRC-32/BZIP2 |
 | `zipfast::codec::bzip2_resume(packed, from_bit, max_output)` | the 7z hook (below) |
 
@@ -62,9 +73,34 @@ These come from public descriptions of the format.
 A magic found by the scan is accepted only if the whole block behind it decodes and its output matches the stored
 CRC. A candidate that fails either check is a false positive, and the scan moves on one bit. Every call looks only
 forward, so a caller that rescans from a returned bit plus one always makes progress.
-`ScanOptions::max_candidates` (default 1024) caps how many false candidates one call rejects. Real damage almost
-never produces any; the cap bounds what crafted data can cost. When the scan finds nothing, the error is `Truncated`
-if the last candidate ran off the end of the data (more data may complete it), otherwise `NotFound`.
+Three bounds keep one call cheap. Real damage almost never yields a false candidate; the bounds limit what crafted
+data can cost.
+
+- **`max_output`** (default unlimited; `resume` and the 7z hook count everything they decode against it). A candidate
+  whose output would pass the room left fails with `OutputLimit` as soon as it does, before the rest is expanded or
+  allocated. The scan stops there; it can't tell whether that candidate is real.
+- **`max_work`** (default `DEFAULT_MAX_WORK`, four times `MAX_BLOCK_WORK`). Work is one unit per BWT entry and one
+  per output byte. A block's output is at most 259 bytes for every 5 entries, so one block costs at most
+  `MAX_BLOCK_WORK`, about 47.5 million units. Work spent on rejected candidates is charged across the whole call, and
+  the 7z hook carries one budget across streams. A candidate decodes only as far as the budget left allows. Running
+  out gives `WorkLimit { next_bit }`, the bit of the candidate being decoded. A new scan from there with a fresh
+  budget of at least `MAX_BLOCK_WORK` decides that candidate; one from `next_bit + 1` skips it. An accepted block
+  isn't charged, since `max_output` bounds it.
+- **`max_candidates`** (default 1024). Passing it gives `TooManyCandidates { tried, next_bit }`, with `next_bit` just
+  past the last candidate rejected. A new scan from there goes on where this one stopped, so a run of planted
+  candidates can't hide what follows.
+
+  Without these bounds, 1,025 copies of a 32-byte block that expands to 46 MB, each with one stored-CRC bit flipped
+  (32,800 bytes in all), took 40 s and 3 GB. Now it stops in 180 ms with the default budget, and in 2 ms with a
+  1,000-byte output limit; the tests keep that construction.
+
+When the scan finds nothing, the error is `Truncated` if the last candidate ran off the end of the data (more data may
+complete it), otherwise `NotFound`.
+
+**Levels across streams.** The level bounds a block's size. A scan that crosses a byte-aligned `BZh1`-`BZh9` header
+with a higher level (a later stream, after a hole that swallowed the end of the earlier one) uses that level from
+there on, so a level-9 block after a level-1 stream isn't rejected. A header never lowers the level. Blocks found
+after the first one, in the same stream, use the level the first was found with.
 
 ## Randomised blocks: refused
 
@@ -78,7 +114,9 @@ Supporting it would need the derandomisation table, which isn't worth adding wit
   `level * 100_000` bytes before the last RLE stage. That cap is also the only up-front allocation (4 bytes per byte,
   for the BWT). A block that would pass it is `Corrupt`.
 - **Output growth.** The last RLE stage can grow the output to 259 bytes for every 5, so the output grows as it is
-  produced. `max_output` caps `resume`, `decode_stream` and the 7z hook.
+  produced. It never allocates past the room `max_output` leaves; `decode_block_at` and `decode_stream` take
+  `max_output` too.
+- **Scan work.** It is bounded by `max_work` and `max_candidates` (above).
 - **Field checks.** Table count must be 2..=6 and code lengths 1..=20; at most 64 delta steps are allowed per length.
   At least one byte value must be in use. A selector must be below the table count. The BWT origin must be below the
   block length. Oversubscribed code lengths, and codes that match no symbol, are `Corrupt`.
@@ -96,6 +134,9 @@ Supporting it would need the derandomisation table, which isn't worth adding wit
   stream's header when the header is intact, and level 9 otherwise. Like 7-Zip's decoder, it goes on into
   concatenated streams. A later stream whose first block is damaged restarts at its next intact block. It returns
   one `Resumed` per stream, with bits relative to `packed`.
+  - **When a later stream yields nothing.** Its header is cut short, or no block is found after it, or a bound is
+    reached. It still gets a last `Resumed`, with no blocks: `stopped` says why and `next_bit` points at its header.
+  - **Data after the end.** The only quiet stop is bytes after an end marker that don't start `BZh1`-`BZh9`.
 - **Not wired in yet:**
   - **ZIP method 12.** The member's packed bytes are a plain BZip2 stream, so `resume` applies to them as they are.
     What's missing is a seam in the ZIP reader that hands a damaged member's packed bytes to the restart path.

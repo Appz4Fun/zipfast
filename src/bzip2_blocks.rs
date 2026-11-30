@@ -43,6 +43,11 @@ pub const END_MAGIC: u64 = 0x1772_4538_5090;
 pub const FIRST_BLOCK_BIT: u64 = 32;
 /// The default for [`ScanOptions::max_candidates`].
 pub const DEFAULT_MAX_CANDIDATES: u32 = 1024;
+/// The most work one block can take, in [`ScanOptions::max_work`] units: one per BWT entry (at most 900,000) plus one
+/// per output byte (the final RLE stage turns every 5 entries into at most 259 bytes).
+pub const MAX_BLOCK_WORK: u64 = 900_000 + 900_000 / 5 * 259 + 259;
+/// The default for [`ScanOptions::max_work`]: four of the largest blocks.
+pub const DEFAULT_MAX_WORK: u64 = 4 * MAX_BLOCK_WORK;
 
 const MAGIC_MASK: u64 = (1 << 48) - 1;
 const GROUP_SIZE: usize = 50;
@@ -70,9 +75,14 @@ pub enum Bzip2BlockError {
     Crc { stored: u32, computed: u32 },
     /// The scan reached the end of the data without an intact block or an end marker.
     NotFound,
-    /// The scan rejected more candidates than [`ScanOptions::max_candidates`] allows.
-    TooManyCandidates { tried: u32 },
-    /// The output would pass the caller's limit.
+    /// The scan rejected more candidates than [`ScanOptions::max_candidates`] allows. `next_bit` is just past the
+    /// last one rejected: a new scan from there goes on where this one stopped.
+    TooManyCandidates { tried: u32, next_bit: u64 },
+    /// The work spent on rejected candidates reached [`ScanOptions::max_work`] while the candidate at `next_bit` was
+    /// being decoded. A new scan from `next_bit` with a fresh budget of at least [`MAX_BLOCK_WORK`] decides that
+    /// candidate; one from `next_bit + 1` skips it.
+    WorkLimit { next_bit: u64 },
+    /// The output would pass the room the caller left (`limit` bytes).
     OutputLimit { limit: u64 },
     /// Memory for the block could not be had.
     Allocation,
@@ -90,7 +100,10 @@ impl fmt::Display for Bzip2BlockError {
                 write!(f, "BZip2 block CRC mismatch: stored {stored:08x}, computed {computed:08x}")
             }
             Self::NotFound => f.write_str("no intact BZip2 block found"),
-            Self::TooManyCandidates { tried } => write!(f, "gave up after {tried} false BZip2 block candidates"),
+            Self::TooManyCandidates { tried, next_bit } => {
+                write!(f, "gave up after {tried} false BZip2 block candidates, at bit {next_bit}")
+            }
+            Self::WorkLimit { next_bit } => write!(f, "BZip2 scan work budget spent, at bit {next_bit}"),
             Self::OutputLimit { limit } => write!(f, "BZip2 output passes the {limit}-byte limit"),
             Self::Allocation => f.write_str("BZip2 block allocation failed"),
         }
@@ -179,17 +192,27 @@ impl StreamCrc {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScanOptions {
     /// The stream's level (1..=9): blocks may hold at most `level * 100_000` bytes before the final RLE stage. Use 9
-    /// when the stream header is lost.
+    /// when the stream header is lost. A scan that crosses a byte-aligned `BZh1`-`BZh9` header with a higher level
+    /// (a later stream's) uses that level from there on; it never lowers it.
     pub level: u8,
     /// How many false candidates (magics whose block does not decode or fails its CRC) the scan rejects before giving
     /// up with [`Bzip2BlockError::TooManyCandidates`]. Real damage almost never yields one; this bounds the work
     /// crafted data can cause.
     pub max_candidates: u32,
+    /// How much work (one unit per BWT entry and per output byte, see [`MAX_BLOCK_WORK`]) the candidates a scan
+    /// rejects may cost in all, before it gives up with [`Bzip2BlockError::WorkLimit`]. A block that is accepted is
+    /// not charged (its cost is bounded by its output, which `max_output` bounds). [`crate::codec::bzip2_resume`]
+    /// carries one budget across streams.
+    pub max_work: u64,
+    /// The most output one call produces: [`next_block`]'s block, or everything [`resume`] decodes. A candidate whose
+    /// output would pass it stops the call with [`Bzip2BlockError::OutputLimit`] as soon as it does, before the rest
+    /// is expanded or allocated.
+    pub max_output: u64,
 }
 
 impl Default for ScanOptions {
     fn default() -> Self {
-        Self { level: 9, max_candidates: DEFAULT_MAX_CANDIDATES }
+        Self { level: 9, max_candidates: DEFAULT_MAX_CANDIDATES, max_work: DEFAULT_MAX_WORK, max_output: u64::MAX }
     }
 }
 
@@ -256,27 +279,54 @@ pub fn find_marker(data: &[u8], from_bit: u64) -> Option<(MarkerKind, u64)> {
 }
 
 /// Scans from `from_bit` for the next intact block or end marker. Candidate blocks that do not decode, or fail their
-/// CRC, are passed over; see [`ScanOptions`] for the bound on how many.
+/// CRC, are passed over; see [`ScanOptions`] for the bounds on how many and how much work they may cost.
 ///
 /// When nothing is found, the error is [`Bzip2BlockError::Truncated`] if the last candidate ran off the end of
-/// `data` (so more data may complete it), else [`Bzip2BlockError::NotFound`].
+/// `data` (so more data may complete it), else [`Bzip2BlockError::NotFound`]. Every error that stops a scan early
+/// ([`Bzip2BlockError::TooManyCandidates`], [`Bzip2BlockError::WorkLimit`]) says where to go on from.
 pub fn next_block(data: &[u8], from_bit: u64, options: &ScanOptions) -> Result<Found, Bzip2BlockError> {
-    max_block_len(options.level)?;
+    let mut work = options.max_work;
+    scan(data, from_bit, options, options.max_output, &mut work).map(|(found, _)| found)
+}
+
+/// [`next_block`], spending from `work`, with `room` bytes of output; also gives the level the found block was
+/// decoded with.
+fn scan(
+    data: &[u8],
+    from_bit: u64,
+    options: &ScanOptions,
+    room: u64,
+    work: &mut u64,
+) -> Result<(Found, u8), Bzip2BlockError> {
+    let mut level = options.level;
+    max_block_len(level)?;
     let mut at = from_bit;
     let mut tried = 0u32;
     let mut truncated = false;
+    // headers are looked for from the one whose first block could be at `from_bit`
+    let mut header = usize::try_from(from_bit.saturating_sub(FIRST_BLOCK_BIT) / 8).unwrap_or(usize::MAX);
     while let Some((kind, bit)) = find_marker(data, at) {
+        while header < data.len() && header as u64 * 8 + FIRST_BLOCK_BIT <= bit {
+            if let Ok(l) = stream_level(&data[header..]) {
+                level = level.max(l);
+            }
+            header += 1;
+        }
+        let mut used = 0;
         let result = match kind {
-            MarkerKind::Block => decode_block_at(data, bit, options.level).map(Found::Block),
+            MarkerKind::Block => decode_block(data, bit, level, room, *work, &mut used).map(Found::Block),
             MarkerKind::End => read_end_at(data, bit).map(Found::End),
         };
         match result {
-            Ok(found) => return Ok(found),
+            Ok(found) => return Ok((found, level)),
+            Err(e @ (Bzip2BlockError::OutputLimit { .. } | Bzip2BlockError::WorkLimit { .. })) => return Err(e),
+            Err(Bzip2BlockError::Allocation) => return Err(Bzip2BlockError::Allocation),
             Err(e) => {
+                *work = work.saturating_sub(used);
                 truncated = e == Bzip2BlockError::Truncated;
                 tried += 1;
                 if tried > options.max_candidates {
-                    return Err(Bzip2BlockError::TooManyCandidates { tried });
+                    return Err(Bzip2BlockError::TooManyCandidates { tried, next_bit: bit + 1 });
                 }
             }
         }
@@ -313,8 +363,22 @@ pub fn peek_block_crc(data: &[u8], bit: u64) -> Result<u32, Bzip2BlockError> {
 /// Decodes the block whose magic starts at `bit`, with fresh state, and checks its output against its stored CRC.
 /// `level` (1..=9) bounds the block: at most `level * 100_000` bytes before the final RLE stage, which is also the
 /// most this allocates for the BWT. The output can be larger (the final RLE stage expands up to 259 bytes for every
-/// 5), and grows as it is produced.
-pub fn decode_block_at(data: &[u8], bit: u64, level: u8) -> Result<Block, Bzip2BlockError> {
+/// 5); it grows as it is produced, and a block whose output would pass `max_output` fails with
+/// [`Bzip2BlockError::OutputLimit`] as soon as it does.
+pub fn decode_block_at(data: &[u8], bit: u64, level: u8, max_output: u64) -> Result<Block, Bzip2BlockError> {
+    decode_block(data, bit, level, max_output, u64::MAX, &mut 0)
+}
+
+/// [`decode_block_at`], failing with [`Bzip2BlockError::WorkLimit`] once its BWT entries plus output bytes pass
+/// `max_work`; `used` gets the work spent, whatever the outcome.
+fn decode_block(
+    data: &[u8],
+    bit: u64,
+    level: u8,
+    max_output: u64,
+    max_work: u64,
+    used: &mut u64,
+) -> Result<Block, Bzip2BlockError> {
     let max_len = max_block_len(level)?;
     let mut r = Bits::at(data, bit)?;
     let magic = r.magic();
@@ -331,24 +395,24 @@ pub fn decode_block_at(data: &[u8], bit: u64, level: u8) -> Result<Block, Bzip2B
 
     // the byte values in use, as 16 ranges of 16
     let mut seq = [0u8; 256];
-    let mut used = 0usize;
+    let mut in_use = 0usize;
     let ranges = r.read(16);
     for i in 0..16 {
         if ranges & (0x8000 >> i) != 0 {
             let bits = r.read(16);
             for j in 0..16 {
                 if bits & (0x8000 >> j) != 0 {
-                    seq[used] = (i * 16 + j) as u8;
-                    used += 1;
+                    seq[in_use] = (i * 16 + j) as u8;
+                    in_use += 1;
                 }
             }
         }
     }
     r.check()?;
-    if used == 0 {
+    if in_use == 0 {
         return Err(Bzip2BlockError::Corrupt("no byte values in use"));
     }
-    let alpha = used + 2;
+    let alpha = in_use + 2;
 
     let groups = r.read(3) as usize;
     if !(2..=6).contains(&groups) {
@@ -412,68 +476,25 @@ pub fn decode_block_at(data: &[u8], bit: u64, level: u8) -> Result<Block, Bzip2B
     }
 
     // Huffman, run lengths (RUNA/RUNB) and move-to-front, into the BWT's last column
-    let mut tt: Vec<u32> = Vec::new();
-    tt.try_reserve_exact(max_len).map_err(|_| Bzip2BlockError::Allocation)?;
+    let mut links: Vec<u32> = Vec::new();
+    links.try_reserve_exact(max_len).map_err(|_| Bzip2BlockError::Allocation)?;
     let mut counts = [0u32; 256];
-    let mut mtf: [u8; 256] = std::array::from_fn(|i| i as u8);
-    let eob = (alpha - 1) as u16;
-    let mut next_selector = 0usize;
-    let mut left = 0usize;
-    let mut table = &tables[0];
-    let mut run = 0usize;
-    let mut weight = 1usize;
-    loop {
-        if left == 0 {
-            let Some(&s) = selectors.get(next_selector) else {
-                return Err(Bzip2BlockError::Corrupt("data runs past the selectors"));
-            };
-            r.check()?;
-            table = &tables[usize::from(s)];
-            next_selector += 1;
-            left = GROUP_SIZE;
-        }
-        left -= 1;
-        let sym = table.decode(&mut r)?;
-        if sym <= 1 {
-            run += (usize::from(sym) + 1) * weight;
-            weight <<= 1;
-            if run > max_len {
-                return Err(Bzip2BlockError::Corrupt("run passes the block size"));
-            }
-            continue;
-        }
-        if run > 0 {
-            if tt.len() + run > max_len {
-                return Err(Bzip2BlockError::Corrupt("block passes its size"));
-            }
-            let b = seq[usize::from(mtf[0])];
-            counts[usize::from(b)] += run as u32;
-            tt.resize(tt.len() + run, u32::from(b));
-            run = 0;
-            weight = 1;
-        }
-        if sym == eob {
-            break;
-        }
-        let idx = usize::from(sym - 1);
-        let v = mtf[idx];
-        mtf.copy_within(0..idx, 1);
-        mtf[0] = v;
-        if tt.len() >= max_len {
-            return Err(Bzip2BlockError::Corrupt("block passes its size"));
-        }
-        let b = seq[usize::from(v)];
-        counts[usize::from(b)] += 1;
-        tt.push(u32::from(b));
+    let decoded =
+        decode_symbols(&mut r, &tables, &selectors, &seq[..in_use], max_len, max_work, &mut links, &mut counts);
+    *used = links.len() as u64;
+    match decoded {
+        Err(Bzip2BlockError::WorkLimit { .. }) => return Err(Bzip2BlockError::WorkLimit { next_bit: bit }),
+        other => other?,
     }
-    r.check()?;
     let end_bit = r.pos();
-    let n = tt.len();
+    let n = links.len();
     if orig >= n {
         return Err(Bzip2BlockError::Corrupt("BWT origin outside the block"));
     }
 
-    // inverse BWT: tt[i] keeps the last column's byte in its low 8 bits; the high bits link each row to the next
+    // Inverse BWT through the last-to-first mapping (Burrows and Wheeler, 1994): the k-th occurrence of a byte in the
+    // last column is the k-th occurrence of that byte in the sorted first column. links[i] keeps the last column's
+    // byte in its low 8 bits; the high bits get the row that follows row i in the original order.
     let mut start = [0u32; 256];
     let mut sum = 0u32;
     for (s, &c) in start.iter_mut().zip(&counts) {
@@ -481,25 +502,40 @@ pub fn decode_block_at(data: &[u8], bit: u64, level: u8) -> Result<Block, Bzip2B
         sum += c;
     }
     for i in 0..n {
-        let b = (tt[i] & 0xff) as usize;
+        let b = (links[i] & 0xff) as usize;
         let at = start[b] as usize;
-        tt[at] |= (i as u32) << 8;
+        links[at] |= (i as u32) << 8;
         start[b] += 1;
     }
 
-    // walk the rows, undoing the first RLE stage (4 equal bytes, then a count of more)
+    // walk the rows, undoing the first RLE stage (4 equal bytes, then a count of more); the output stops at whichever
+    // of the caller's room and the work left comes first
+    let work_room = max_work.saturating_sub(n as u64);
+    let room = usize::try_from(max_output.min(work_room)).unwrap_or(usize::MAX);
+    let mut over = |len: u64| {
+        *used = (n as u64).saturating_add(len);
+        if max_output <= work_room {
+            Bzip2BlockError::OutputLimit { limit: max_output }
+        } else {
+            Bzip2BlockError::WorkLimit { next_bit: bit }
+        }
+    };
     let mut out = Vec::new();
-    out.try_reserve(n).map_err(|_| Bzip2BlockError::Allocation)?;
-    let mut pos = (tt[orig] >> 8) as usize;
+    out.try_reserve(n.min(room)).map_err(|_| Bzip2BlockError::Allocation)?;
+    let mut pos = (links[orig] >> 8) as usize;
     let mut last = u16::MAX;
     let mut same = 0u32;
     for _ in 0..n {
-        let e = tt[pos];
+        let e = links[pos];
         pos = (e >> 8) as usize;
         let b = e as u8;
         if same == 4 {
-            out.try_reserve(usize::from(b)).map_err(|_| Bzip2BlockError::Allocation)?;
-            out.resize(out.len() + usize::from(b), last as u8);
+            let more = usize::from(b);
+            if more > room - out.len() {
+                return Err(over(out.len() as u64 + more as u64));
+            }
+            out.try_reserve(more).map_err(|_| Bzip2BlockError::Allocation)?;
+            out.resize(out.len() + more, last as u8);
             same = 0;
             continue;
         }
@@ -509,8 +545,12 @@ pub fn decode_block_at(data: &[u8], bit: u64, level: u8) -> Result<Block, Bzip2B
             last = u16::from(b);
             same = 1;
         }
+        if out.len() == room {
+            return Err(over(out.len() as u64 + 1));
+        }
         out.push(b);
     }
+    *used = (n + out.len()) as u64;
 
     let computed = crc(&out);
     if computed != stored {
@@ -547,7 +587,7 @@ pub fn decode_stream(data: &[u8], max_output: u64) -> Result<DecodedStream, Bzip
                 return Ok(DecodedStream { data: out, end, blocks: crc.blocks() });
             }
             MarkerKind::Block => {
-                let block = decode_block_at(data, bit, level)?;
+                let block = decode_block_at(data, bit, level, max_output - out.len() as u64)?;
                 append(&mut out, &block.data, max_output)?;
                 crc.push(block.crc);
                 bit = block.end_bit;
@@ -606,24 +646,27 @@ impl Resumed {
 /// Restarts decoding at the first intact block at or after `from_bit`, then decodes each following block where the
 /// last ended, up to the end marker. A block after the first that does not decode stops decoding (see
 /// [`Resumed::stopped`]); the caller may scan on from [`Resumed::next_bit`]. Errors only when no first block is found
-/// (or the end marker is found before any block). At most `max_output` bytes are produced.
-pub fn resume(data: &[u8], from_bit: u64, options: &ScanOptions, max_output: u64) -> Result<Resumed, Bzip2BlockError> {
+/// (or the end marker is found before any block). At most [`ScanOptions::max_output`] bytes are produced.
+pub fn resume(data: &[u8], from_bit: u64, options: &ScanOptions) -> Result<Resumed, Bzip2BlockError> {
     let header = stream_level(data).is_ok().then_some(0);
-    resume_in(data, from_bit, options, max_output, header)
+    let mut work = options.max_work;
+    resume_in(data, from_bit, options, options.max_output, header, &mut work)
 }
 
-/// [`resume`], for a stream whose header (when known valid) starts at byte `header` of `data`.
+/// [`resume`], for a stream whose header (when known valid) starts at byte `header` of `data`, with `room` bytes of
+/// output and the scan's work spent from `work`.
 pub(crate) fn resume_in(
     data: &[u8],
     from_bit: u64,
     options: &ScanOptions,
-    max_output: u64,
+    room: u64,
     header: Option<u64>,
+    work: &mut u64,
 ) -> Result<Resumed, Bzip2BlockError> {
     let first_bit = header.map(|byte| byte * 8 + FIRST_BLOCK_BIT);
-    let first = match next_block(data, from_bit, options)? {
-        Found::Block(block) => block,
-        Found::End(end) => {
+    let (first, level) = match scan(data, from_bit, options, room, work)? {
+        (Found::Block(block), level) => (block, level),
+        (Found::End(end), _) => {
             return Ok(Resumed {
                 data: Vec::new(),
                 blocks: Vec::new(),
@@ -648,7 +691,7 @@ pub(crate) fn resume_in(
     let mut block = first;
     loop {
         let offset = resumed.data.len() as u64;
-        if let Err(e) = append(&mut resumed.data, &block.data, max_output) {
+        if let Err(e) = append(&mut resumed.data, &block.data, room) {
             resumed.stopped = Some(e);
             return Ok(resumed);
         }
@@ -662,9 +705,11 @@ pub(crate) fn resume_in(
         resumed.crc.push(block.crc);
         resumed.next_bit = block.end_bit;
         let bit = block.end_bit;
+        let left = room - resumed.data.len() as u64;
         let next = marker_at(data, bit).and_then(|kind| match kind {
             MarkerKind::End => read_end_at(data, bit).map(Found::End),
-            MarkerKind::Block => decode_block_at(data, bit, options.level).map(Found::Block),
+            // one block, so its work is bounded by its level and `left`
+            MarkerKind::Block => decode_block_at(data, bit, level, left).map(Found::Block),
         });
         match next {
             Ok(Found::Block(b)) => block = b,
@@ -678,6 +723,82 @@ pub(crate) fn resume_in(
                 return Ok(resumed);
             }
         }
+    }
+}
+
+/// Huffman, run lengths (RUNA/RUNB) and move-to-front: the block's symbols into the BWT's last column (`links`, one
+/// byte per entry) and its byte counts. Stops at the end-of-block symbol.
+#[allow(clippy::too_many_arguments)]
+fn decode_symbols(
+    r: &mut Bits<'_>,
+    tables: &[Table],
+    selectors: &[u8],
+    seq: &[u8],
+    max_len: usize,
+    max_work: u64,
+    links: &mut Vec<u32>,
+    counts: &mut [u32; 256],
+) -> Result<(), Bzip2BlockError> {
+    let mut mtf: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let eob = (seq.len() + 1) as u16;
+    let cap = max_len.min(usize::try_from(max_work).unwrap_or(usize::MAX));
+    let mut next_selector = 0usize;
+    let mut left = 0usize;
+    let mut table = &tables[0];
+    let mut run = 0usize;
+    let mut weight = 1usize;
+    loop {
+        if left == 0 {
+            let Some(&s) = selectors.get(next_selector) else {
+                return Err(Bzip2BlockError::Corrupt("data runs past the selectors"));
+            };
+            r.check()?;
+            table = &tables[usize::from(s)];
+            next_selector += 1;
+            left = GROUP_SIZE;
+        }
+        left -= 1;
+        let sym = table.decode(r)?;
+        if sym <= 1 {
+            run += (usize::from(sym) + 1) * weight;
+            weight <<= 1;
+            if run > max_len {
+                return Err(Bzip2BlockError::Corrupt("run passes the block size"));
+            }
+            continue;
+        }
+        if run > 0 {
+            if links.len() + run > cap {
+                return Err(past(links.len() + run, max_len));
+            }
+            let b = seq[usize::from(mtf[0])];
+            counts[usize::from(b)] += run as u32;
+            links.resize(links.len() + run, u32::from(b));
+            run = 0;
+            weight = 1;
+        }
+        if sym == eob {
+            return r.check();
+        }
+        let idx = usize::from(sym - 1);
+        let v = mtf[idx];
+        mtf.copy_within(0..idx, 1);
+        mtf[0] = v;
+        if links.len() >= cap {
+            return Err(past(links.len() + 1, max_len));
+        }
+        let b = seq[usize::from(v)];
+        counts[usize::from(b)] += 1;
+        links.push(u32::from(b));
+    }
+}
+
+/// The error for a block that grows to `len` entries past what is allowed: its size, else the work budget.
+fn past(len: usize, max_len: usize) -> Bzip2BlockError {
+    if len > max_len {
+        Bzip2BlockError::Corrupt("block passes its size")
+    } else {
+        Bzip2BlockError::WorkLimit { next_bit: 0 }
     }
 }
 
