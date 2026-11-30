@@ -773,6 +773,8 @@ fn defaults(dest: &Path) -> Options {
         unix_modes: Default::default(),
         backslashes: Default::default(),
         hard_link_targets: Default::default(),
+        rar4_raw_names: false,
+        folder_times: Default::default(),
     }
 }
 
