@@ -1307,3 +1307,132 @@ fn no_entries_is_an_error_not_a_spin() {
     assert_eq!(Bzip2Scanner::new(&packed, one).resume_streams(0), Err(Bzip2BlockError::EntryLimit { limit: 1 }));
     assert_eq!(resume(&packed, 0, &one).unwrap().data, b"abc");
 }
+
+/// A false block header whose data never ends inside 675 KB: 64 byte values in use, two tables whose codes cover
+/// every 6-bit window but `111111` (so zeros decode as symbols forever), and 18,001 selectors.
+fn endless_candidate(w: &mut W) {
+    w.put(BLOCK_MAGIC, 48);
+    w.put(0, 32);
+    w.put(0, 1);
+    w.put(0, 24);
+    w.put(0x5555, 16);
+    for _ in 0..8 {
+        w.put(0x5555, 16);
+    }
+    w.put(2, 3);
+    w.put(18_001, 15);
+    for _ in 0..18_001 {
+        w.put(0, 1);
+    }
+    for _ in 0..2 {
+        // RUNA 7, RUNB 8, 63 MTF symbols 6, EOB 8
+        w.put(7, 5);
+        w.put(0, 1);
+        w.put(0b10, 2);
+        w.put(0, 1);
+        w.put(0b1111, 4);
+        w.put(0, 1);
+        for _ in 0..62 {
+            w.put(0, 1);
+        }
+        w.put(0b1010, 4);
+        w.put(0, 1);
+    }
+}
+
+#[test]
+fn overlapping_cut_off_candidates_are_not_refunded_on_every_extension() {
+    let mut w = W::default();
+    w.put(u64::from(u32::from_be_bytes(*b"BZh9")), 32);
+    for _ in 0..64 {
+        endless_candidate(&mut w);
+    }
+    let mut full = w.done();
+    let headers = full.len();
+    full.resize(headers + 800_000, 0);
+    // grown 16 KB at a time, every call ends inside the 64 candidates; only the last is refunded, so the other 63
+    // are charged on each call and the budget runs out within a few extensions
+    let step = 16 << 10;
+    let mut len = headers + step;
+    let mut scanner = Bzip2Scanner::new(&full[..len], ScanOptions::default());
+    let t = std::time::Instant::now();
+    let mut extends = 0;
+    let stop = loop {
+        match scanner.resume(0) {
+            Err(Bzip2BlockError::Truncated) if len < full.len() => {}
+            other => break other,
+        }
+        extends += 1;
+        assert!(extends < 20, "the budget never ran out: {:?}", scanner.budget());
+        len = (len + step).min(full.len());
+        scanner.extend(&full[..len]).unwrap();
+    };
+    eprintln!("cut-off candidates: {extends} extensions, {:?}, {stop:?}", t.elapsed());
+    assert!(
+        matches!(stop, Err(Bzip2BlockError::WorkLimit { .. } | Bzip2BlockError::BudgetSpent)),
+        "{stop:?} after {extends}"
+    );
+}
+
+#[test]
+fn a_block_failing_just_before_the_end_is_retried_when_more_arrives() {
+    let input = mixed(5000, 24);
+    let mut packed = compress(&input, 9);
+    let sp = spans(&packed);
+    assert_eq!(sp.len(), 1);
+    // the first block's stored CRC (bits 80..112) flipped
+    packed[10] ^= 1;
+    let end = sp[0].1;
+    for extra in 1..=3u64 {
+        let cut = &packed[..(end.div_ceil(8) + extra) as usize];
+        // the strict decoder reports the failure as it is
+        assert!(matches!(decode_block_at(cut, FIRST_BLOCK_BIT, 9, MAX), Err(Bzip2BlockError::Crc { .. })));
+        // the scanner can't tell it from a block cut short: Truncated, retried when more arrives
+        let mut scanner = Bzip2Scanner::new(cut, ScanOptions::default());
+        assert_eq!(scanner.next_block(0).err(), Some(Bzip2BlockError::Truncated), "{extra} bytes past it");
+        let r = Bzip2Scanner::new(cut, ScanOptions::default()).resume(0);
+        assert_eq!(r.err(), Some(Bzip2BlockError::Truncated));
+        // with the rest, it is a CRC failure, charged
+        scanner.extend(&packed).unwrap();
+        match scanner.next_block(0).unwrap() {
+            Found::End(e) => assert_eq!(e.start_bit, end),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(scanner.budget().tried(), 1, "charged once: the cut-off charge was refunded");
+    }
+}
+
+#[test]
+fn a_scanner_follows_a_vec_as_it_grows() {
+    let input = mixed(400_000, 25);
+    let packed = compress(&input, 1);
+    let mut buf: Vec<u8> = Vec::with_capacity(16);
+    let mut state = Bzip2Scanner::new(&buf, ScanOptions::default()).into_state();
+    let (mut from, mut out) = (0u64, Vec::new());
+    for chunk in packed.chunks(50_000) {
+        // the buffer is written to (and reallocated) while no scanner borrows it
+        buf.extend_from_slice(chunk);
+        let mut scanner = state.rebind(&buf).unwrap();
+        match scanner.resume(from) {
+            Ok(r) => {
+                out.extend_from_slice(&r.data);
+                from = r.rescan_bit;
+            }
+            Err(Bzip2BlockError::Truncated) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+        state = scanner.into_state();
+    }
+    assert_eq!(out, input);
+    assert_eq!(state.budget().tried(), 0);
+    // a different buffer, or the same length again from elsewhere, is refused
+    let copy = buf.clone();
+    assert_eq!(state.clone().rebind(&copy).err(), Some(Bzip2BlockError::NotExtension));
+    let mut other = buf.clone();
+    other.push(0);
+    other[0] ^= 1;
+    assert_eq!(state.clone().rebind(&other).err(), Some(Bzip2BlockError::NotExtension));
+    // the very same slice is fine, and so is the scanner's own rebind
+    let scanner = state.rebind(&buf).unwrap();
+    assert!(scanner.rebind(&buf).is_ok());
+}

@@ -23,7 +23,8 @@ loop {
             }
             from = r.rescan_bit; // past a block that failed, so it is not decoded again
         }
-        // the data ends inside a block: when more has arrived, scanner.extend(&longer) and call again from `from`
+        // the data ends inside a block: when another article or segment has arrived (not after every read), give
+        // the scanner the longer data and call again from `from`
         // the budget is spent (now or by an earlier call), or nothing more is there
         Err(e) => break,
     }
@@ -63,7 +64,8 @@ block's bytes in order.
 | `scanner.next_block(from_bit) -> Result<Found, _>` | scans and decodes, passing over false candidates |
 | `scanner.resume(from_bit) -> Result<Resumed, _>` | first intact block, then each following block in turn, to the end marker |
 | `scanner.resume_streams(from_bit) -> Result<Vec<Resumed>, _>` | the same across concatenated streams |
-| `scanner.extend(longer) -> Result<(), _>` | goes on with the same buffer grown, keeping the budget (`NotExtension` otherwise) |
+| `scanner.extend(longer) -> Result<(), _>` | goes on with a longer view of a buffer that outlives the scanner, keeping the budget (`NotExtension` otherwise) |
+| `scanner.into_state() -> ScanState`, `state.rebind(longer) -> Result<Bzip2Scanner, _>` | the same across a buffer that grows (a `Vec` written to between calls); `scanner.rebind(longer)` does both |
 | `scanner.budget() -> &Budget` (`remaining`, `tried`, `is_spent`) | what the scanner may still spend |
 | `ScanOptions { max_candidates, max_work, max_output, max_entries }` | the bounds (see below) |
 | `zipfast::codec::bzip2_resume(&mut scanner, from_bit)` | the 7z hook (below) |
@@ -137,12 +139,19 @@ The bounds below limit what crafted data can cost. Real damage almost never yiel
   - **Smaller values.** Values below `MAX_BLOCK_WORK` count as `MAX_BLOCK_WORK`.
   - **Data that is still arriving.** A candidate the data ends inside (`Truncated`; a block that fails within a
     Huffman code's look-ahead of the end counts too, since the zeros read past the end may be what failed it) is
-    charged like any other, and remembered (up to 64 of them). When `Bzip2Scanner::extend` has given the scanner
-    more data and the candidate is decoded again, that charge and its count are refunded, so a member read as it
-    grows is charged each block once and never runs into `max_candidates`. On the same data there is no refund, so
-    a caller that keeps asking spends the budget. `extend` takes only the same buffer grown: it checks the length
-    and samples the old bytes (the first and last 64, and 63 evenly spaced), and refuses anything else with
-    `NotExtension`. A spent budget is not revived by a refund.
+    charged like any other, and the last one is remembered. When the scanner has been given more data (`extend`,
+    or `into_state` and `rebind`) and that candidate is decoded again, its charge and count are refunded, so a
+    member read as it grows is charged each block once and never runs into `max_candidates`. Only one is
+    remembered: honest data ends inside one block at most, and more would let overlapping false candidates that
+    stay cut off be re-decoded free on every extension (64 of them over 675 KB grown in 1 KB steps cost 12 times
+    the honest work with 64 remembered; with one, the budget runs out). On the same data there is no refund, so a
+    caller that keeps asking spends the budget. A spent budget is not revived by a refund.
+  - **How often to call.** Each call after an extension decodes the block the data ended in again from its start,
+    so call again when an article or segment has arrived, not after every read.
+  - **Checking the longer data.** `extend` and `rebind` take only the same buffer grown: longer than before (or the
+    very same slice), and agreeing with the old bytes at sampled offsets (the first and last 64, and 63 evenly
+    spaced). Anything else is `NotExtension`. The check is cheap, not exhaustive: other data that matches the
+    samples is not caught, so the caller must pass the same buffer grown.
 - **`max_candidates`** (default 1024) bounds net false candidates: rejected ones, plus streams that yielded nothing,
   less one for each block accepted. Passing it spends the budget with `TooManyCandidates { tried, next_bit }`. This
   limit is fixed in the budget when the scanner is made, and so is `max_work`.
@@ -201,7 +210,8 @@ Supporting it would need the derandomisation table, which isn't worth adding wit
   Extras, which some encoders write, are read and dropped. The count field is 15 bits, so that work is bounded too.
 - **Reading past the end.** Reads past the data return zeros and are caught as `Truncated`: when the header and
   tables are parsed, at every 50-symbol group, and at the block's end. A block that fails as corrupt, or on its CRC,
-  within 32 bits of the end is `Truncated` too: the zeros may be what failed it.
+  within 32 bits of the end is `Truncated` too in a scan or a resume (the zeros may be what failed it), so more
+  data retries it. `decode_block_at` and `decode_stream` report such a block as it failed.
 - **No panics.** Every loop is bounded by the block size, the selector count or the data length. The tests truncate a
   stream at every byte, mutate streams at random 1,500 times, and scan pure garbage with planted magics. None panics.
 
@@ -212,8 +222,8 @@ Supporting it would need the derandomisation table, which isn't worth adding wit
   scanner over them.
   - **Level.** It decodes every block with the level-9 bound, whatever the headers say.
   - **Concatenated streams.** Like 7-Zip's decoder, it goes on into concatenated streams. A later stream whose first
-    block is damaged restarts at its next intact block. It returns one `Resumed` per stream, with bits relative to
-    `packed`.
+    block is damaged restarts at its next intact block; the only sign of the skipped blocks is that entry's
+    `from_stream_start` being false. It returns one `Resumed` per stream, with bits relative to `packed`.
   - **A loop.** Keep one scanner for the coder stream, and call again from the last entry's `rescan_bit`.
     `codec::bzip2_resume_once(packed, from_bit, max_output)` is a single call with a scanner of its own.
   - **When a later stream yields nothing.** Its header is cut short, or no block is found after it, or a bound is
