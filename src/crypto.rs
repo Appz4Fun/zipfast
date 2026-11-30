@@ -1346,8 +1346,10 @@ pub fn rar5_tweak_crc32(crc: u32, hash_key: &[u8; 32]) -> u32 {
     out
 }
 
-/// Computes the RAR5 authentication code for a BLAKE2sp digest.
-pub(crate) fn rar5_tweak_blake2sp(digest: &[u8; 32], hash_key: &[u8; 32]) -> [u8; 32] {
+/// Computes the RAR5 tweaked BLAKE2sp (`MAC` over the 32-byte digest using `hash_key`): the value a RAR 5.0 member
+/// encrypted with `-p` records in place of its plain BLAKE2sp when its encryption record sets the hash-key flag. The
+/// counterpart of [`rar5_tweak_crc32`]; `hash_key` comes from [`derive_rar5_key_and_hash_key`].
+pub fn rar5_tweak_blake2sp(digest: &[u8; 32], hash_key: &[u8; 32]) -> [u8; 32] {
     HmacSha256Key::new(hash_key).mac_slice(digest)
 }
 

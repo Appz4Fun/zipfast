@@ -125,22 +125,33 @@ encrypted members' checks are keyed with the password (`MapChecks::keyed`).
 ## Member checks
 
 `map.member_check(index, password)` (or `map.member_check_by_size(size, password)`, the first file of that unpacked
-size) returns a `MemberCheck`: the member's recorded CRC32 of its whole output, read from the headers alone, for
-checking output produced some other way (a payload completed from another copy's bytes, say).
+size) returns a `MemberCheck`: the member's recorded checksums of its whole output (a CRC32, a BLAKE2sp from RAR 5.0
+`-htb`, or both), read from the headers alone, for checking output produced some other way (a payload completed from
+another copy's bytes, say).
 
-- `check.matches(plain_crc32)` takes the plain CRC32 of the decoded bytes. A RAR 5.0 member encrypted with `-p`
-  records its CRC32 keyed with the password (its encryption record's hash-key flag). The check derives the hash key
-  from `password` and the member's `CipherParams::Rar5` itself, and tweaks the CRC32 before comparing. The key never
-  leaves the check, and its `Debug` leaves it out.
-- `keyed()` says whether the value is keyed. `recorded_crc32()` is the value as stored. `others()` counts the files,
-  not directories, the map lists besides the member.
+- The caller computes plain checksums of the decoded bytes, `crc32fast` for the CRC32 and `zipfast::blake2sp::Blake2sp`
+  for the BLAKE2sp, and the check compares them:
+  - `check.verify(plain_crc32, plain_blake2sp)` takes either as an `Option`. It passes only when every checksum the
+    member records was given and matches, so both when the member records both. A value given for a checksum the
+    member does not record is ignored.
+  - `check.matches(plain_crc32)` compares the CRC32 alone, and is false when the member records none.
+    `check.matches_blake2sp(&plain_blake2sp)` compares the BLAKE2sp alone, and is false when the member records none.
+- A RAR 5.0 member encrypted with `-p` records its checksums keyed with the password (its encryption record's hash-key
+  flag). The check derives the hash key from `password` and the member's `CipherParams::Rar5` itself, and tweaks the
+  plain CRC32 and BLAKE2sp before comparing (`zipfast::crypto::rar5_tweak_crc32` and `rar5_tweak_blake2sp`, both
+  public). The key never leaves the check, and its `Debug` leaves it out.
+- `keyed()` says whether the values are keyed. `recorded_crc32()` and `recorded_blake2sp()` give the values as stored
+  (`None` for one the member does not record), which also tells the caller which checksums to compute. `others()`
+  counts the files, not directories, the map lists besides the member.
 - Plain checks: an unencrypted RAR 5.0 member, a RAR 5.0 `-hp` member (rar does not set the hash-key flag when the
   headers are encrypted), every RAR 4.x member, `-p` included, and ZIP and 7z. A 7z member without its own digest
-  takes its folder's when it is the folder's only member. The password is ignored for these.
+  takes its folder's CRC32 when it is the folder's only member. The password is ignored for these.
 - `MemberCheckError`:
   - `NoSuchMember`: no member at that index, or no file of that size.
   - `Incomplete`: the member's final piece is not mapped yet.
-  - `NoCrc32`: a directory, or a BLAKE2sp-only member.
+  - `NoChecksum`: the member records no checksum at all, neither CRC32 nor BLAKE2sp (a directory, or a 7z member in a
+    folder of several without its own digest). A BLAKE2sp-only RAR 5.0 member has a check. Renamed from `NoCrc32`,
+    which such a member used to give.
   - `PasswordRequired`: the check is keyed and no password was given.
   - `WrongPassword`: the password check value does not match, or the iteration count is past the format's limit.
   - `KeyUnavailable`: the check is keyed but no RAR 5.0 parameters are recorded.
