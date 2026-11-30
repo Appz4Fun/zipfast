@@ -46,6 +46,9 @@
 //! only the packed bytes that offset needs, for example to fill the rest of a partial output from another copy. See
 //! `docs/extract-member-from.md`.
 //!
+//! [`ZipLiveMap`] maps a ZIP (single or split `.z01`, ..., `.zip`) from its local headers as the bytes arrive, before
+//! the central directory exists, and reconciles the directory when it comes. See `docs/zip-live-map.md`.
+//!
 //! [`FeedDecoder`] decodes one member from packed bytes fed in any order, never waiting: it writes output as far
 //! as the bytes allow, skips and later repairs holes, reports the bytes it needs ([`NeedBytes`]) and saves its state
 //! ([`FeedSnapshot`]). See `docs/feed-decoder.md`.
@@ -61,6 +64,7 @@ mod rebuild;
 pub(crate) mod sevenzip;
 pub(crate) mod zip;
 mod zip_byte_split;
+mod zip_live;
 pub(crate) mod zip_split;
 
 pub use check::{MemberCheck, MemberCheckError};
@@ -94,6 +98,10 @@ pub use rebuild::{
     ByteState, ContainerRebuilder, Crc32Check, FinalBlock, HeaderDoubt, HeaderGap, HeaderSource, HeldMembers,
     HeldOutput, KeyProblem, KnownBytes, Missing, RebuildError, RebuildOptions, Rebuilt, RebuiltRange, Region,
     VolumeHeaders, skipped_spans,
+};
+pub use zip_live::{
+    DescriptorForm, SizeSource, StreamedSink, SuppliedEnd, Undelimited, WalkPart, ZipDirectoryMismatch, ZipLiveError,
+    ZipLiveMap, ZipLiveMember, ZipLiveOptions, ZipLiveStatus, ZipLiveWait,
 };
 
 use crate::progressive::{
@@ -141,6 +149,10 @@ pub enum MapEnd {
     /// after all); but 7-Zip also writes splits of several sizes (`-v1000b -v2000b`), where it is honest. Which
     /// volume was cut cannot be told from the lengths alone.
     HeaderUnavailable { volume: u32, offset: u64, suspect: Option<u32> },
+    /// ZIP, a live local-header walk ([`ZipLiveMap`]) that has not read the central directory yet: the walk stands
+    /// at `offset` in volume `volume` (its frontier). Members whose local headers came before are listed; one whose
+    /// size is not known yet (a data descriptor not reached) has `unpacked_size: None` and `complete: false`.
+    Walking { volume: u32, offset: u64 },
 }
 
 /// What is wrong with the header a walk stopped at ([`MapEnd::Damaged`], [`VolumeEnd::Damaged`]).
