@@ -69,15 +69,18 @@ salt in every header costs one derivation.
 
 ## The map
 
-`MemberMap { format, header_encrypted, header_cipher, complete, end, volumes, members, folders, seven_zip, zip_layout, end_blocks }`
+`MemberMap { format, header_encrypted, header_cipher, complete, end, volumes, members, folders, seven_zip, zip_layout, end_blocks, signatures }`
 (`folders` is empty except for 7z). `seven_zip` is a 7z map's `SevenZipLayout { start, volume_lens }`: the signature
 header as read (`sevenzip::header::StartHeader`) and the lengths of the volumes opened; None for other formats and
 for a 7z map read without its signature header. [Container rebuilds](container-rebuild.md#headers-7z) rebuild the
-signature header from it. `zip_layout` is a ZIP map's `ZipLayout`: `Single`, `Spanned` (`.z01` ... `.zip`, each
-disk's own offsets) or `ByteSplit { volume_lens, local_starts }` (`.zip.001` ..., the joined archive's offsets, and
+signature header from it. `zip_layout` is a ZIP map's `ZipLayout`: `Single`, `Spanned { marker }` (`.z01` ... `.zip`, each
+disk's own offsets; `marker`: the walk read the spanning signature at the first disk's start) or `ByteSplit { volume_lens, local_starts }` (`.zip.001` ..., the joined archive's offsets, and
 each member's local header offset in it); None for other formats. `end_blocks` is a RAR map's end of archive block
 per volume, where the walk read one: `EndBlock { offset, size, flags }` (a service block may lie between the last data
-and it); empty for other formats. [Container rebuilds](container-rebuild.md#headers-zip) place local headers and descriptors by it.
+and it); empty for other formats. `signatures` is a RAR map's signature offset per volume, where the walk's scan found
+it (0 unless a self-extracting module or other bytes lie before it); empty for other formats. A live ZIP map
+(`ZipLiveMap::map`) fills `zip_layout` once its walk shows the layout and `zip_local` for every member.
+[Container rebuilds](container-rebuild.md#headers-zip) place local headers and descriptors by it.
 
 `MapMember` carries the ordinal, `raw_name` (bytes as stored; for ZIP, the UTF-8 bytes of the decoded name) and
 `name` (decoded, when it decodes), `is_dir`,

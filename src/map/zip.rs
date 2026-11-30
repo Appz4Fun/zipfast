@@ -249,6 +249,7 @@ impl ZipWalker {
                                 None => super::ZipLayout::Single,
                             }),
                             end_blocks: Vec::new(),
+                            signatures: Vec::new(),
                         }));
                     };
                     let local_at = entry.local_at;

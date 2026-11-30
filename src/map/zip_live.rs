@@ -905,6 +905,7 @@ impl ZipLiveMap {
             seven_zip: None,
             zip_layout: self.layout(volumes),
             end_blocks: Vec::new(),
+            signatures: Vec::new(),
         }
     }
 

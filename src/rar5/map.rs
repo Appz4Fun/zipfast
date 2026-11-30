@@ -95,6 +95,8 @@ pub(crate) struct RarWalker {
     members: Vec<MapMember>,
     /// Each volume's end of archive block offset, where the walk read one.
     end_blocks: Vec<Option<crate::map::EndBlock>>,
+    /// each volume's signature offset, where the scan found it
+    signatures: Vec<Option<u64>>,
     open: Option<PhysicalMember>,
     /// Single-volume mode: one volume, read without regard to its position.
     single: Option<Box<Single>>,
@@ -127,6 +129,7 @@ impl RarWalker {
             rar4_keys: None,
             members: Vec::new(),
             end_blocks: Vec::new(),
+            signatures: Vec::new(),
             open: None,
             single: single.then(Box::default),
         }
@@ -182,6 +185,7 @@ impl RarWalker {
             seven_zip: None,
             zip_layout: None,
             end_blocks: std::mem::take(&mut self.end_blocks),
+            signatures: std::mem::take(&mut self.signatures),
         })
     }
 
@@ -325,6 +329,15 @@ impl RarWalker {
             if scanning && !self.parser.scanning() {
                 // The signature is behind us: the first header starts where it ends.
                 self.header_start = Some(self.parser.header_offset());
+                if let (Ok(v), Some(at)) = (usize::try_from(self.volume), self.parser.signature_offset()) {
+                    if self.signatures.len() <= v {
+                        if self.signatures.try_reserve(v + 1 - self.signatures.len()).is_err() {
+                            return Err(self.allocation());
+                        }
+                        self.signatures.resize(v + 1, None);
+                    }
+                    self.signatures[v] = Some(at);
+                }
             }
             let progressed = used > 0 || matches!(step, ParserStep::Frame(_) | ParserStep::LegacyKeyRequired { .. });
             match step {

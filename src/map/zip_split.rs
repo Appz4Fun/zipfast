@@ -743,6 +743,7 @@ impl ZipSplitWalker {
             seven_zip: None,
             zip_layout: Some(super::ZipLayout::Spanned { marker: self.marker }),
             end_blocks: Vec::new(),
+            signatures: Vec::new(),
         }
     }
 

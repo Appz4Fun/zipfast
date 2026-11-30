@@ -459,12 +459,14 @@ mod rar4 {
                 }
                 Some(h) if h == main_end => match doubt {
                     Some(d) => plan.fill(0, bytes, doubtful(d)),
-                    None => {
-                        // the signature is the format's; the main header the siblings'
+                    // the signature is the format's where the walk found it at the start; the main header the
+                    // siblings'
+                    None if map.signatures.get(v as usize) == Some(&Some(0)) => {
                         let main = bytes.split_off(SIGNATURE.len());
                         plan.fill(0, bytes, rebuilt(HeaderSource::Fixed));
                         plan.fill(SIGNATURE.len() as u64, main, inferred(HeaderSource::Sibling));
                     }
+                    None => plan.fill(0, bytes, inferred(HeaderSource::Sibling)),
                 },
                 // Something lies between the main header and the first file header (a comment, an SFX module before
                 // the signature): the layout is not the sibling's.
@@ -1203,7 +1205,13 @@ mod zip {
             && v == 0
             && starts.iter().find(|s| s.0 == 0) == Some(&(0, 4))
         {
-            plan.fill(0, SPAN_SIG.to_vec(), rebuilt(HeaderSource::Fixed));
+            // certain where the walk read it, else where the layout implies it
+            let state = if matches!(map.zip_layout, Some(ZipLayout::Spanned { marker: true })) {
+                rebuilt(HeaderSource::Fixed)
+            } else {
+                inferred(HeaderSource::Fixed)
+            };
+            plan.fill(0, SPAN_SIG.to_vec(), state);
         }
 
         for (m, member) in map.members.iter().enumerate() {
@@ -1287,9 +1295,9 @@ mod zip {
         }
     }
 
-    /// A member's local header as fields. Certain: the signature (the map places a local header there) and, when
-    /// the map's walk read them, the fixed fields. Inferred from the directory: the method, which APPNOTE makes the
-    /// local header repeat. Everything else is a guess for a check to confirm: the version needed, flags, time and
+    /// A member's local header as fields. Certain, when the map's walk read the local header: its signature and fixed
+    /// fields. Inferred from the directory otherwise: the signature and the method, which APPNOTE makes the local
+    /// header repeat. Everything else is a guess for a check to confirm: the version needed, flags, time and
     /// date, CRC32 and sizes (the local flags may say a data descriptor follows, or a ZIP64 field may hold the
     /// sizes, whatever the record says), the name and its length (the map proves only the name and extra lengths'
     /// sum), and the extra field.
@@ -1306,14 +1314,18 @@ mod zip {
             cands,
             crc_use: CrcUse::Yes,
         };
-        let mut out = vec![Field::one(0, LOCAL_SIG.to_vec(), rebuilt(HeaderSource::Fixed))];
+        let mut out = Vec::new();
         if let Some(local) = h.local {
+            // the walk read a local header here: its signature and fixed fields are as read
+            out.push(Field::one(0, LOCAL_SIG.to_vec(), rebuilt(HeaderSource::Fixed)));
             if usize::from(local.name_len) != n || usize::from(local.extra_len) != extra_len {
                 return Err("the walk read name and extra lengths other than the directory's name gives".into());
             }
             out.push(Field::one(4, local.bytes()[4..LOCAL_LEN].to_vec(), rebuilt(HeaderSource::Map)));
             out.push(guess(LOCAL_LEN, SiblingDoubt::LocalFields, Form::One, vec![c.name.to_vec()]));
         } else {
+            // only the directory places a local header here
+            out.push(Field::one(0, LOCAL_SIG.to_vec(), inferred(HeaderSource::Directory)));
             // a ZIP64 field (20 bytes) fits the local extra field: a writer may have written one, whatever the
             // record says
             let room64 = extra_len >= ZIP64_LEN;

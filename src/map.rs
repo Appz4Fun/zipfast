@@ -238,6 +238,9 @@ pub struct MemberMap {
     /// RAR: each volume's end of archive block, where the walk read one (a service block, such as a recovery record,
     /// can lie between the last data and it). Empty for other formats.
     pub end_blocks: Vec<Option<EndBlock>>,
+    /// RAR: the offset of each volume's signature, where the walk found it (it scans for the signature, so a
+    /// self-extracting module or other bytes may lie before it). Empty for other formats.
+    pub signatures: Vec<Option<u64>>,
 }
 
 /// A RAR volume's end of archive block, as the walk read it.

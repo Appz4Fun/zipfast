@@ -320,11 +320,12 @@ pub enum Rebuilt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum HeaderSource {
-    /// The volume's tail from its start ([`VolumeHeaders::head`]).
+    /// RAR 5.0: the volume's tail from its start ([`VolumeHeaders::head`]): [`ByteState::Inferred`].
     Tail,
-    /// The volume's start from its tail ([`VolumeHeaders::tail`]).
+    /// RAR 5.0: the volume's start from its tail and a sibling ([`VolumeHeaders::tail`]): [`ByteState::Inferred`].
     Head,
-    /// A file header copied in the quick open data ([`VolumeHeaders::tail`]).
+    /// RAR 5.0: a file header copied in the quick open data ([`VolumeHeaders::tail`]), which the archive's author
+    /// writes: [`ByteState::Inferred`].
     Cached,
     /// RAR 4.x: a header of another volume of the set ([`SiblingHeaders::held`]), with this volume's fields
     /// ([`ByteState::Inferred`]); or a 7z encrypted header's packed stream from the set's own held bytes.
@@ -341,8 +342,8 @@ pub enum HeaderSource {
     /// 7z: next header bytes (or an encoded header's packed stream) that pass the signature header's CRC (or decode
     /// to the header the encoded header states).
     Verified,
-    /// RAR 4.x, ZIP or 7z: doubtful or inferred header bytes of a range [`RebuildOptions::confirm`] passed, with one
-    /// choice of the guesses and no other.
+    /// Doubtful or inferred bytes of a range [`RebuildOptions::confirm`] passed, with one choice of the guesses and
+    /// no other.
     Confirmed,
 }
 
@@ -354,6 +355,9 @@ pub enum Missing {
     Header(HeaderGap),
     /// The output these bytes carry (the region's `output`) is not held.
     NotHeld,
+    /// Stored data: the member's held output is complete but fails the CRC32 the map has for it, so it is not
+    /// written.
+    HeldCrc,
     /// AES-CBC: the ciphertext block before these blocks is unknown: the held output has a hole between the last
     /// checkpoint and here, or reaching here would exceed [`RebuildOptions::max_chain`]. Supply the volume bytes
     /// of the block before as [`KnownBytes`].
@@ -466,6 +470,9 @@ pub enum KeyProblem {
     WrongPassword,
     /// The parameters cannot give a key (an unsupported KDF count, say).
     Derivation,
+    /// [`KnownBytes`] of this call disagree with ciphertext this key gave in the stream: the password is likely
+    /// wrong (the format could not check it). The stream's key-derived bytes are not written in this call.
+    KnownDisagree,
 }
 
 /// A run of volume bytes with one state.
@@ -633,14 +640,22 @@ pub struct ContainerRebuilder<'m> {
     call_crcs: HashMap<CrcNeed, u32>,
     /// A confirming pass is running: it does not confirm in turn.
     confirming: bool,
+    /// Whether each member's complete held output passed its CRC32 (stored data failing it is not written).
+    held_crc: HashMap<usize, bool>,
+    /// Members whose held output is not complete yet: the CRC32 of the prefix hashed so far, and its length. Held
+    /// output does not change, so the next call goes on from there.
+    held_crc_partial: HashMap<usize, (crate::crc32::Hasher, u64)>,
     /// This call's sibling header plan, by volume.
     plan: Option<(u32, Arc<Plan>)>,
     /// The last sibling header plan and what it was planned from, for the next call with the same inputs.
     plan_cache: Option<(SiblingKey, Arc<Plan>)>,
-    /// Guesses an article CRC32 confirmed from rebuilt bytes alone (no [`KnownBytes`]), by (volume, range, CRC32):
-    /// rebuilt bytes are the volume's in every call, so the confirmation holds in later calls.
-    confirmed: HashMap<(u32, u64, u64, u32), Arc<Confirmation>>,
+    /// Guesses an article CRC32 confirmed with no [`KnownBytes`] on the volume, by (volume, range, CRC32), with the
+    /// sibling plan they were made under: a later call with the same plan sees the same bytes.
+    confirmed: HashMap<CheckKey, (Arc<Plan>, Arc<Confirmation>)>,
 }
+
+/// A check by (volume, range start, range end, CRC32).
+type CheckKey = (u32, u64, u64, u32);
 
 /// Confirmed guess bytes, at their volume offsets, and the state they get.
 #[derive(Debug)]
@@ -718,6 +733,8 @@ impl<'m> ContainerRebuilder<'m> {
             plan: None,
             plan_cache: None,
             confirmed: HashMap::new(),
+            held_crc: HashMap::new(),
+            held_crc_partial: HashMap::new(),
         }
     }
 
@@ -767,6 +784,7 @@ impl<'m> ContainerRebuilder<'m> {
             out.mask_other_members(m);
         }
         out.compare_known(&options.known);
+        self.demote_key_conflicts(&mut out);
         Ok(RebuiltRange { volume, range, bytes: out.bytes, regions: out.regions, conflicts: out.conflicts })
     }
 
@@ -842,10 +860,22 @@ impl<'m> ContainerRebuilder<'m> {
             })
             .cloned()
             .collect();
+        let plan = self.plan.as_ref().map(|(_, p)| p.clone());
         for check in checks {
             let key = (check.volume, check.range.start, check.range.end, check.crc32);
-            if let Some(c) = self.confirmed.get(&key) {
-                out.confirm(&c.picks, &c.state);
+            if let Some((made_under, c)) = self.confirmed.get(&key)
+                && plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, made_under))
+            {
+                // known bytes this call gives may contradict a pick: then it is not taken
+                let agrees = c.picks.iter().all(|(at, bytes)| {
+                    known.overlapping(*at..at.saturating_add(bytes.len() as u64)).all(|(o, k)| {
+                        let i = (o - at) as usize;
+                        bytes.get(i..i + k.len()) == Some(k)
+                    })
+                });
+                if agrees {
+                    out.confirm(&c.picks, &c.state);
+                }
                 continue;
             }
             let inside = check.range.start >= out.range.start && check.range.end <= out.range.end;
@@ -865,11 +895,13 @@ impl<'m> ContainerRebuilder<'m> {
             out.confirm(&confirmation.picks, &confirmation.state);
             // Known bytes may have ruled candidates out, chained a block or completed a CRC: another call may not
             // give them, so only a confirmation made without any is kept.
-            if known.is_empty() {
+            if known.is_empty()
+                && let Some(plan) = &plan
+            {
                 if self.confirmed.len() >= CONFIRMED_KEPT {
                     self.confirmed.clear();
                 }
-                self.confirmed.insert(key, Arc::new(confirmation));
+                self.confirmed.insert(key, (plan.clone(), Arc::new(confirmation)));
             }
         }
         if let Some(hook) = options.confirm.as_deref_mut()
@@ -878,7 +910,7 @@ impl<'m> ContainerRebuilder<'m> {
             && let Some(confirmation) = c.by_hook(out.volume, hook)
         {
             out.confirm(&confirmation.picks, &confirmation.state);
-            out.prove_inferred();
+            out.prove_written();
         }
     }
 
@@ -1048,6 +1080,15 @@ impl<'m> ContainerRebuilder<'m> {
     }
 
     fn plain(&mut self, sid: usize, part: &PackedSpan, held: &mut dyn HeldOutput, out: &mut Out) {
+        // members whose complete held output fails the map's CRC32: their bytes are not written
+        let bad: Vec<(u64, u64)> = self.streams[sid]
+            .members
+            .clone()
+            .into_iter()
+            .filter(|&(_, start, size)| start < part.stream.end && start.saturating_add(size) > part.stream.start)
+            .filter(|&(member, _, size)| self.held_crc_ok(member, size, held) == Some(false))
+            .map(|(_, start, size)| (start, start.saturating_add(size)))
+            .collect();
         let stream = &self.streams[sid];
         let to_vol = |s: u64| part.packed.start + (s - part.stream.start);
         // stored data: stream offset = output offset (in the stream's plaintext)
@@ -1074,6 +1115,92 @@ impl<'m> ContainerRebuilder<'m> {
             }
             at = end;
         }
+        for (a, b) in bad {
+            let (a, b) = (a.max(part.stream.start), b.min(part.stream.end));
+            if a < b {
+                let len = usize::try_from(b - a).unwrap_or(0);
+                out.write(to_vol(a), &vec![0; len]);
+                out.set_mapped(stream, to_vol(a)..to_vol(b), a, ByteState::Missing(Missing::HeldCrc));
+            }
+        }
+    }
+
+    /// Whether member `member`'s held output (`size` bytes) passes the CRC32 the map has for it: None when the map
+    /// has no plain CRC32 or the output is not all held. A result is kept: held output does not change.
+    fn held_crc_ok(&mut self, member: usize, size: u64, held: &mut dyn HeldOutput) -> Option<bool> {
+        if let Some(&ok) = self.held_crc.get(&member) {
+            return Some(ok);
+        }
+        let checks = self.map.members.get(member)?.checks?;
+        let want = checks.crc32.filter(|_| !checks.keyed)?;
+        let (mut hasher, mut at) = self.held_crc_partial.remove(&member).unwrap_or_default();
+        let mut buf = vec![0u8; READ_CHUNK.min(usize::try_from(size - at.min(size)).unwrap_or(usize::MAX))];
+        while at < size {
+            let n = (size - at).min(buf.len() as u64) as usize;
+            let good = held.read_held(member, at, &mut buf[..n]);
+            // the held prefix goes into the hash; the rest waits for a later call
+            let mut good = good;
+            good.sort_by_key(|g| g.start);
+            let mut reach = at;
+            for g in &good {
+                if g.start <= reach && g.end > reach {
+                    reach = g.end;
+                }
+            }
+            let run = (reach.min(at + n as u64) - at) as usize;
+            hasher.update(&buf[..run]);
+            at += run as u64;
+            if run < n {
+                self.held_crc_partial.insert(member, (hasher, at));
+                return None;
+            }
+        }
+        let ok = hasher.finalize() == want;
+        self.held_crc.insert(member, ok);
+        Some(ok)
+    }
+
+    /// A [`KnownBytes`] conflict inside key-derived bytes (AES ciphertext, an authentication code) shows the key
+    /// gives other bytes than the volume's: likely a wrong password the format could not check. Every key-derived
+    /// byte of the streams holding them is withdrawn for this call.
+    fn demote_key_conflicts(&self, out: &mut Out) {
+        if out.conflicts.is_empty() {
+            return;
+        }
+        let keyed = |s: &ByteState| {
+            matches!(
+                s,
+                ByteState::Rebuilt(Rebuilt::Cbc | Rebuilt::CbcFinal { .. } | Rebuilt::Counter | Rebuilt::CounterAuth)
+            )
+        };
+        let mut conflicts = out.conflicts.clone();
+        conflicts.sort_by_key(|c| c.start);
+        let hit = |r: &Range<u64>| {
+            let k = conflicts.partition_point(|c| c.end <= r.start);
+            conflicts.get(k).is_some_and(|c| c.start < r.end)
+        };
+        let mut bad: HashSet<usize> = HashSet::new();
+        for r in out.regions.iter().filter(|r| keyed(&r.state) && hit(&r.range)) {
+            let Some(m) = r.member else { continue };
+            // every member of the stream: one key encrypts it all
+            match self.streams.iter().find(|s| s.holds(m)) {
+                Some(s) => bad.extend(s.members.iter().map(|x| x.0)),
+                None => {
+                    bad.insert(m);
+                }
+            }
+        }
+        if bad.is_empty() {
+            return;
+        }
+        let start = out.range.start;
+        for r in &mut out.regions {
+            if keyed(&r.state) && r.member.is_some_and(|m| bad.contains(&m)) {
+                out.bytes[(r.range.start - start) as usize..(r.range.end - start) as usize].fill(0);
+                r.state = ByteState::Missing(Missing::Key(KeyProblem::KnownDisagree));
+            }
+        }
+        out.regions = coalesce(std::mem::take(&mut out.regions));
     }
 
     fn key(&mut self, cipher: &CipherParams) -> Result<Keys, KeyProblem> {
@@ -1445,13 +1572,13 @@ impl<'m> ContainerRebuilder<'m> {
             match rebuild_volume_head(tail, h.volume_len, &head_options) {
                 Ok(head) => {
                     let state = if head.exact {
-                        ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Head))
+                        ByteState::Inferred(Inferred::Header(HeaderSource::Head))
                     } else {
                         let doubt = head.doubt.unwrap_or(HeadDoubt::ArchiveFlagsInferred);
                         gap(HeaderGap::Doubtful(HeaderDoubt::Head(doubt)))
                     };
                     out.fill_headers(0, &head.bytes, &state);
-                    let cached = ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Cached));
+                    let cached = ByteState::Inferred(Inferred::Header(HeaderSource::Cached));
                     for c in &head.headers {
                         out.fill_headers(c.offset, &c.bytes, &cached);
                     }
@@ -1464,7 +1591,7 @@ impl<'m> ContainerRebuilder<'m> {
             match rebuild_volume_tail_with(head, h.volume_len, h.more_volumes, h.quick_open) {
                 Ok(tail) => {
                     let state = if tail.exact {
-                        ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Tail))
+                        ByteState::Inferred(Inferred::Header(HeaderSource::Tail))
                     } else {
                         let doubt = tail.doubt.unwrap_or(TailDoubt::UnexpectedPadding);
                         gap(HeaderGap::Doubtful(HeaderDoubt::Tail(doubt)))
@@ -1597,6 +1724,8 @@ impl<'m> ContainerRebuilder<'m> {
             .iter()
             .filter_map(|c| CrcAffine::new(c, &p, out, &options.known).map(|a| (a, c.crc32)))
             .collect();
+        // a check over inferred bytes picks only as surely as they are right
+        let over_inferred = checks.iter().any(|(a, _)| a.inferred);
         let mut accept = options.accept.as_deref_mut();
         let searched = !checks.is_empty() || accept.is_some();
         // every padding is tried; the bytes rebuilt are those all passing candidates agree on
@@ -1649,14 +1778,18 @@ impl<'m> ContainerRebuilder<'m> {
             let state = match first {
                 Some(blk) if passing == 1 || agree[i] => {
                     out.write(o, &blk[i..i + 1]);
-                    ByteState::Rebuilt(Rebuilt::CbcFinal { pad: pad as u8, searched: true })
+                    if over_inferred {
+                        ByteState::Inferred(Inferred::Crc { candidates: 1 << (8 * pad) })
+                    } else {
+                        ByteState::Rebuilt(Rebuilt::CbcFinal { pad: pad as u8, searched: true })
+                    }
                 }
                 Some(_) => ByteState::Missing(Missing::FinalPaddingAmbiguous { pad: pad as u8, candidates: passing }),
                 None => ByteState::Missing(Missing::FinalPadding { pad: pad as u8, searched }),
             };
             out.set(o..o + 1, Some(p.member), output, state);
         }
-        if let Some(blk) = found {
+        if let Some(blk) = found.filter(|_| !over_inferred) {
             let b = p.output.start / 16;
             self.chain.entry(p.stream).or_default().insert(b, blk);
         }
@@ -1886,7 +2019,8 @@ impl Candidates {
         let len = usize::try_from(range.end - range.start).ok()?;
         let mut base = Vec::new();
         base.try_reserve_exact(len).ok()?;
-        let mut doubt = vec![false; len];
+        // the doubtful stretches, sorted and joined where they touch (offsets within the range)
+        let mut doubt: Vec<Range<usize>> = Vec::new();
         let mut used_known = false;
         let first = view.regions.partition_point(|r| r.range.end <= range.start);
         for r in view.regions[first..].iter().take_while(|r| r.range.start < range.end) {
@@ -1896,7 +2030,11 @@ impl Candidates {
                 ByteState::Rebuilt(_) | ByteState::Inferred(_) => base.extend_from_slice(slice),
                 s if is_doubt(s) => {
                     base.extend_from_slice(slice);
-                    doubt[(a - range.start) as usize..(b - range.start) as usize].fill(true);
+                    let (from, to) = ((a - range.start) as usize, (b - range.start) as usize);
+                    match doubt.last_mut() {
+                        Some(last) if last.end == from => last.end = to,
+                        _ => doubt.push(from..to),
+                    }
                 }
                 _ => {
                     used_known = true;
@@ -1907,8 +2045,8 @@ impl Candidates {
         if base.len() != len {
             return None;
         }
-        // every doubtful byte is one guess's, as written
-        let mut covered = vec![false; len];
+        // every guess lies in doubtful bytes, as written, and no two overlap; the stretches they cover, joined
+        let mut covered: Vec<Range<usize>> = Vec::new();
         let mut fields = Vec::new();
         let first = view.guesses.partition_point(|g| g.at.saturating_add(view.guess_max) <= range.start);
         for g in view.guesses[first..].iter().take_while(|g| g.at < range.end) {
@@ -1919,13 +2057,15 @@ impl Candidates {
             }
             let (from, to) = ((a - range.start) as usize, (b - range.start) as usize);
             let (ga, gb) = ((a - g.at) as usize, (b - g.at) as usize);
-            if covered[from..to].iter().any(|&c| c)
-                || !doubt[from..to].iter().all(|&d| d)
-                || base[from..to] != g.cands[0][ga..gb]
-            {
+            let k = doubt.partition_point(|d| d.end <= from);
+            let in_doubt = doubt.get(k).is_some_and(|d| d.start <= from && to <= d.end);
+            if covered.last().is_some_and(|c| c.end > from) || !in_doubt || base[from..to] != g.cands[0][ga..gb] {
                 return None;
             }
-            covered[from..to].fill(true);
+            match covered.last_mut() {
+                Some(last) if last.end == from => last.end = to,
+                _ => covered.push(from..to),
+            }
             if mode == Mode::Crc {
                 match g.crc_use {
                     CrcUse::Yes => {}
@@ -1939,8 +2079,16 @@ impl Candidates {
             }
             fields.push(Field { at: from, form: g.form, cands: g.cands.iter().map(|x| x[ga..gb].to_vec()).collect() });
         }
-        if doubt.iter().zip(&covered).any(|(&d, &c)| d && !c) || (fields.is_empty() && mode == Mode::Crc) {
-            return None;
+        // A CRC32 confirms guesses only: every doubtful byte must be one's. The caller's test sees every byte, so
+        // doubtful bytes without a guess (RAR 5.0 head and tail doubts) take part as written.
+        if mode == Mode::Crc {
+            let all_covered = doubt.iter().all(|d| {
+                let k = covered.partition_point(|c| c.end <= d.start);
+                covered.get(k).is_some_and(|c| c.start <= d.start && d.end <= c.end)
+            });
+            if !all_covered || fields.is_empty() {
+                return None;
+            }
         }
         // the choices of each form: known bytes over a guess rule out the candidates that differ from them, and
         // choices giving the same bytes in every guess of the form are one
@@ -2198,9 +2346,10 @@ impl Out {
     }
 
     /// Rebuilds every inferred byte of the call: [`RebuildOptions::confirm`] passed them.
-    fn prove_inferred(&mut self) {
+    /// The caller's test passed the call's range as written: its inferred and doubtful bytes are rebuilt.
+    fn prove_written(&mut self) {
         for r in &mut self.regions {
-            if matches!(r.state, ByteState::Inferred(_)) {
+            if matches!(r.state, ByteState::Inferred(_)) || is_doubt(&r.state) {
                 r.state = ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed));
             }
         }
@@ -2748,6 +2897,8 @@ fn zero_bytes(n: u64) -> Gf2 {
 /// A check's CRC32 as `base ^ sum of contributions` of the final block's bytes in its range.
 struct CrcAffine {
     base: u32,
+    /// Inferred bytes (a RAR 5.0 tail, say) are among the other bytes: a pick is only as good as they are.
+    inferred: bool,
     /// Per block byte index and bit: its effect on the CRC, or all zero when the byte is outside the range.
     effect: [[u32; 8]; 16],
 }
@@ -2767,15 +2918,23 @@ impl CrcAffine {
         if inside.is_empty() || usize::try_from(len).is_err() {
             return None;
         }
-        // every other byte of the range must be rebuilt here or known
+        // every other byte of the range must be rebuilt or inferred here, or known
         let mut bytes = vec![0u8; len as usize];
+        let mut inferred = false;
         for (k, slot) in bytes.iter_mut().enumerate() {
             let o = range.start + k as u64;
             if inside.iter().any(|&(_, at)| at == k as u64) {
                 continue;
             }
-            let rebuilt = if check.volume == out.volume { out.rebuilt_byte(o) } else { None };
-            *slot = rebuilt.or_else(|| known_byte(known, check.volume, o))?;
+            let here = if check.volume == out.volume { out.rebuilt_byte(o) } else { None };
+            *slot = match here.or_else(|| known_byte(known, check.volume, o)) {
+                Some(b) => b,
+                None => {
+                    let b = if check.volume == out.volume { out.written_byte(o) } else { None }?;
+                    inferred = true;
+                    b
+                }
+            };
         }
         let base = crate::crc32::hash(&bytes);
         let mut effect = [[0u32; 8]; 16];
@@ -2787,7 +2946,7 @@ impl CrcAffine {
                 *slot = gf2_apply(&m, crc_table(1 << bit));
             }
         }
-        Some(Self { base, effect })
+        Some(Self { base, inferred, effect })
     }
 
     fn crc(&self, blk: &[u8; 16]) -> u32 {
@@ -2822,7 +2981,7 @@ mod tests {
                 *slot = gf2_apply(&m, crc_table(1 << bit));
             }
         }
-        let affine = CrcAffine { base, effect };
+        let affine = CrcAffine { base, inferred: false, effect };
         let blk: [u8; 16] = data[at..at + 16].try_into().unwrap();
         assert_eq!(affine.crc(&blk), crate::crc32::hash(&data));
         data[at + 5] ^= 0x41;

@@ -542,12 +542,15 @@ fn split_zip_local_headers_rebuild_from_the_central_directory() {
     let got = rebuild(&map, None, &outs, vol, 0, sib_of(vec![directory_part(&map, &vols)], vol.len()));
     let t = tally(&got, vol);
     assert!(t.missing.is_empty() && t.doubtful > 0 && t.doubtful == t.doubtful_right, "{t:?}");
-    // the spanning signature and the local header's: the format's
+    // the spanning signature, as the walk read it: the format's; the local header's signature, which only the
+    // directory places here (the map forgot its walk), inferred
     let first = &got.regions[0];
     assert_eq!(
         (first.range.clone(), first.state.clone()),
-        (0..8, ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Fixed)))
+        (0..4, ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Fixed)))
     );
+    assert_eq!(got.regions[1].range.start, 4);
+    assert_eq!(state_at(&got, 4), ByteState::Inferred(Inferred::Header(HeaderSource::Directory)));
     let got = rebuild_checked(
         &map,
         &outs,
@@ -1887,7 +1890,145 @@ fn inferred_bytes_are_written_but_not_counted_rebuilt() {
     let mut rb = ContainerRebuilder::new(&map, None);
     let mut options = RebuildOptions::new().siblings(sib_of(siblings(&map, &vols, 1), vol.len())).confirm(&mut test);
     let got = rb.rebuild(1, 0..vol.len() as u64, &mut held_of(&outs), &mut options).unwrap();
-    tally(&got, vol);
+    let t = tally(&got, vol);
+    assert_eq!((t.inferred, t.doubtful), (0, 0), "{t:?}");
+    assert_eq!(t.rebuilt, vol.len() as u64);
     assert!(got.complete());
     assert_eq!(state_at(&got, 7), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed)));
+    // a test that passes nothing leaves them inferred
+    let mut reject = |_: &zipfast::map::Candidate<'_>| false;
+    let mut rb = ContainerRebuilder::new(&map, None);
+    let mut options = RebuildOptions::new().siblings(sib_of(siblings(&map, &vols, 1), vol.len())).confirm(&mut reject);
+    let got = rb.rebuild(1, 0..vol.len() as u64, &mut held_of(&outs), &mut options).unwrap();
+    assert_eq!(tally(&got, vol).inferred, t_inferred_before(&map, &vols, &outs));
+}
+
+/// How many bytes of `stored_rar4`'s volume 1 are inferred without a test.
+fn t_inferred_before(map: &MemberMap, vols: &[Vec<u8>], outs: &[Vec<u8>]) -> u64 {
+    let vol = &vols[1];
+    tally(&rebuild(map, None, outs, vol, 1, sib_of(siblings(map, vols, 1), vol.len())), vol).inferred
+}
+
+/// Checks only that no rebuilt byte differs from the volume: in a hostile set inferred bytes may.
+fn rebuilt_right(got: &RebuiltRange, volume: &[u8]) {
+    for r in &got.regions {
+        if let ByteState::Rebuilt(how) = &r.state {
+            let bytes =
+                &got.bytes[(r.range.start - got.range.start) as usize..(r.range.end - got.range.start) as usize];
+            assert_eq!(bytes, &volume[r.range.start as usize..r.range.end as usize], "{:?} ({how:?})", r.range);
+        }
+    }
+}
+
+#[test]
+fn a_rar4_signature_the_walk_found_past_the_start_is_never_rebuilt() {
+    let (vols, honest, _) = stored_rar4();
+    assert!(honest.signatures.iter().all(|s| *s == Some(0)), "{:?}", honest.signatures);
+    // A hostile set: the siblings' main headers 7 bytes longer (left-over bytes inside their declared size), and
+    // volume 1 with 7 junk bytes before its signature, so its first file header lies where the siblings' main
+    // header ends.
+    let k = 7usize;
+    let mut hostile = vols.clone();
+    for (j, vol) in hostile.iter_mut().enumerate() {
+        if j == 1 {
+            let mut x = vec![0x55u8; k];
+            x.extend_from_slice(vol);
+            *vol = x;
+            continue;
+        }
+        let mut main = vol[7..20].to_vec();
+        let size = u16::from_le_bytes([main[5], main[6]]) + k as u16;
+        main[5..7].copy_from_slice(&size.to_le_bytes());
+        main.extend(vec![0; k]);
+        reseal(&mut main);
+        let mut x = vol[..7].to_vec();
+        x.extend(main);
+        x.extend_from_slice(&vol[20..]);
+        *vol = x;
+    }
+    let map = MemberMap::from_memory(&refs(&hostile), "stored.part1.rar", None).unwrap();
+    assert_eq!(map.signatures.get(1), Some(&Some(k as u64)));
+    assert_eq!(map.signatures.first(), Some(&Some(0)));
+    let outs = outputs(&map, &hostile, |_| None);
+    let vol = &hostile[1];
+    let got = rebuild(&map, None, &outs, vol, 1, sib_of(siblings(&map, &hostile, 1), vol.len()));
+    rebuilt_right(&got, vol);
+    // the signature and main header are written where the siblings' layout puts them, as inferred bytes only
+    assert_eq!(state_at(&got, 0), ByteState::Inferred(Inferred::Header(HeaderSource::Sibling)));
+    assert_ne!(&got.bytes[..k], &vol[..k]);
+}
+
+#[test]
+fn a_spanning_signature_the_walk_did_not_read_is_inferred() {
+    let (vols, mut map, outs) = zip_set("zip-split", &["stored.z01", "stored.z02", "stored.zip"], None);
+    assert_eq!(map.zip_layout, Some(zipfast::map::ZipLayout::Spanned { marker: true }));
+    let vol = &vols[0];
+    let held = || {
+        let mut held = siblings(&map, &vols, 0);
+        held.push(directory_part(&map, &vols));
+        held
+    };
+    let got = rebuild(&map, None, &outs, vol, 0, sib_of(held(), vol.len()));
+    assert_eq!(state_at(&got, 0), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Fixed)));
+    // as a map would have it whose walk did not see the marker: the layout alone implies it
+    let held = held();
+    map.zip_layout = Some(zipfast::map::ZipLayout::Spanned { marker: false });
+    let got = rebuild(&map, None, &outs, vol, 0, sib_of(held, vol.len()));
+    tally(&got, vol);
+    assert_eq!(state_at(&got, 0), ByteState::Inferred(Inferred::Header(HeaderSource::Fixed)));
+}
+
+/// A live map of a whole set: every volume's bytes given at once, with their lengths.
+fn live_map(vols: &[Vec<u8>]) -> MemberMap {
+    use zipfast::map::{ArticleBuffer, ZipLiveMap, ZipLiveOptions, ZipLiveWait};
+    let mut articles = ArticleBuffer::new(1 << 30);
+    let mut live = ZipLiveMap::new(ZipLiveOptions::new());
+    for (v, b) in vols.iter().enumerate() {
+        articles.insert(v as u32, 0, b).unwrap();
+        live.set_volume_len(v as u32, b.len() as u64).unwrap();
+    }
+    let status = live.advance(&mut articles).unwrap();
+    assert_eq!(status.wait, ZipLiveWait::Done, "{status:?}");
+    live.map()
+}
+
+#[test]
+fn a_live_zip_map_rebuilds_headers_as_the_directory_walk_does() {
+    let sets: [(&str, &[&str]); 3] = [
+        ("zip-split", &["stored.z01", "stored.z02", "stored.zip"]),
+        ("zip-bytesplit", &["bytesplit.zip.001", "bytesplit.zip.002", "bytesplit.zip.003", "bytesplit.zip.004"]),
+        ("zip-rename", &["plain.zip"]),
+    ];
+    for (dir, names) in sets {
+        let vols = read_set(dir, names);
+        let walked = MemberMap::from_memory(&refs(&vols), names[0], None).unwrap();
+        let live = live_map(&vols);
+        // the same layout, local header offsets and walked local headers
+        assert_eq!(live.zip_layout, walked.zip_layout, "{dir}");
+        assert_eq!(live.members.len(), walked.members.len());
+        for (l, w) in live.members.iter().zip(&walked.members) {
+            assert!(l.zip_local.is_some(), "{dir}: the live walk reads every local header");
+            assert_eq!(l.zip_local, w.zip_local, "{dir}");
+            assert_eq!(l.pieces.first().map(|p| p.header.clone()), w.pieces.first().map(|p| p.header.clone()));
+        }
+        let outs = outputs(&walked, &vols, |_| None);
+        for v in 0..vols.len() as u32 {
+            let vol = &vols[v as usize];
+            let mut held = siblings(&live, &vols, v);
+            held.push(directory_part(&live, &vols));
+            let got = rebuild(&live, None, &outs, vol, v, sib_of(held.clone(), vol.len()));
+            let t = tally(&got, vol);
+            assert_eq!(t.doubtful, t.doubtful_right, "{dir} {v}: {t:?}");
+            // the walked local headers' fixed fields are certain
+            for r in local_ranges(&live, v) {
+                if (r.start > 0 || v == 0) && r.end - r.start >= 30 {
+                    assert_eq!(state_at(&got, r.start + 4), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Map)));
+                }
+            }
+            // and the same bytes as from the directory walk's map
+            let other = rebuild(&walked, None, &outs, vol, v, sib_of(held, vol.len()));
+            assert_eq!(got.bytes, other.bytes, "{dir} {v}");
+            assert_eq!(got.regions, other.regions, "{dir} {v}");
+        }
+    }
 }

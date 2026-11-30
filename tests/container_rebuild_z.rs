@@ -139,7 +139,8 @@ fn assert_exact(got: &RebuiltRange, volume: &[u8], what: &str) -> u64 {
     let mut n = 0;
     let mut wrong = 0u64;
     for r in &got.regions {
-        if matches!(r.state, ByteState::Rebuilt(_)) {
+        // rebuilt and inferred (RAR 5.0 heads and tails) bytes: none may differ in these honest sets
+        if matches!(r.state, ByteState::Rebuilt(_) | ByteState::Inferred(_)) {
             for o in r.range.clone() {
                 if got.bytes[(o - got.range.start) as usize] != volume[o as usize] {
                     wrong += 1;
@@ -148,7 +149,7 @@ fn assert_exact(got: &RebuiltRange, volume: &[u8], what: &str) -> u64 {
             n += r.range.end - r.range.start;
         }
     }
-    assert_eq!(wrong, 0, "{what}: rebuilt bytes differ from the volume");
+    assert_eq!(wrong, 0, "{what}: rebuilt or inferred bytes differ from the volume");
     assert!(got.conflicts.is_empty(), "{what}: {:?}", got.conflicts);
     n
 }
@@ -218,7 +219,8 @@ fn whole_volumes(set: &Set) {
         let data_rebuilt: u64 = got
             .regions
             .iter()
-            .filter(|r| matches!(r.state, ByteState::Rebuilt(_)))
+            // a final block picked by a CRC over the inferred tail is inferred
+            .filter(|r| matches!(r.state, ByteState::Rebuilt(_) | ByteState::Inferred(_)))
             .map(|r| data.iter().map(|d| overlap(d, &r.range)).sum::<u64>())
             .sum();
         assert_eq!(data_rebuilt, data_len, "{} volume {v}: all member data rebuilt ({})", set.name, summary(&got));
