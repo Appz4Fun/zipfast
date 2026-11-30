@@ -139,7 +139,8 @@ fn assert_exact(got: &RebuiltRange, volume: &[u8], what: &str) -> u64 {
     let mut n = 0;
     let mut wrong = 0u64;
     for r in &got.regions {
-        if matches!(r.state, ByteState::Rebuilt(_)) {
+        // rebuilt and inferred (RAR 5.0 heads and tails) bytes: none may differ in these honest sets
+        if matches!(r.state, ByteState::Rebuilt(_) | ByteState::Inferred(_)) {
             for o in r.range.clone() {
                 if got.bytes[(o - got.range.start) as usize] != volume[o as usize] {
                     wrong += 1;
@@ -148,7 +149,7 @@ fn assert_exact(got: &RebuiltRange, volume: &[u8], what: &str) -> u64 {
             n += r.range.end - r.range.start;
         }
     }
-    assert_eq!(wrong, 0, "{what}: rebuilt bytes differ from the volume");
+    assert_eq!(wrong, 0, "{what}: rebuilt or inferred bytes differ from the volume");
     assert!(got.conflicts.is_empty(), "{what}: {:?}", got.conflicts);
     n
 }
@@ -211,15 +212,15 @@ fn whole_volumes(set: &Set) {
                 at = at.max(d.end);
             }
         }
-        let mut options =
-            RebuildOptions { headers: Some(headers), checks: set.checks(vi), known, ..Default::default() };
+        let mut options = RebuildOptions::new().headers(headers).checks(set.checks(vi)).known(known);
         let got = rb.rebuild(vi, 0..vol.len() as u64, &mut held, &mut options).unwrap();
         let ok = assert_exact(&got, vol, &format!("{} volume {v}", set.name));
         let data_len: u64 = data.iter().map(|d| d.end - d.start).sum();
         let data_rebuilt: u64 = got
             .regions
             .iter()
-            .filter(|r| matches!(r.state, ByteState::Rebuilt(_)))
+            // a final block picked by a CRC over the inferred tail is inferred
+            .filter(|r| matches!(r.state, ByteState::Rebuilt(_) | ByteState::Inferred(_)))
             .map(|r| data.iter().map(|d| overlap(d, &r.range)).sum::<u64>())
             .sum();
         assert_eq!(data_rebuilt, data_len, "{} volume {v}: all member data rebuilt ({})", set.name, summary(&got));
@@ -289,7 +290,7 @@ fn holes(set: &Set) {
     assert_exact(&got, vol, "after the hole");
     let chain = got.len_where(|s| *s == ByteState::Missing(Missing::Chain));
     let known = vec![KnownBytes { volume: v, offset: from - 64, bytes: &vol[from as usize - 64..from as usize] }];
-    let mut options = RebuildOptions { known, ..Default::default() };
+    let mut options = RebuildOptions::new().known(known);
     let got2 = rb.rebuild(v, range.clone(), &mut held, &mut options).unwrap();
     let n = assert_exact(&got2, vol, "after the hole, with known bytes");
     let want: u64 = set.data(v).iter().map(|d| overlap(d, &range)).sum();
@@ -312,7 +313,7 @@ fn compressed(set: &Set) {
     let mut held = set.held_members(None);
     let (mut unneeded, mut total) = (0, 0);
     for (v, vol) in set.vols.iter().enumerate() {
-        let mut options = RebuildOptions { plans: &plans, ..Default::default() };
+        let mut options = RebuildOptions::new().plans(&plans);
         let got = rb.rebuild(v as u32, 0..vol.len() as u64, &mut held, &mut options).unwrap();
         assert_eq!(got.rebuilt_len(), 0);
         unneeded += got.unneeded_len();

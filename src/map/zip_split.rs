@@ -130,6 +130,8 @@ enum Step {
     Open,
     /// Gathering the fixed local header.
     Header,
+    /// Gathering the local header's name and extra field (after the fixed header, kept in the scratch buffer).
+    Extra { header: LocalHeader },
     /// Finding where the data starts.
     Data { header: LocalHeader },
     /// Placing the data on the volumes it crosses.
@@ -201,11 +203,18 @@ pub(super) struct ZipSplitWalker {
     handles: u64,
     /// Where each local header and the central directory start, in order: a member's data must end before the next.
     starts: Vec<Pos>,
+    /// Volume 0 starts with the spanning signature (read by the format detection).
+    marker: bool,
+    /// The current entry's local WinZip AES field, once its local extra field was read.
+    local_aes: Option<Option<(u8, u16, u16)>>,
 }
 
 impl ZipSplitWalker {
-    pub(super) fn new(usage: Usage, options: &MapOptions) -> Self {
+    /// `marker`: volume 0 was read to start with the spanning signature.
+    pub(super) fn new(usage: Usage, options: &MapOptions, marker: bool) -> Self {
         Self {
+            marker,
+            local_aes: None,
             usage,
             limits: zip_limits(&options.limits),
             first_name: options.first_name.clone(),
@@ -736,6 +745,10 @@ impl ZipSplitWalker {
             volumes: self.last.map_or(0, |last| last + 1),
             members: std::mem::take(&mut self.members),
             folders: Vec::new(),
+            seven_zip: None,
+            zip_layout: Some(super::ZipLayout::Spanned { marker: self.marker }),
+            end_blocks: Vec::new(),
+            signatures: Vec::new(),
         }
     }
 
@@ -748,7 +761,9 @@ impl ZipSplitWalker {
         pieces: Vec<ZipPiece>,
         complete: bool,
     ) -> Result<(), MapError> {
-        let member = zip_member(&self.usage, self.members.len() as u64, entry, local, prefix, pieces, complete)?;
+        let local_aes = self.local_aes.take();
+        let ordinal = self.members.len() as u64;
+        let member = zip_member(&self.usage, ordinal, entry, local, local_aes, prefix, pieces, complete)?;
         self.members.push(member);
         self.scratch.clear();
         let Phase::Locals { index, step, .. } = &mut self.phase else { unreachable!() };
@@ -798,10 +813,31 @@ impl ZipSplitWalker {
                 Gathered::Full => {
                     let header =
                         LocalHeader::parse(&self.scratch).map_err(|_| malformed(disk, "local header signature"))?;
-                    self.scratch.clear();
-                    self.set_step(Step::Data { header });
+                    // the name and extra field follow, gathered on into the scratch buffer
+                    self.set_step(Step::Extra { header });
                 }
             },
+            Step::Extra { header } => {
+                let names = usize::from(header.name_len);
+                let want = LOCAL_HEADER_LEN + names + usize::from(header.extra_len);
+                match self.gather(input, cx, want, last)? {
+                    Gathered::Pending => {
+                        self.set_step(Step::Extra { header });
+                        return Ok(Some(Poll::Pending));
+                    }
+                    Gathered::Missing(v) => {
+                        self.problem(MapEnd::MissingVolume { volume: v });
+                        self.push_member(&entry, Some(&header), None, Vec::new(), false)?;
+                    }
+                    Gathered::Eof => return self.cut(disk, entry.local_at, last),
+                    Gathered::Full => {
+                        let extra = self.scratch.get(LOCAL_HEADER_LEN + names..want).unwrap_or_default();
+                        self.local_aes = Some(super::zip_live::aes_info(extra));
+                        self.scratch.clear();
+                        self.set_step(Step::Data { header });
+                    }
+                }
+            }
             Step::Data { header } => {
                 let skip = (LOCAL_HEADER_LEN + usize::from(header.name_len) + usize::from(header.extra_len)) as u64;
                 match self.advance(input, cx, local_at, skip, last)? {
@@ -1202,7 +1238,7 @@ pub(crate) fn from_tail(tail: &[u8], len: u64, options: &MapOptions) -> Result<T
     let mut members = Vec::new();
     members.try_reserve_exact(found.entries.len()).map_err(|_| malformed(last, "ZIP directory allocation"))?;
     for (i, e) in found.entries.iter().enumerate() {
-        members.push(zip_member(&usage, i as u64, &e.entry, None, None, Vec::new(), true)?);
+        members.push(zip_member(&usage, i as u64, &e.entry, None, None, None, Vec::new(), true)?);
     }
     let directory = found.directory_range.clone();
     Ok(TailZip::Found(Box::new(TailDirectory {

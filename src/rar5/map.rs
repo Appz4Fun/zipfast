@@ -93,6 +93,10 @@ pub(crate) struct RarWalker {
     rar5_keys: Option<(u8, [u8; 16], crate::crypto::Rar5Keys)>,
     rar4_keys: Option<([u8; 8], [u8; 16], [u8; 16])>,
     members: Vec<MapMember>,
+    /// Each volume's end of archive block offset, where the walk read one.
+    end_blocks: Vec<Option<crate::map::EndBlock>>,
+    /// each volume's signature offset, where the scan found it
+    signatures: Vec<Option<u64>>,
     open: Option<PhysicalMember>,
     /// Single-volume mode: one volume, read without regard to its position.
     single: Option<Box<Single>>,
@@ -124,6 +128,8 @@ impl RarWalker {
             rar5_keys: None,
             rar4_keys: None,
             members: Vec::new(),
+            end_blocks: Vec::new(),
+            signatures: Vec::new(),
             open: None,
             single: single.then(Box::default),
         }
@@ -176,6 +182,10 @@ impl RarWalker {
             },
             members: std::mem::take(&mut self.members),
             folders: Vec::new(),
+            seven_zip: None,
+            zip_layout: None,
+            end_blocks: std::mem::take(&mut self.end_blocks),
+            signatures: std::mem::take(&mut self.signatures),
         })
     }
 
@@ -319,6 +329,15 @@ impl RarWalker {
             if scanning && !self.parser.scanning() {
                 // The signature is behind us: the first header starts where it ends.
                 self.header_start = Some(self.parser.header_offset());
+                if let (Ok(v), Some(at)) = (usize::try_from(self.volume), self.parser.signature_offset()) {
+                    if self.signatures.len() <= v {
+                        if self.signatures.try_reserve(v + 1 - self.signatures.len()).is_err() {
+                            return Err(self.allocation());
+                        }
+                        self.signatures.resize(v + 1, None);
+                    }
+                    self.signatures[v] = Some(at);
+                }
             }
             let progressed = used > 0 || matches!(step, ParserStep::Frame(_) | ParserStep::LegacyKeyRequired { .. });
             match step {
@@ -506,6 +525,19 @@ impl RarWalker {
                         single.first_volume = number == 0;
                     }
                     return Ok(Some(self.finish_volume(VolumeEnd::Complete)));
+                }
+                if let Ok(v) = usize::try_from(self.volume) {
+                    if self.end_blocks.len() <= v {
+                        if self.end_blocks.try_reserve(v + 1 - self.end_blocks.len()).is_err() {
+                            return Err(self.allocation());
+                        }
+                        self.end_blocks.resize(v + 1, None);
+                    }
+                    self.end_blocks[v] = Some(crate::map::EndBlock {
+                        offset: frame.extent.start,
+                        size: frame.extent.end.saturating_sub(frame.extent.start),
+                        flags: frame.end_record.as_ref().map(|r| r.flags),
+                    });
                 }
                 if more_volumes {
                     self.volume = self.volume.checked_add(1).ok_or_else(|| {
@@ -798,6 +830,7 @@ impl RarWalker {
             folder: None,
             dictionary: (!header.is_dir() && header.dictionary > 0).then_some(header.dictionary),
             unpack_version: header.rar4.map(|r| r.unpack_version),
+            zip_local: None,
         };
         self.members.try_reserve(1).map_err(|_| self.allocation())?;
         self.members.push(member);

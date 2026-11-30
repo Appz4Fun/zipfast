@@ -87,6 +87,10 @@ See [workspace integration](docs/zipview-workspace.md) for Git dependencies, bui
 - Rebuilding a lost RAR 4.x volume end (`zipfast::rar5::rebuild_rar4_volume_tail`): the 20-byte end of archive
   block after the last file's data, with its CRC32 of the volume's bytes and its volume number, exactly as rar wrote
   it; see [RAR 4.x volume tails](docs/rar4-volume-tail.md).
+- Rebuilding a dead volume (`zipfast::map::ContainerRebuilder`): a stored or AES-stored copy's volume bytes from
+  output already held, with RAR 5.0 headers from the volume's own surviving bytes and RAR 4.x, ZIP and 7z headers
+  from the member map and the set's other volumes' headers; every byte is reported rebuilt, doubtful or missing, and
+  why; see [container rebuilds](docs/container-rebuild.md).
 - Rebuilding encrypted stored data (`zipfast::crypto::rebuild_cbc`): the exact AES-CBC ciphertext of a RAR 5.0, 7z or
   RAR 3.x/4.x encrypted stored member for a range of its plaintext, from the previous ciphertext block, checked
   against the intact bytes after it; see [rebuilding encrypted data](docs/cbc-rebuild.md).

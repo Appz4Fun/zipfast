@@ -69,8 +69,18 @@ salt in every header costs one derivation.
 
 ## The map
 
-`MemberMap { format, header_encrypted, header_cipher, complete, end, volumes, members, folders }` (`folders` is
-empty except for 7z).
+`MemberMap { format, header_encrypted, header_cipher, complete, end, volumes, members, folders, seven_zip, zip_layout, end_blocks, signatures }`
+(`folders` is empty except for 7z). `seven_zip` is a 7z map's `SevenZipLayout { start, volume_lens }`: the signature
+header as read (`sevenzip::header::StartHeader`) and the lengths of the volumes opened; None for other formats and
+for a 7z map read without its signature header. [Container rebuilds](container-rebuild.md#headers-7z) rebuild the
+signature header from it. `zip_layout` is a ZIP map's `ZipLayout`: `Single`, `Spanned { marker }` (`.z01` ... `.zip`, each
+disk's own offsets; `marker`: the walk read the spanning signature at the first disk's start) or `ByteSplit { volume_lens, local_starts }` (`.zip.001` ..., the joined archive's offsets, and
+each member's local header offset in it); None for other formats. `end_blocks` is a RAR map's end of archive block
+per volume, where the walk read one: `EndBlock { offset, size, flags }` (a service block may lie between the last data
+and it); empty for other formats. `signatures` is a RAR map's signature offset per volume, where the walk's scan found
+it (0 unless a self-extracting module or other bytes lie before it); empty for other formats. A live ZIP map
+(`ZipLiveMap::map`) fills `zip_layout` once its walk shows the layout and `zip_local` for every member.
+[Container rebuilds](container-rebuild.md#headers-zip) place local headers and descriptors by it.
 
 `MapMember` carries the ordinal, `raw_name` (bytes as stored; for ZIP, the UTF-8 bytes of the decoded name) and
 `name` (decoded, when it decodes), `is_dir`,
@@ -81,6 +91,15 @@ seen), `mtime`, `dos_time` (RAR 4.x: the header's DOS date and time as stored, a
 `mtime` is None; None for other formats), `attributes`, `unix_mode` and `complete`, its `pieces`, `folder` (7z
 only: the folder and substream offset), and `dictionary` (RAR only: the dictionary size the member's header
 declares, also behind `-hp`, which a decoder restarted inside the member needs; None for directories, ZIP and 7z).
+For ZIP, `zip_local` is the local header's 26 fixed bytes as the walk read them (`ZipLocalHeader { version_needed,
+flags, method, mod_time, mod_date, crc32, packed_size, unpacked_size, name_len, extra_len }`, with `bytes()` giving
+the 30-byte header up to the name), None when the walk did not read it (the directory alone placed the member) and
+for other formats. Container rebuilds take the walked fields as certain and the directory's only as guesses. A ZIP member whose walked local
+header names another method or other encryption flags (bits 0 and 6) than its directory record, or whose local
+WinZip AES extra field differs from the directory's in strength or real method or is on one side only, has
+`mapping` `None` and no `cipher`: which bytes its data is cannot be told (the live walk refuses such a set). The
+walks read each local extra field for this (charged to the header byte budget); an AES member whose local extra
+field was not read (its volume missing) is not mapped either.
 
 `MapPiece` is one part header: `volume`, `packed` (data bytes in that volume), `header` (the header's wire extent,
 including the IV and padding of an encrypted header, or a ZIP local header with its name and extra field; empty for

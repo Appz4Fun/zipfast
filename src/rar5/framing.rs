@@ -119,6 +119,8 @@ pub(crate) struct HeaderParser {
     counted: bool,
     failed: bool,
     signature: Option<SignatureParser>,
+    /// Where the signature scan found the signature's end, once it has.
+    signature_end: Option<u64>,
     fault_path_admitted: bool,
     format: RarFormat,
     rar4_main: Option<MainHeader>,
@@ -169,6 +171,7 @@ impl HeaderParser {
             counted: false,
             failed: false,
             signature: None,
+            signature_end: None,
             fault_path_admitted: false,
             format: RarFormat::Rar5,
             rar4_main: None,
@@ -269,6 +272,14 @@ impl HeaderParser {
     /// Where the header being parsed starts (after the signature scan, the end of the signature).
     pub(crate) fn header_offset(&self) -> u64 {
         self.at
+    }
+    /// Where the signature scan found the signature (RAR 4.x: 7 bytes, RAR 5.0: 8 bytes), once it has.
+    pub(crate) fn signature_offset(&self) -> Option<u64> {
+        let len = match self.format {
+            RarFormat::Rar4 => 7,
+            RarFormat::Rar5 => 8,
+        };
+        self.signature_end.and_then(|end| end.checked_sub(len))
     }
     /// Whether the parser is still looking for the archive signature.
     pub(crate) fn scanning(&self) -> bool {
@@ -464,6 +475,7 @@ impl HeaderParser {
             if let Some((at, format)) = found {
                 self.set_format(format);
                 self.signature = None;
+                self.signature_end = Some(at);
                 self.at = at;
                 let (n, step) = self.advance_core_budget(&bytes[used..], budget)?;
                 return Ok((used + n, step));

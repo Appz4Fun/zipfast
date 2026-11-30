@@ -89,4 +89,5 @@ the WinRAR set in `tests/fixtures/rar4-volumes`, and rar 6.24's old-style `.rNN`
 `tests/fixtures/rar4-archiver`. It also covers each doubt and refusal, and reads the stored and AES sets without
 their last volume and without its end block.
 
-`ContainerRebuilder` still rebuilds only RAR 5.0 headers (`HeaderGap::NotRar5` for RAR 4.x).
+`ContainerRebuilder` rebuilds a RAR 4.x volume's end block, with its main and file headers, from the map and the
+set's other volumes (`RebuildOptions::siblings`); see [container rebuilds](container-rebuild.md#headers-rar-4x).

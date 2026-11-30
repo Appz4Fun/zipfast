@@ -596,6 +596,8 @@ pub struct ZipLiveMap {
     /// volume 0 starts with the spanning signature `PK\x07\x08` (an Info-ZIP split set; the single-segment
     /// marker `PK00` does not count)
     marker: bool,
+    /// whether the directory read says a byte split (disk 0 throughout, logical offsets), once its end record is read
+    byte_split: Option<bool>,
     /// the map end of a stopped walk
     failed_at: Option<MapEnd>,
     status: ZipLiveStatus,
@@ -617,7 +619,7 @@ fn find_extra(extra: &[u8], id: u16) -> Option<&[u8]> {
 }
 
 /// The WinZip AES extra field's (strength, vendor version, real method), when valid.
-fn aes_info(extra: &[u8]) -> Option<(u8, u16, u16)> {
+pub(super) fn aes_info(extra: &[u8]) -> Option<(u8, u16, u16)> {
     let body = find_extra(extra, EXTRA_AES)?;
     if body.len() < 7 || &body[2..4] != b"AE" || !(1..=3).contains(&body[4]) {
         return None;
@@ -703,6 +705,7 @@ impl ZipLiveMap {
             budget,
             last_volume: None,
             marker: false,
+            byte_split: None,
             failed_at: None,
             status: ZipLiveStatus::default(),
         }
@@ -889,15 +892,36 @@ impl ZipLiveMap {
             (None, true) => MapEnd::Complete,
             (None, false) => MapEnd::Walking { frontier, at: self.locate(frontier) },
         };
+        let volumes = self.last_volume.map_or(fv.saturating_add(1), |v| v.saturating_add(1));
         MemberMap {
             format: MapFormat::Zip,
             header_encrypted: false,
             header_cipher: None,
             complete: end == MapEnd::Complete,
             end,
-            volumes: self.last_volume.map_or(fv.saturating_add(1), |v| v.saturating_add(1)),
+            volumes,
             members,
             folders: Vec::new(),
+            seven_zip: None,
+            zip_layout: self.layout(volumes),
+            end_blocks: Vec::new(),
+            signatures: Vec::new(),
+        }
+    }
+
+    /// How the archive lies over its volumes, once the walk shows it: a spanned set from the spanning signature read
+    /// at volume 0's start, else from the end record (a byte split says disk 0 throughout). Unknown before.
+    fn layout(&self, volumes: u32) -> Option<super::ZipLayout> {
+        if self.marker {
+            return Some(super::ZipLayout::Spanned { marker: true });
+        }
+        match self.byte_split? {
+            false => Some(super::ZipLayout::Spanned { marker: false }),
+            true if volumes <= 1 => Some(super::ZipLayout::Single),
+            true => Some(super::ZipLayout::ByteSplit {
+                volume_lens: self.lens.iter().take(volumes as usize).map_while(|l| *l).collect(),
+                local_starts: self.members.iter().map(|m| m.header).collect(),
+            }),
         }
     }
 
@@ -940,7 +964,8 @@ impl ZipLiveMap {
         };
         let prefix = (!m.aes_prefix.is_empty()).then_some(m.aes_prefix.as_slice());
         let complete = known && placed && aes_ready;
-        let mut member = build_zip_member(index as u64, &entry, Some(&m.local), prefix, pieces, complete);
+        let local_aes = Some(m.aes_info);
+        let mut member = build_zip_member(index as u64, &entry, Some(&m.local), local_aes, prefix, pieces, complete);
         if m.name.is_none() {
             member.name = None;
             member.raw_name = m.raw_name.clone();
@@ -1793,6 +1818,7 @@ impl ZipLiveMap {
             return Err(self.malformed_at(self.pos, "end record's directory size or offset"));
         }
         self.last_volume = Some(volume);
+        self.byte_split = Some(byte_split);
         self.pos += END_LEN as u64;
         self.phase = Phase::Done;
         Ok(())

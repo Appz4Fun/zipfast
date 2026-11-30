@@ -18,7 +18,7 @@
 //! header (and, for WinZip AES, the salt and verifier at the start of its data).
 use super::{
     CipherParams, Got, MapChecks, MapEnd, MapError, MapFormat, MapInput, MapMember, MapMethod, MapOptions, MapPiece,
-    MemberMap, OutputMapping, read,
+    MemberMap, OutputMapping, ZipLocalHeader, read,
 };
 use crate::progressive::{FailureKind, ProgressiveFailure, ProgressiveLimits, Resource, Usage};
 use crate::zip::ZipEntry;
@@ -49,7 +49,11 @@ pub(super) struct ZipWalker {
     scratch: Vec<u8>,
     /// The current entry's local header range and payload range, once parsed.
     local: Option<(std::ops::Range<u64>, std::ops::Range<u64>, LocalHeader)>,
+    /// The current entry's local extra field, once read whole.
+    local_extra: Option<Vec<u8>>,
     members: Vec<MapMember>,
+    /// Each member's local header offset in the joined archive.
+    local_starts: Vec<u64>,
     /// Lengths of the volumes of a byte split, which the walk reads as one concatenated volume.
     volumes: Option<Vec<u64>>,
 }
@@ -142,7 +146,9 @@ impl ZipWalker {
             buffer: vec![0; CHUNK],
             scratch: Vec::new(),
             local: None,
+            local_extra: None,
             members: Vec::new(),
+            local_starts: Vec::new(),
             volumes: None,
         }
     }
@@ -237,6 +243,16 @@ impl ZipWalker {
                             volumes: self.volumes.as_ref().map_or(1, |v| v.len() as u32),
                             members: std::mem::take(&mut self.members),
                             folders: Vec::new(),
+                            seven_zip: None,
+                            zip_layout: Some(match &self.volumes {
+                                Some(lens) => super::ZipLayout::ByteSplit {
+                                    volume_lens: lens.clone(),
+                                    local_starts: std::mem::take(&mut self.local_starts),
+                                },
+                                None => super::ZipLayout::Single,
+                            }),
+                            end_blocks: Vec::new(),
+                            signatures: Vec::new(),
                         }));
                     };
                     let local_at = entry.local_at;
@@ -244,6 +260,17 @@ impl ZipWalker {
                     // Gather the local header, then the AES salt and verifier.
                     let (at, want) = match &self.local {
                         None => (local_at + self.scratch.len() as u64, LOCAL_HEADER_LEN - self.scratch.len()),
+                        // the local extra field (its WinZip AES field must agree with the directory's)
+                        Some((range, _, header)) if self.local_extra.is_none() => {
+                            let extra_len = usize::from(header.extra_len);
+                            if self.scratch.len() < extra_len {
+                                let at = range.start + LOCAL_HEADER_LEN as u64 + u64::from(header.name_len);
+                                (at + self.scratch.len() as u64, extra_len - self.scratch.len())
+                            } else {
+                                self.local_extra = Some(std::mem::take(&mut self.scratch));
+                                continue;
+                            }
+                        }
                         Some((_, payload, _)) => match aes_prefix {
                             Some(prefix) if (self.scratch.len() as u64) < (prefix as u64).min(entry.packed) => {
                                 let have = self.scratch.len();
@@ -252,7 +279,9 @@ impl ZipWalker {
                             _ => {
                                 let member = self.member(&entry, aes_prefix)?;
                                 self.members.push(member);
+                                self.local_starts.push(entry.local_at);
                                 self.local = None;
+                                self.local_extra = None;
                                 self.scratch.clear();
                                 let Phase::Locals { index, .. } = &mut self.phase else { unreachable!() };
                                 *index += 1;
@@ -319,7 +348,9 @@ impl ZipWalker {
     fn member(&self, entry: &ZipEntry, aes_prefix: Option<usize>) -> Result<MapMember, MapError> {
         let (header, packed, local) = self.local.clone().expect("local header parsed");
         let prefix = aes_prefix.filter(|&prefix| self.scratch.len() == prefix).map(|_| self.scratch.as_slice());
-        zip_member(&self.usage, self.members.len() as u64, entry, Some(&local), prefix, self.cut(packed, header)?, true)
+        let local_aes = self.local_extra.as_deref().map(super::zip_live::aes_info);
+        let pieces = self.cut(packed, header)?;
+        zip_member(&self.usage, self.members.len() as u64, entry, Some(&local), local_aes, prefix, pieces, true)
     }
 }
 
@@ -334,11 +365,13 @@ pub(super) struct ZipPiece {
 /// Lists one ZIP member from its directory entry, its local header (None when it could not be read) and the WinZip
 /// AES salt and verifier at the start of its data (None when not read in full). `complete` says whether `pieces`
 /// cover all of its data.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn zip_member(
     usage: &Usage,
     ordinal: u64,
     entry: &ZipEntry,
     local: Option<&LocalHeader>,
+    local_aes: Option<Option<(u8, u16, u16)>>,
     aes_prefix: Option<&[u8]>,
     pieces: Vec<ZipPiece>,
     complete: bool,
@@ -350,15 +383,17 @@ pub(super) fn zip_member(
                 as u64,
         )
         .map_err(|e| MapError::from_failure(0, e))?;
-    Ok(build_zip_member(ordinal, entry, local, aes_prefix, pieces, complete))
+    Ok(build_zip_member(ordinal, entry, local, local_aes, aes_prefix, pieces, complete))
 }
 
 /// [`zip_member`] without charging the metadata budget: for a caller that charged the member once already and
-/// builds it again (the live walk's map snapshots).
+/// builds it again (the live walk's map snapshots). `local_aes`: the local extra field's WinZip AES field
+/// ([`super::zip_live::aes_info`]) when the walk read that extra field, None when it did not.
 pub(super) fn build_zip_member(
     ordinal: u64,
     entry: &ZipEntry,
     local: Option<&LocalHeader>,
+    local_aes: Option<Option<(u8, u16, u16)>>,
     aes_prefix: Option<&[u8]>,
     pieces: Vec<ZipPiece>,
     complete: bool,
@@ -367,7 +402,20 @@ pub(super) fn build_zip_member(
     let encrypted = entry.flags & FLAG_ENCRYPTED != 0 || is_aes(entry);
     let method_id = entry.effective_method();
     let stored = method_id == 0;
-    let (cipher, mapping) = if !encrypted {
+    // A local header that names another method (AES's 99 included) or other encryption flags than the directory
+    // record: which bytes the data is cannot be told, so it maps to no output.
+    let local_agrees =
+        local.is_none_or(|l| l.method == entry.method && (l.flags ^ entry.flags) & (FLAG_ENCRYPTED | FLAG_STRONG) == 0);
+    // Likewise a WinZip AES field of another strength or real method, or on one side only. An AES member whose local
+    // extra field was not read is not mapped: its local field could say anything.
+    let aes_agrees = match local_aes {
+        Some(l) => l.map(|(s, _, m)| (s, m)) == entry.aes_info.map(|(s, _, m)| (s, m)),
+        None => !is_aes(entry),
+    };
+    let local_agrees = local_agrees && aes_agrees;
+    let (cipher, mapping) = if !local_agrees {
+        (None, OutputMapping::None)
+    } else if !encrypted {
         (None, if stored { OutputMapping::Direct } else { OutputMapping::None })
     } else if entry.flags & FLAG_STRONG != 0 {
         (None, OutputMapping::None)
@@ -450,5 +498,17 @@ pub(super) fn build_zip_member(
         folder: None,
         dictionary: None,
         unpack_version: None,
+        zip_local: local.map(|l| ZipLocalHeader {
+            version_needed: l.version_needed,
+            flags: l.flags,
+            method: l.method,
+            mod_time: l.mod_time,
+            mod_date: l.mod_date,
+            crc32: l.crc32,
+            packed_size: l.packed_size,
+            unpacked_size: l.unpacked_size,
+            name_len: l.name_len,
+            extra_len: l.extra_len,
+        }),
     }
 }

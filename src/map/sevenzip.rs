@@ -813,6 +813,8 @@ pub(crate) struct SevenZipWalker {
     header_at: u64,
     header_len: u64,
     header_crc: u32,
+    /// The signature header, once read.
+    start: Option<crate::sevenzip::header::StartHeader>,
     header_encrypted: bool,
     header_cipher: Option<CipherParams>,
     /// The key the encoded header was decrypted with: (cycle power, salt, key). A 7z extraction reuses it for
@@ -839,6 +841,7 @@ impl SevenZipWalker {
             header_at: 0,
             header_len: 0,
             header_crc: 0,
+            start: None,
             header_encrypted: false,
             header_cipher: None,
             depth: 0,
@@ -872,6 +875,10 @@ impl SevenZipWalker {
             volumes: self.lens.len() as u32,
             members,
             folders,
+            seven_zip: self.start.map(|start| super::SevenZipLayout { start, volume_lens: self.lens.clone() }),
+            zip_layout: None,
+            end_blocks: Vec::new(),
+            signatures: Vec::new(),
         })
     }
 
@@ -1073,6 +1080,10 @@ impl SevenZipWalker {
                                 volumes: 1,
                                 members: Vec::new(),
                                 folders: Vec::new(),
+                                seven_zip: None,
+                                zip_layout: None,
+                                end_blocks: Vec::new(),
+                                signatures: Vec::new(),
                             }));
                         }
                         self.start_job(0, SIGNATURE_LEN)?;
@@ -1094,6 +1105,7 @@ impl SevenZipWalker {
                     self.header_len = start.next_header_size;
                     self.header_crc = start.next_header_crc;
                     self.header_at = start.next_header().map_err(|_| malformed(0, "7z next header offset"))?.start;
+                    self.start = Some(start);
                     if self.header_len == 0 {
                         // An empty archive.
                         return self.map(MapEnd::Complete, Streams::default(), Vec::new()).map(Poll::Ready);
@@ -1361,6 +1373,7 @@ impl SevenZipWalker {
                 folder: None,
                 dictionary: None,
                 unpack_version: None,
+                zip_local: None,
             };
             if !file.has_stream {
                 members.push(base);
@@ -1689,6 +1702,7 @@ fn strip(mut map: MemberMap) -> MemberMap {
     }
     map.folders.clear();
     map.volumes = 0;
+    map.seven_zip = None;
     map
 }
 

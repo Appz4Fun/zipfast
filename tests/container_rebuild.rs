@@ -25,9 +25,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use zipfast::crypto::{decrypt_cbc, derive_7z_key, derive_rar4_key_iv, derive_rar5_key, encrypt_cbc};
 use zipfast::map::{
-    ByteState, CipherParams, ContainerRebuilder, Crc32Check, HeaderGap, HeaderSource, HeldMembers, KeyProblem,
-    KnownBytes, Layer, MemberMap, Missing, OpenAtOptions, RebuildOptions, Rebuilt, RebuiltRange, VolumeHeaders,
-    open_at, skipped_spans,
+    ByteState, Candidate, CipherParams, ContainerRebuilder, Crc32Check, HeaderGap, HeaderSource, HeldMembers, Inferred,
+    KeyProblem, KnownBytes, Layer, MemberMap, Missing, OpenAtOptions, RebuildOptions, Rebuilt, RebuiltRange,
+    VolumeHeaders, open_at, skipped_spans,
 };
 
 const PASSWORD: &str = "rebuild-test-pw";
@@ -56,10 +56,12 @@ fn refs(volumes: &[Vec<u8>]) -> Vec<&[u8]> {
 }
 
 /// Every rebuilt byte equals the volume's; returns how many were rebuilt.
+/// Checks every rebuilt and inferred byte against the volume (these honest sets give no wrong inferred byte) and
+/// returns how many there are.
 fn assert_exact(got: &RebuiltRange, volume: &[u8]) -> u64 {
     let mut n = 0;
     for r in &got.regions {
-        if matches!(r.state, ByteState::Rebuilt(_)) {
+        if matches!(r.state, ByteState::Rebuilt(_) | ByteState::Inferred(_)) {
             for o in r.range.clone() {
                 assert_eq!(
                     got.bytes[(o - got.range.start) as usize],
@@ -157,14 +159,24 @@ fn plain_rar5_volumes_rebuild_their_data_and_tails() {
             more_volumes: Some(v as usize + 1 < vols.len()),
             ..Default::default()
         };
-        let mut options = RebuildOptions { headers: Some(headers), ..Default::default() };
+        let mut options = RebuildOptions::new().headers(headers);
         let got = rb.rebuild(v, 0..vol.len() as u64, &mut held, &mut options).unwrap();
         let rebuilt = assert_exact(&got, vol);
         let tail = got.regions.last().unwrap();
-        assert_eq!(tail.state, ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Tail)));
+        // a tail rebuilt from the volume's start is inferred: the author may have written it otherwise
+        assert_eq!(tail.state, ByteState::Inferred(Inferred::Header(HeaderSource::Tail)));
         // only the start (signature, main and file header) is left: these sets have no quick open data
         assert_eq!(rebuilt, vol.len() as u64 - data_at[0].start);
         assert!(got.missing().all(|r| matches!(r.state, ByteState::Missing(Missing::Header(HeaderGap::NoSource)))));
+        // the caller's test over the tail and data (the start given as known bytes) rebuilds the tail
+        let mut test = |c: &Candidate<'_>| c.bytes == &vol[c.range.start as usize..c.range.end as usize];
+        let known = vec![KnownBytes { volume: v, offset: 0, bytes: head }];
+        let mut options = RebuildOptions::new().headers(headers).known(known).confirm(&mut test);
+        let got = rb.rebuild(v, 0..vol.len() as u64, &mut held, &mut options).unwrap();
+        assert_exact(&got, vol);
+        let tail = got.regions.last().unwrap();
+        assert_eq!(tail.state, ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Confirmed)));
+        assert_eq!(got.inferred_len(), 0);
     }
 }
 
@@ -258,19 +270,22 @@ fn aes_rar5_volumes_rebuild_byte_for_byte_with_the_final_block_from_a_crc() {
                 KnownBytes { volume: vi, offset: d.end, bytes: &vol[d.end as usize..] },
             ];
             let check = Crc32Check { volume: vi, range: 0..vol.len() as u64, crc32: crc32fast::hash(vol) };
-            let mut options = RebuildOptions { known, checks: vec![check], ..Default::default() };
+            let mut options = RebuildOptions::new().known(known).checks(vec![check]);
             let got = rb.rebuild(vi, 0..vol.len() as u64, &mut held, &mut options).unwrap();
             assert_eq!(assert_exact(&got, vol), d.end - d.start);
             let fin = got.regions.iter().find(|r| r.range.contains(&(d.end - 1))).unwrap();
-            assert_eq!(fin.state, ByteState::Rebuilt(Rebuilt::CbcFinal { pad: 2, searched: true }));
+            // a CRC32 alone picks it: inferred (a poster can fit an article CRC32)
+            assert_eq!(fin.state, ByteState::Inferred(Inferred::Crc { candidates: 65_536 }));
             assert!(got.conflicts.is_empty());
             // or a callback of the caller's
             let real: [u8; 16] = vol[d.end as usize - 16..d.end as usize].try_into().unwrap();
             let mut accept = |b: &zipfast::map::FinalBlock| b.block == real;
-            let mut options = RebuildOptions { accept: Some(&mut accept), ..Default::default() };
+            let mut options = RebuildOptions::new().accept(&mut accept);
             let got = rb.rebuild(vi, d.end - 40..d.end, &mut held, &mut options).unwrap();
             assert!(got.complete());
             assert_eq!(&got.bytes[..], &vol[d.end as usize - 40..d.end as usize]);
+            let fin = got.regions.iter().find(|r| r.range.contains(&(d.end - 1))).unwrap();
+            assert_eq!(fin.state, ByteState::Rebuilt(Rebuilt::CbcFinal { pad: 2, searched: true }));
         }
     }
 }
@@ -297,14 +312,14 @@ fn a_final_block_cut_by_an_article_boundary_needs_both_articles_crcs() {
     let mut held = HeldMembers::new().with(0, &data, None);
     // the first article's CRC sees one byte of the block: about 256 paddings pass it
     let mut rb = ContainerRebuilder::new(&map, Some(PASSWORD));
-    let mut options = RebuildOptions { known: known(), checks: vec![first.clone()], ..Default::default() };
+    let mut options = RebuildOptions::new().known(known()).checks(vec![first.clone()]);
     let got = rb.rebuild(vi, 0..vol.len() as u64, &mut held, &mut options).unwrap();
     assert_exact(&got, vol);
     let block: Vec<&zipfast::map::Region> =
         got.regions.iter().filter(|r| r.range.start < d.end && r.range.end > d.end - 16).collect();
-    // the checked byte is certain; the other 15 are not
+    // the checked byte is decided (by a CRC32 alone: inferred); the other 15 are not
     assert_eq!(block[0].range, d.end - 16..d.end - 15);
-    assert!(matches!(block[0].state, ByteState::Rebuilt(Rebuilt::CbcFinal { .. })));
+    assert!(matches!(block[0].state, ByteState::Inferred(Inferred::Crc { .. })), "{:?}", block[0]);
     let ambiguous: u64 = block
         .iter()
         .filter(|r| matches!(r.state, ByteState::Missing(Missing::FinalPaddingAmbiguous { pad: 2, candidates }) if candidates > 1))
@@ -313,7 +328,7 @@ fn a_final_block_cut_by_an_article_boundary_needs_both_articles_crcs() {
     assert_eq!(ambiguous, 15);
     // both articles' CRCs together leave one padding
     let mut rb = ContainerRebuilder::new(&map, Some(PASSWORD));
-    let mut options = RebuildOptions { known: known(), checks: vec![first, second], ..Default::default() };
+    let mut options = RebuildOptions::new().known(known()).checks(vec![first, second]);
     let got = rb.rebuild(vi, 0..vol.len() as u64, &mut held, &mut options).unwrap();
     assert_eq!(assert_exact(&got, vol), d.end - d.start);
     assert_eq!(&got.bytes[d.end as usize - 16..d.end as usize], real);
@@ -365,14 +380,14 @@ fn a_hole_breaks_the_cbc_chain_until_known_bytes_give_the_previous_block() {
     let at = d.start + (29_984 - 16_000);
     let known = vec![KnownBytes { volume: 1, offset: at, bytes: &vol[at as usize..at as usize + 16] }];
     let mut rb = ContainerRebuilder::new(&map, Some(PASSWORD));
-    let mut options = RebuildOptions { known, ..Default::default() };
+    let mut options = RebuildOptions::new().known(known);
     let got = rb.rebuild(1, d.start + 14_000..d.end, &mut held, &mut options).unwrap();
     assert_eq!(assert_exact(&got, vol), 2_000);
     assert!(got.conflicts.is_empty());
     // a chain limit leaves the range unrebuilt rather than encrypting far
     let mut rb = ContainerRebuilder::new(&map, Some(PASSWORD));
     let mut held = HeldMembers::new().with(0, &data, None);
-    let mut options = RebuildOptions { max_chain: Some(1_000), ..Default::default() };
+    let mut options = RebuildOptions::new().max_chain(1_000);
     let got = rb.rebuild(2, 0..vols[2].len() as u64, &mut held, &mut options).unwrap();
     assert_eq!(got.rebuilt_len(), 0);
     assert!(got.missing().any(|r| r.state == ByteState::Missing(Missing::Chain)));
@@ -391,13 +406,92 @@ fn a_wrong_password_shows_as_conflicts_with_known_bytes_and_none_without_one() {
     let mut held = HeldMembers::new().with(0, &data, None);
     let mut rb = ContainerRebuilder::new(&map, Some("not-it"));
     let known = vec![KnownBytes { volume: 0, offset: 0, bytes: &vols[0] }];
-    let mut options = RebuildOptions { known, ..Default::default() };
+    let mut options = RebuildOptions::new().known(known);
     let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut options).unwrap();
     assert!(!got.conflicts.is_empty());
     let mut rb = ContainerRebuilder::new(&map, None);
     let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut RebuildOptions::default()).unwrap();
     assert!(got.missing().any(|r| r.state == ByteState::Missing(Missing::Key(KeyProblem::NoPassword))));
     assert_eq!(got.rebuilt_len(), 0);
+}
+
+#[test]
+fn one_known_ciphertext_block_that_disagrees_withdraws_a_wrong_keys_bytes() {
+    let data = payload(10_000, 6);
+    let vols = aes_volumes(&data, 6_000, &[]);
+    let map = MemberMap::from_memory(&refs(&vols), "s.part1.rar", Some(PASSWORD)).unwrap();
+    let mut held = HeldMembers::new().with(0, &data, None);
+    let keyed = |s: &ByteState| matches!(s, ByteState::Rebuilt(Rebuilt::Cbc | Rebuilt::CbcFinal { .. }));
+    // a wrong password the format cannot check: ciphertext is computed, and nothing shows it wrong
+    let mut rb = ContainerRebuilder::new(&map, Some("not-it"));
+    let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut RebuildOptions::default()).unwrap();
+    let first = got.regions.iter().find(|r| keyed(&r.state)).expect("ciphertext from the wrong key").range.clone();
+    assert_ne!(&got.bytes[first.start as usize..first.start as usize + 16], &vols[0][first.start as usize..][..16]);
+    // one real ciphertext block held: it disagrees, and every key-derived byte of the stream is withdrawn
+    let block = &vols[0][first.start as usize..first.start as usize + 16];
+    let known = vec![KnownBytes { volume: 0, offset: first.start, bytes: block }];
+    let mut options = RebuildOptions::new().known(known);
+    let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut options).unwrap();
+    assert!(!got.conflicts.is_empty());
+    assert!(!got.regions.iter().any(|r| keyed(&r.state)), "{:?}", got.regions);
+    let withdrawn = ByteState::Missing(Missing::Key(KeyProblem::KnownDisagree));
+    let r = got.regions.iter().find(|r| r.state == withdrawn).expect("withdrawn bytes");
+    assert!(
+        got.bytes[(r.range.start - got.range.start) as usize..(r.range.end - got.range.start) as usize]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    assert_exact(&got, &vols[0]);
+    // the right password with the same block: no conflict, the ciphertext rebuilt
+    let mut rb = ContainerRebuilder::new(&map, Some(PASSWORD));
+    let known = vec![KnownBytes { volume: 0, offset: first.start, bytes: block }];
+    let mut options = RebuildOptions::new().known(known);
+    let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut options).unwrap();
+    assert!(got.conflicts.is_empty());
+    assert!(got.regions.iter().any(|r| keyed(&r.state)));
+    assert_exact(&got, &vols[0]);
+}
+
+#[test]
+fn stored_data_whose_held_output_fails_its_crc_is_not_written() {
+    let data = payload(50_000, 2);
+    let spec = FileSpec::new("f", &data);
+    let vols = volumes(&spec, 30_000);
+    let map = MemberMap::from_memory(&refs(&vols), "v.part1.rar", None).unwrap();
+    let mut bad = data.clone();
+    bad[40_000] ^= 1;
+    let mut rb = ContainerRebuilder::new(&map, None);
+    let mut held = HeldMembers::new().with(0, &bad, None);
+    let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut RebuildOptions::default()).unwrap();
+    assert_eq!(assert_exact(&got, &vols[0]), 0);
+    assert!(got.missing().any(|r| r.state == ByteState::Missing(Missing::HeldCrc)));
+    // incomplete held output is not checked: its held bytes are written
+    let mut rb = ContainerRebuilder::new(&map, None);
+    let mut held = HeldMembers::new().with(0, &data, Some(std::iter::once(0..20_000).collect()));
+    let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut RebuildOptions::default()).unwrap();
+    assert_eq!(assert_exact(&got, &vols[0]), 20_000);
+}
+
+#[test]
+fn stored_data_that_known_bytes_contradict_is_withdrawn() {
+    let data = payload(50_000, 2);
+    let spec = FileSpec::new("f", &data);
+    let vols = volumes(&spec, 30_000);
+    let map = MemberMap::from_memory(&refs(&vols), "v.part1.rar", None).unwrap();
+    // held output that is not the member's (too little of it held for its CRC32 to show it)
+    let mut bad = data.clone();
+    bad[100] ^= 1;
+    let start = map.members[0].pieces[0].packed.start;
+    let mut rb = ContainerRebuilder::new(&map, None);
+    let mut held = HeldMembers::new().with(0, &bad, Some(std::iter::once(0..20_000).collect()));
+    let known = vec![KnownBytes { volume: 0, offset: start + 100, bytes: &vols[0][start as usize + 100..][..1] }];
+    let mut options = RebuildOptions::new().known(known);
+    let got = rb.rebuild(0, 0..vols[0].len() as u64, &mut held, &mut options).unwrap();
+    assert!(!got.conflicts.is_empty());
+    assert!(!got.regions.iter().any(|r| r.state == ByteState::Rebuilt(Rebuilt::Plain)));
+    let r = got.regions.iter().find(|r| r.state == ByteState::Missing(Missing::KnownDisagree)).unwrap();
+    assert_eq!(r.member, Some(0));
+    assert_eq!(assert_exact(&got, &vols[0]), 0);
 }
 
 #[test]
@@ -409,13 +503,13 @@ fn a_member_filter_leaves_other_members_bytes() {
     let mut rb = ContainerRebuilder::new(&map, None);
     assert_eq!(rb.members_on(0), [0, 1]);
     let mut held = HeldMembers::new().with(0, &a, None).with(1, &b, None);
-    let mut options = RebuildOptions { member: Some(1), ..Default::default() };
+    let mut options = RebuildOptions::new().member(1);
     let got = rb.rebuild(0, 0..archive.len() as u64, &mut held, &mut options).unwrap();
     assert_eq!(assert_exact(&got, &archive), 4_000);
     assert!(got.missing().any(|r| r.state == ByteState::Missing(Missing::OtherMember) && r.member == Some(0)));
     let got = rb.rebuild(0, 0..archive.len() as u64, &mut held, &mut RebuildOptions::default()).unwrap();
     assert_eq!(assert_exact(&got, &archive), 7_000);
-    let mut options = RebuildOptions { member: Some(2), ..Default::default() };
+    let mut options = RebuildOptions::new().member(2);
     assert!(rb.rebuild(0, 0..10, &mut held, &mut options).is_err());
     assert!(rb.rebuild(0, 10..10, &mut held, &mut RebuildOptions::default()).is_err());
 }
@@ -441,7 +535,7 @@ fn compressed_members_are_missing_except_what_a_handover_plan_skips() {
     let skipped = skipped_spans(&map, &plan);
     assert_eq!(skipped.iter().map(|s| s.stream.end - s.stream.start).sum::<u64>(), 175_000);
     let plans = [plan];
-    let mut options = RebuildOptions { plans: &plans, ..Default::default() };
+    let mut options = RebuildOptions::new().plans(&plans);
     for v in 0..4u32 {
         let got = rb.rebuild(v, 0..vols[v as usize].len() as u64, &mut held, &mut options).unwrap();
         let data = data_ranges(&map, v)[0].clone();
@@ -502,7 +596,7 @@ fn winzip_aes_stored_entries_rebuild_with_prefix_and_authentication_code() {
                 ByteState::Rebuilt(Rebuilt::CounterAuth)
             ]
         );
-        assert!(got.missing().all(|r| r.state == ByteState::Missing(Missing::Header(HeaderGap::NotRar5))));
+        assert!(got.missing().all(|r| r.state == ByteState::Missing(Missing::Header(HeaderGap::NoSource))));
         // a range in the middle, not on a counter block
         let got = rb.rebuild(0, d.start + 1_001..d.start + 5_555, &mut held, &mut RebuildOptions::default()).unwrap();
         assert!(got.complete());
@@ -613,7 +707,7 @@ fn rar4_aes_stored_volumes_rebuild_and_the_final_block_from_a_crc() {
         } else {
             assert_eq!(n, d.end - d.start, "volume {v}");
         }
-        assert!(got.missing().all(|r| matches!(r.state, ByteState::Missing(Missing::Header(HeaderGap::NotRar5)))
+        assert!(got.missing().all(|r| matches!(r.state, ByteState::Missing(Missing::Header(HeaderGap::NoSource)))
             || matches!(r.state, ByteState::Missing(Missing::FinalPaddingAmbiguous { pad: 2, candidates }) if candidates > 1)));
     }
 }
