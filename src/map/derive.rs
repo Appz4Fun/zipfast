@@ -440,38 +440,44 @@ pub struct SplitLayout {
 }
 
 impl SplitLayout {
-    /// Where the last volume starts in the joined stream: `(count - 1) * volume_len`, checked when derived.
+    // The fields are public to read, so a caller can also change them: every method below uses checked arithmetic
+    // and gives `None` (or saturates) rather than panicking on a layout `derive_split_from_first` did not produce.
+
+    /// Where the last volume starts in the joined stream: `(count - 1) * volume_len`, checked when derived
+    /// (saturates on a layout changed by the caller).
     pub fn last_start(&self) -> u64 {
-        u64::from(self.count - 1) * self.volume_len
+        u64::from(self.count.saturating_sub(1)).saturating_mul(self.volume_len)
     }
 
     /// The joined stream's length, when the last volume's length is known.
     pub fn total(&self) -> Option<u64> {
-        self.last_len.map(|l| self.last_start() + l)
+        self.last_len.and_then(|l| self.last_start().checked_add(l))
     }
 
     /// The zero-based indexes of the middle volumes (empty for two volumes).
     pub fn middles(&self) -> Range<u32> {
-        1..self.count - 1
+        1..self.count.saturating_sub(1).max(1)
     }
 
     /// Volume `index`'s range in the joined stream. `None` past the last volume, or for the last volume when its
     /// length is not known.
     pub fn volume(&self, index: u32) -> Option<Range<u64>> {
-        let start = u64::from(index) * self.volume_len;
-        match index.cmp(&(self.count - 1)) {
-            std::cmp::Ordering::Less => Some(start..start + self.volume_len),
-            std::cmp::Ordering::Equal => self.last_len.map(|l| start..start + l),
-            std::cmp::Ordering::Greater => None,
+        let last = self.count.checked_sub(1)?;
+        if index > last {
+            return None;
         }
+        let start = u64::from(index).checked_mul(self.volume_len)?;
+        let len = if index < last { self.volume_len } else { self.last_len? };
+        Some(start..start.checked_add(len)?)
     }
 
     /// Which volume holds byte `offset` of the joined stream, and where in it: `(volume, offset in the volume)`.
     /// `None` past the end (or, when the last volume's length is not known, past its start).
     pub fn locate(&self, offset: u64) -> Option<(u32, u64)> {
-        let index = (offset / self.volume_len).min(u64::from(self.count - 1)) as u32;
-        let within = offset - u64::from(index) * self.volume_len;
-        let len = if index == self.count - 1 { self.last_len? } else { self.volume_len };
+        let last = self.count.checked_sub(1)?;
+        let index = offset.checked_div(self.volume_len)?.min(u64::from(last)) as u32;
+        let within = offset.checked_sub(u64::from(index).checked_mul(self.volume_len)?)?;
+        let len = if index == last { self.last_len? } else { self.volume_len };
         (within < len).then_some((index, within))
     }
 

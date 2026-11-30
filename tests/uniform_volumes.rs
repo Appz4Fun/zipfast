@@ -475,7 +475,19 @@ fn split_layout_inconsistent_inputs_are_refused() {
     assert!(mismatch(from_first(FirstVolume::Bare, &[Some(u64::MAX / 2 + 1), Some(u64::MAX / 2 + 1), Some(1)], None)));
     let big = u64::MAX / 2;
     assert!(mismatch(from_first(FirstVolume::Bare, &[Some(big), Some(big), Some(big)], None)));
-    assert!(from_first(FirstVolume::Bare, &[Some(big), Some(big), Some(1)], None).is_ok());
+    let huge = from_first(FirstVolume::Bare, &[Some(big), Some(big), Some(1)], None).unwrap();
+    // Indexes and offsets past the end of a layout this large answer None rather than overflow.
+    assert_eq!(huge.volume(3), None);
+    assert_eq!(huge.volume(u32::MAX), None);
+    assert_eq!(huge.locate(u64::MAX), None);
+    // A layout the caller changed afterwards (the fields are public) must not panic either.
+    let mut changed = huge;
+    changed.count = 0;
+    changed.volume_len = 0;
+    assert_eq!(changed.volume(0), None);
+    assert_eq!(changed.locate(5), None);
+    assert_eq!(changed.last_start(), 0);
+    assert!(changed.middles().is_empty());
     // A damaged 7z start header.
     let mut bad = parts[0].to_vec();
     bad[13] ^= 1;
