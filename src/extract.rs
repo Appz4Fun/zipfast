@@ -3098,10 +3098,21 @@ impl SelectedEntry {
         let emit = self.unverified == UnverifiedOutput::Emit;
         // what went to the sink, and whether the sink itself failed (its error is returned as it is)
         let (mut delivered, mut sink_failed) = (0u64, false);
+        let limit = self.limit;
         let mut checked_sink = |chunk: &[u8]| {
             self.cancel.check_io()?;
-            sink(chunk).inspect_err(|_| sink_failed = true)?;
-            delivered = delivered.saturating_add(chunk.len() as u64);
+            // never more than the caller's limit goes out, whatever the source: the bytes up to it, then a failure
+            // (returned as it is, as the sink's own)
+            let room = limit.saturating_sub(delivered);
+            let within = clamp_len(room, chunk.len());
+            if within != 0 {
+                sink(&chunk[..within]).inspect_err(|_| sink_failed = true)?;
+                delivered = delivered.saturating_add(within as u64);
+            }
+            if within < chunk.len() {
+                sink_failed = true;
+                return Err(Error::Unsupported("the selected entry exceeds the byte limit".into()));
+            }
             Ok(())
         };
         let read = match self.source {

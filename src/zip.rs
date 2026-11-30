@@ -114,6 +114,10 @@ const S_IFLNK: u32 = 0o120000;
 
 const BUF: usize = 1 << 20;
 const ENCRYPTED_PACKED_LIMIT: u64 = 128 << 20;
+/// What a read fails with when an entry decodes to more than its declared size.
+const MORE_THAN_DECLARED: &str = "more data than the directory says";
+/// What a selected entry over the caller's byte limit fails with.
+pub(crate) const LIMIT_EXCEEDED: &str = "the selected ZIP entry exceeds the byte limit";
 // A cancelable parse polls between bounded reads and parser supplies. The
 // shared parser also bounds the tail it may consume from cache in one poll.
 const CANCELABLE_DIRECTORY_CHUNK: usize = 64 << 10;
@@ -252,7 +256,7 @@ fn check_selection(is_dir: bool, is_link: bool, packed: u64, size: u64, limit: u
         return Err(Error::Unsupported("the selected ZIP entry is not a regular file".into()));
     }
     if packed > limit || size > limit {
-        return Err(Error::Unsupported("the selected ZIP entry exceeds the byte limit".into()));
+        return Err(Error::Unsupported(LIMIT_EXCEEDED.into()));
     }
     Ok(())
 }
@@ -624,9 +628,12 @@ impl Archive {
         entry.keep_cut = seven_zip_cut;
         entry.seven_zip_cut = seven_zip_cut;
         // the last member of a walk cut off before its descriptor has no known size: what is there of it is read,
-        // as the whole-archive run reads it
+        // as the whole-archive run reads it, up to the caller's limit (a compressed member past it fails)
+        let unknown_size = self.last_size_unknown
+            && index + 1 == self.entries.len()
+            && self.entries[index].effective_method() != METHOD_STORED;
         if self.last_size_unknown && index + 1 == self.entries.len() {
-            entry.size = if self.entries[index].effective_method() == METHOD_STORED { entry.packed } else { u64::MAX };
+            entry.size = if unknown_size { limit } else { entry.packed };
         }
         let mut buffer = vec![0; BUF];
         // the sink's own failure is returned as it is, never taken for the cut
@@ -634,6 +641,10 @@ impl Archive {
         let mut checked_sink = |chunk: &[u8]| sink(chunk).inspect_err(|_| sink_failed = true);
         let read = read_entry(&mut self.file, self.len, &entry, password, &mut buffer, &mut checked_sink, cancel);
         match read {
+            // a member of unknown size that decodes past the limit (read with the limit as its size)
+            Err(Error::Corrupt(MORE_THAN_DECLARED)) if unknown_size && !sink_failed => {
+                Err(Error::Unsupported(LIMIT_EXCEEDED.into()))
+            }
             Err(error)
                 if !sink_failed
                     && !matches!(&error, Error::Io(io) if io.kind() != std::io::ErrorKind::UnexpectedEof) =>
@@ -751,7 +762,7 @@ fn read_entry(
                 check()?;
                 sink(&chunk[..within])?;
             }
-            return Err(Error::Corrupt("more data than the directory says"));
+            return Err(Error::Corrupt(MORE_THAN_DECLARED));
         }
         crc.update(chunk);
         check()?;
@@ -1035,7 +1046,8 @@ fn inflate_past_end(z: &mut Decompress, out: &mut [u8], emit: &mut impl FnMut(&[
 
 /// [`ReadDescription::seven_zip_cut`]: what 7-Zip 26.06 decodes of the decrypted bytes there of an encrypted entry a
 /// cut reaches: stored, all of them (to the declared size); Deflate, as [`inflate_past_end`] reads it; any other
-/// method, what its decoder gives before it fails. Only `emit`'s own failure is returned.
+/// method with a stream decoder, what it gives before it fails. Only `emit`'s own failure is returned, or a method
+/// with no decoder as unsupported (nothing goes out).
 fn decode_cut(
     e: &ReadDescription<'_>,
     method: u16,
@@ -1070,13 +1082,14 @@ fn decode_cut(
                 }
             }
         }
-        _ => {
+        METHOD_DEFLATE64 | METHOD_BZIP2 | METHOD_LZMA | METHOD_ZSTD | METHOD_XZ | METHOD_PPMD => {
             let Ok(mut dec) = stream_decoder(e, method, BufReader::new(Cursor::new(data))) else { return Ok(()) };
             while let Ok(n @ 1..) = dec.read(buf) {
                 emit(&buf[..n])?;
             }
             Ok(())
         }
+        m => Err(Error::Unsupported(format!("compression method {m}"))),
     }
 }
 

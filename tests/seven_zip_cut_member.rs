@@ -1025,3 +1025,261 @@ fn a_sink_error_on_a_cut_zip_member_is_returned_as_it_is() {
             .unwrap_err();
     assert!(matches!(&error, zipfast::error::Error::Unsupported(why) if why == "sink stopped"), "{error:?}");
 }
+/// A local header (no data descriptor follows it here): `time` sets the ZipCrypto check byte of a streamed member.
+#[allow(clippy::too_many_arguments)]
+fn local_header(
+    flags: u16,
+    method: u16,
+    time: u16,
+    crc: u32,
+    packed: u32,
+    size: u32,
+    name: &str,
+    extra: &[u8],
+) -> Vec<u8> {
+    let mut head = Vec::new();
+    head.extend_from_slice(b"PK\x03\x04");
+    head.extend_from_slice(&20u16.to_le_bytes());
+    head.extend_from_slice(&flags.to_le_bytes());
+    head.extend_from_slice(&method.to_le_bytes());
+    head.extend_from_slice(&time.to_le_bytes());
+    head.extend_from_slice(&0u16.to_le_bytes()); // date
+    head.extend_from_slice(&crc.to_le_bytes());
+    head.extend_from_slice(&packed.to_le_bytes());
+    head.extend_from_slice(&size.to_le_bytes());
+    head.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    head.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+    head.extend_from_slice(name.as_bytes());
+    head.extend_from_slice(extra);
+    head
+}
+
+fn raw_deflate(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// Traditional PKWARE encryption (APPNOTE 6.1): `plain` behind a 12-byte header whose last byte is `check`.
+fn zipcrypto(password: &str, check: u8, plain: &[u8]) -> Vec<u8> {
+    fn crc_byte(crc: u32, byte: u8) -> u32 {
+        let mut c = (crc ^ u32::from(byte)) & 0xff;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        (crc >> 8) ^ c
+    }
+    let mut keys = [0x1234_5678u32, 0x2345_6789, 0x3456_7890];
+    let update = |keys: &mut [u32; 3], byte: u8| {
+        keys[0] = crc_byte(keys[0], byte);
+        keys[1] = keys[1].wrapping_add(keys[0] & 0xff).wrapping_mul(134_775_813).wrapping_add(1);
+        keys[2] = crc_byte(keys[2], (keys[1] >> 24) as u8);
+    };
+    for &byte in password.as_bytes() {
+        update(&mut keys, byte);
+    }
+    let mut header = [0x3cu8; 12];
+    header[11] = check;
+    let mut out = Vec::with_capacity(12 + plain.len());
+    for &byte in header.iter().chain(plain) {
+        let temp = (keys[2] | 2) as u16;
+        let key = (temp.wrapping_mul(temp ^ 1) >> 8) as u8;
+        out.push(byte ^ key);
+        update(&mut keys, byte);
+    }
+    out
+}
+
+/// Member 0 of `archive` read in 7z mode (`Emit`) through both `SelectedEntry` opens with `limit`: what went to the
+/// sink and how each read ended.
+fn read_member_0(archive: &Path, password: Option<&str>, limit: u64) -> Vec<(Vec<u8>, Result<(), String>)> {
+    let select = SelectOptions::new().damaged_input(DamagedInput::SevenZip).unverified_output(UnverifiedOutput::Emit);
+    [false, true]
+        .into_iter()
+        .map(|checked| {
+            let mut out = Vec::new();
+            let opened = if checked {
+                SelectedEntry::open_cancelable_with_zip_limit_and_options(
+                    archive,
+                    0,
+                    password,
+                    limit,
+                    None,
+                    Cancellation::default(),
+                    select,
+                )
+                .map_err(|error| error.to_string())
+            } else {
+                SelectedEntry::open_cancelable_with_options(
+                    archive,
+                    0,
+                    password,
+                    limit,
+                    Cancellation::default(),
+                    select,
+                )
+                .map_err(|error| error.to_string())
+            };
+            let read = opened.and_then(|entry| {
+                entry
+                    .read(password, |chunk| {
+                        out.extend_from_slice(chunk);
+                        Ok(())
+                    })
+                    .map_err(|error| error.to_string())
+            });
+            (out, read)
+        })
+        .collect()
+}
+
+/// A streamed Deflate member (sizes and CRC 0, flag 0x0008) cut before its data descriptor, with no end record: its
+/// size is unknown, and 1 MiB decodes from about 1 KiB. Read with a 16 KiB limit, no more than the limit goes out and
+/// the read fails as over the limit, plain and ZipCrypto-encrypted.
+#[test]
+fn a_streamed_member_cut_before_its_descriptor_is_held_to_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let bomb = raw_deflate(&vec![0u8; 1 << 20]);
+    assert!(bomb.len() < 4096);
+    let limit = 16 << 10;
+    for (label, password) in [("plain", None), ("zipcrypto", Some("pw"))] {
+        let (flags, data) = match password {
+            None => (0x0008, bomb.clone()),
+            // the check byte of a streamed member is the high byte of its time
+            Some(pw) => (0x0009, zipcrypto(pw, 0x5a, &bomb)),
+        };
+        let mut zip = local_header(flags, 8, 0x5a00, 0, 0, 0, "bomb.bin", &[]);
+        zip.extend_from_slice(&data);
+        let archive = dir.path().join(format!("{label}.zip"));
+        fs::write(&archive, &zip).unwrap();
+        for (out, read) in read_member_0(&archive, password, limit) {
+            assert!(out.len() as u64 <= limit, "{label}: {} bytes", out.len());
+            let error = read.expect_err(label);
+            assert!(error.contains("ZIP entry exceeds the byte limit"), "{label}: {error}");
+        }
+    }
+}
+
+/// An encrypted member of a method with no decoder (6, Implode) cut inside its data, whose bytes would read as ZIP
+/// LZMA: nothing of it goes out and the read fails.
+#[test]
+fn an_encrypted_cut_member_of_an_unsupported_method_emits_nothing() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let plain: Vec<u8> = (0..65536u32).map(|i| b"zipfast cut member "[(i % 19) as usize]).collect();
+    // ZIP LZMA (APPNOTE 5.8.8): version, properties length, properties, then the raw LZMA data
+    let options = liblzma::stream::LzmaOptions::new_preset(6).unwrap();
+    let stream = liblzma::stream::Stream::new_lzma_encoder(&options).unwrap();
+    let mut encoder = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
+    encoder.write_all(&plain).unwrap();
+    let alone = encoder.finish().unwrap();
+    let mut lzma = vec![9, 20, 5, 0];
+    lzma.extend_from_slice(&alone[..5]);
+    lzma.extend_from_slice(&alone[13..]);
+    let data = zipcrypto("pw", 0x5a, &lzma);
+    for method in [14u16, 6] {
+        let mut zip = local_header(0x0001, method, 0, 0x5a00_0000, data.len() as u32, plain.len() as u32, "a.txt", &[]);
+        let cut = zip.len() + data.len() / 2;
+        zip.extend_from_slice(&data);
+        zip.truncate(cut);
+        let archive = dir.path().join(format!("m{method}.zip"));
+        fs::write(&archive, &zip).unwrap();
+        for (out, read) in read_member_0(&archive, Some("pw"), u64::MAX) {
+            assert!(read.is_err(), "method {method}");
+            if method == 14 {
+                // the same bytes as LZMA: what decodes goes out, so the member above is a fair test
+                assert!(!out.is_empty() && plain.starts_with(&out), "method {method}: {} bytes", out.len());
+            } else {
+                assert!(out.is_empty(), "method {method}: {} bytes", out.len());
+            }
+        }
+    }
+}
+
+/// WinZip AES members cut inside their data that can't be decrypted: an unknown strength (4), and a declared packed
+/// size under the 10-byte authentication code (cut, and whole). Nothing goes out, the read fails, nothing panics.
+#[test]
+fn malformed_aes_members_cut_inside_their_data_emit_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let aes_extra = |strength: u8| {
+        let mut extra = vec![0x01, 0x99, 7, 0, 2, 0, b'A', b'E', strength];
+        extra.extend_from_slice(&8u16.to_le_bytes());
+        extra
+    };
+    let cases: [(&str, u8, u32, usize); 3] =
+        [("strength4", 4, 1000, 100), ("packed6-cut", 1, 6, 3), ("packed6-whole", 1, 6, 6)];
+    for (label, strength, packed, there) in cases {
+        let mut zip = local_header(0x0001, 99, 0, 0, packed, 2000, "a.txt", &aes_extra(strength));
+        zip.extend((0..there).map(|i| i as u8 ^ 0xa5));
+        let archive = dir.path().join(format!("{label}.zip"));
+        fs::write(&archive, &zip).unwrap();
+        for (out, read) in read_member_0(&archive, Some("pw"), u64::MAX) {
+            assert!(read.is_err(), "{label}");
+            assert!(out.is_empty(), "{label}: {} bytes", out.len());
+        }
+        let dest = dir.path().join(format!("{label}-out"));
+        let result =
+            extract::run_with_password(&archive, &seven_zip_mode(&dest, UnverifiedOutput::Emit), Some("pw"), |_| {});
+        assert!(result.is_err() || !result.as_ref().unwrap().errors.is_empty(), "{label}: {result:?}");
+        assert!(written(&dest).values().all(|(size, _)| *size == 0), "{label}: {:?}", written(&dest));
+    }
+}
+/// A whole archive (central directory and end record) whose first member's Deflate stream runs 16 bytes past its
+/// declared packed size, in 7z mode: pins what is kept of it today (the stream read to its declared end, then on as
+/// past a cut) and that the member after it is still read whole.
+#[test]
+fn a_whole_member_whose_deflate_runs_past_its_packed_size_keeps_what_decodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let a: Vec<u8> = (0..40000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 % 26 + b'a').collect();
+    let b = b"the member after it\n".repeat(50);
+    let a_packed = raw_deflate(&a);
+    let a_declared = a_packed.len() as u32 - 16;
+    let mut zip = Vec::new();
+    let mut central = Vec::new();
+    for (name, data, packed, declared) in
+        [("a.txt", &a[..], a_packed.clone(), a_declared), ("b.txt", &b[..], b.clone(), b.len() as u32)]
+    {
+        let method = if name == "a.txt" { 8 } else { 0 };
+        let crc = zipfast::crc32::hash(data);
+        let offset = zip.len() as u32;
+        zip.extend(local_header(0, method, 0, crc, declared, data.len() as u32, name, &[]));
+        zip.extend_from_slice(&packed);
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes()); // made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // needed
+        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&[0; 4]); // time, date
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&declared.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0; 8]); // extra, comment lengths, disk, internal attributes
+        central.extend_from_slice(&[0; 4]); // external attributes
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_at = zip.len() as u32;
+    zip.extend_from_slice(&central);
+    zip.extend_from_slice(b"PK\x05\x06");
+    zip.extend_from_slice(&[0; 4]); // disks
+    zip.extend_from_slice(&2u16.to_le_bytes());
+    zip.extend_from_slice(&2u16.to_le_bytes());
+    zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    zip.extend_from_slice(&central_at.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    let archive = dir.path().join("past.zip");
+    fs::write(&archive, &zip).unwrap();
+    let dest = dir.path().join("out");
+    let result = extract::run_with_password(&archive, &seven_zip_mode(&dest, UnverifiedOutput::Emit), None, |_| {});
+    let summary = result.unwrap();
+    assert_eq!(summary.errors, ["a.txt: corrupt archive: deflate data ends early"]);
+    let kept = fs::read(dest.join("a.txt")).unwrap();
+    assert_eq!(kept.len(), 39468, "a.txt: what decodes of its declared bytes and past them");
+    assert_eq!(sha256(&kept), "926765ff7031eeefca3feab890b4cd99d7dff78fd6060b6beac8b3e83e3a8a55");
+    // the member's own bytes up to where its declared data ends, then what decodes past that end
+    let same = kept.iter().zip(&a).take_while(|(x, y)| x == y).count();
+    assert_eq!(same, 39118, "a.txt: the member's bytes it starts with");
+    assert_eq!(fs::read(dest.join("b.txt")).unwrap(), b, "b.txt is whole");
+}
