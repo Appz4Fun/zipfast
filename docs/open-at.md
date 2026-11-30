@@ -9,7 +9,8 @@ from the new copy's [member map](member-map.md), built from header bytes alone:
   (where its output starts in its decoder's stream) and `size`.
 - `open_at(&map, member, offset, &OpenAtOptions) -> OpenAt` plans opening the member at member output offset
   `offset`. It reads nothing: plain data in, plain data out.
-- `complete_rar5` and `complete_lzma2` finish a compressed plan once the packed bytes it named are held.
+- `complete_rar5` and `complete_lzma2` finish a compressed plan once the packed bytes it named are held;
+  `complete_deflate` reads a ZIP Deflate plan's packed bytes from a reader and writes the rest of the entry.
 
 ## Layers and restart points
 
@@ -21,7 +22,8 @@ from the new copy's [member map](member-map.md), built from header bytes alone:
 | `StoredSequential` (ZipCrypto) | `StartOnly` | the start only | `OpenAtError::StartOnly` |
 | `Rar5Compressed` (methods 1-5, AES under them too) | `Rar5Blocks` | block starts, found by `resync_near` over held packed bytes and known plaintext | `Start::Rar5 { stream_target, estimate, first, donor }` |
 | `SevenZipLzma2` (LZMA2, 7zAES under it too) | `Lzma2Chunks` | chunks that reset the LZMA state or store their bytes, found by walking the folder's chunk headers back from its end marker | `Start::Lzma2 { folder, folder_target, dict_prop, donor }` |
-| `Other` (RAR 4.x compressed, ZIP compressed, other 7z coders) | `StartOnly` | the start only | `OpenAtError::StartOnly` |
+| `ZipDeflate` (ZIP method 8, not encrypted) | `DeflateBlocks` | Deflate block starts (and symbol boundaries inside fixed-code blocks), found by `inflate64::restart::restart` over packed bytes and known plaintext, proven by overlap | `Start::Deflate { plan, donor }` |
+| `Other` (RAR 4.x compressed, other ZIP methods, encrypted ZIP compressed entries, other 7z coders) | `StartOnly` | the start only | `OpenAtError::StartOnly` |
 
 For stored layers `spans` are exactly `MapMember::packed_spans(output..size)`: the packed bytes from the restart to
 the member's end, per volume. Nothing before them is needed.
@@ -154,12 +156,111 @@ output does not cover (from the restart less the dictionary, unless a chunk sinc
 `NeedMore` for that range, not a decode error. The search is one pass back over the index. A member's output is the folder's from its `stream_start`. A folder
 counts as LZMA2 only with exactly one LZMA2 coder, alone or under 7zAES.
 
+### ZIP Deflate
+
+A Deflate stream (RFC 1951) is a run of blocks that start at any bit, and nothing indexes them; a block's matches
+reach up to 32 KiB back, across block boundaries. So a restart needs a block start and the 32 KiB of output before
+it, and only the packed bytes and the known plaintext show where both are. `zipfast::inflate64::restart` does it
+(clean-room, from RFC 1951 and observed behaviour):
+
+```rust,ignore
+use zipfast::inflate64::restart::{plan, restart, DeflateEntry, RestartError, RestartOptions};
+let entry = DeflateEntry { packed_size, size, crc32: Some(crc) };
+let options = RestartOptions { estimate: Some(copy_a_packed_offset), ..Default::default() };
+let mut p = plan(&entry, target, &options);                      // estimate, fetch_from
+let r = loop {
+    match restart(&entry, &p, reader_from(p.fetch_from), 0, &plaintext[..target], &mut sink, &options) {
+        Err(RestartError::NotFound { retry: Some(wider), .. }) => p = wider, // a larger region, never a guess
+        other => break other?,
+    }
+};
+// r.restart_bit, r.output (r.redecode = target - r.output), r.fetched, r.crc == CrcProof::Proven
+```
+
+Through the map, `open_at` gives `Start::Deflate { plan, donor }` for an unencrypted method-8 entry, with `fetch_from`
+and `spans` covering the packed bytes from the search region to the entry's end, and
+`complete_deflate(&map, &plan, reader, known_base, &known, &mut sink, &RestartOptions)` runs the restart with the
+entry's size and CRC32 from the map (errors are `OpenAtError::Deflate`).
+
+**Search.** The target's packed offset is estimated from the entry's average ratio (or `RestartOptions::estimate`, for
+a handover the old copy's position), and `search` packed bytes before it are read (default 1 MiB), then the rest of
+the entry, each byte once, in order: a counting reader sees exactly the region plus the rest. Candidates are tested
+latest first:
+
+1. **Stored and dynamic headers at every bit.** Stored: block type 00, and LEN equals the complement of NLEN after
+   byte alignment, with the block inside the entry (bit offsets aligning to the same LEN count once). Dynamic: type
+   10, HLIT and HDIST in range, a complete code-length code (a Kraft sum over the 3-bit lengths before any table is
+   built), then literal/length and distance codes this decoder accepts and an end-of-block code. Type 11 never is.
+2. **Fixed-code blocks, probed.** Type 01 has nothing to check, and inside a fixed-code block nearly every bit
+   decodes: a false start falls into step with the true code stream within a few symbols. Some encoders write one
+   long fixed-code block (flate2's level 1 here wrote two blocks for 2.5 MB). So a probe decodes from a bit, and the
+   first symbol boundary 64 output bytes on whose three bits before it read as a fixed header becomes the candidate:
+   the codes are fixed, so a restart at any symbol boundary of a fixed block decodes the same, and the header bits
+   borrowed from the symbol before do not matter. A late candidate (below) moves the probe back by the output it is
+   late at the probe's own bits per byte.
+3. **The entry's first block**, when the region starts at 0, last.
+
+**Position proof.** A candidate's output offset is unknown, and its window is the plaintext before that offset, so:
+
+- **Windowless decode.** The candidate is decoded without a window for 8 KiB of output, across the blocks that
+  follow. Each byte is either known (a literal, or a copy of one) or a reference `k` bytes before the candidate's
+  start. Any error rejects it, and so does a decode that ends the stream before 8 KiB: it would end before the target.
+  The first header's "final" bit is not trusted (it may be borrowed, above): the entry's size ends the output.
+- **Alignment.** Every offset `o` in the known plaintext where all 8 KiB agree (known bytes equal the plaintext at
+  `o + i`; references equal the plaintext at `o - k`) is found by scanning for its rarest early byte, from the latest
+  offset that leaves the overlap before the target back to the first whose 32 KiB window is in the plaintext (or 0),
+  at most `max_redecode` (8 MiB) before the target. An offset after that, found in a short scan of the last
+  plaintext, makes the candidate **late**: its restart would leave too little overlap. More than `max_alignments` (16)
+  offsets: ambiguous, skipped.
+- **Overlap.** For each offset, a decoder seeded with the 32 KiB before it (`Inflater::seeded`, which refuses a match
+  reaching past its seeded window as `Error::Distance`; `Inflater::skip_bits` starts it inside a byte) decodes from
+  the candidate and must reproduce the plaintext byte for byte up to the target: at least `min_overlap` (default
+  64 KiB, never less than a window plus one byte), so the decoder's whole window is proven output before the target.
+  Exactly one offset must pass; two passing (content that repeats) makes the candidate ambiguous, skipped.
+- **The rest.** The proven decoder goes on from the target to the entry's end into the sink. The output must come
+  out at exactly the entry's size, and the CRC32 of the known prefix (`RestartOptions::prefix_crc` covers output
+  before `known_base` when the plaintext does not start at 0) and the decoded rest must equal the entry's; otherwise
+  `RestartError::Size` / `Crc`, no restart is accepted, and the sink's bytes must be discarded.
+
+No proven candidate gives `RestartError::NotFound { retry, exhausted, .. }`: `retry` is the plan with a region four
+times as large (`None` once it starts at 0). Nothing is written before a restart is proven.
+
+**Bounds.** Work (bits scanned, plaintext compared, bytes decoded) is counted against `RestartOptions::work` (2^31);
+packed bytes held while searching are bounded by the region plus `ahead` (16 MiB); each candidate decodes at most
+8 KiB without a window and each overlap proof at most `max_redecode`; output is bounded by the entry's size.
+
+Measured with `examples/deflate_restart_bench.rs` (release, M4, one thread; 32 MiB of generated text with
+incompressible runs, targets at 10% to 90%, 1 MiB region, the average ratio as estimate):
+
+| level | packed | full inflate | search per target (10/30/50/70/90%) | candidates | proofs | redecoded |
+|---|---|---|---|---|---|---|
+| 1 (one long fixed-code block) | 13.5 MB | 59 ms | 69 / 79 / 84 / 82 / 77 ms | 6-19 | 1 | 66-158 KB |
+| 6 | 8.3 MB | 31 ms | 4 / 26 / 34 / 37 / 16 ms | 1-22 | 1 | 146-512 KB |
+| 9 | 8.0 MB | 29 ms | 2 / 29 / 41 / 38 / 12 ms | 1-25 | 1 | 68-378 KB |
+
+Packed bytes read were the region plus the rest each time (the whole entry at 10%, where the region reaches its
+start). The search costs about as much CPU as inflating the entry from its start; what it saves is fetching: a
+handover reads the region and the rest, not every packed byte before the target.
+
+**Limits.**
+
+- The overlap and the CRC32 are the proof. The overlap shows the restart reproduces the plaintext over more than a
+  window before the target, so the decoder's state then is the true one, unless the packed bytes carry a second valid
+  stream that decodes to that plaintext (planted on purpose: a stored block holding a Deflate stream of later text
+  ending exactly at the target). Then only the size and the CRC32 at the end catch it, after the sink was written.
+- An offset before the first one whose window lies in the plaintext is never considered: give the plaintext from 0.
+- Content that repeats beyond 8 KiB (or over the whole overlap) makes candidates ambiguous; long runs of one byte or
+  of a short period give none. The restart then lands earlier, or the search reports `NotFound`.
+- The average ratio can put the estimate past the target on mixed content (the region then holds only output after
+  it): pass the old copy's packed position as `estimate`, or retry with `retry`.
+- Deflate64 (method 9), encrypted entries and other methods still restart only at the start.
+
 Which volume bytes a plan never needs, per article, is what `ContainerRebuilder` reports as `Unneeded` with the plan
 in `RebuildOptions::plans`; `skipped_spans(&map, &plan)` lists them (see [container rebuild](container-rebuild.md)).
 
 ## Limits
 
-- RAR 4.x compressed members, ZIP compressed entries and 7z folders with coders other than LZMA2 (and 7zAES under
-  it) restart only at their start.
+- RAR 4.x compressed members, ZIP entries compressed with other methods than Deflate (or encrypted) and 7z folders
+  with coders other than LZMA2 (and 7zAES under it) restart only at their start.
 - `complete_lzma2` returns the decoded rest of the folder in one buffer (`Lzma2DecodeOptions::max_output`).
 - A 7z LZMA2 restart needs the folder's packed bytes to its end marker, since chunk offsets are fixed from there.
