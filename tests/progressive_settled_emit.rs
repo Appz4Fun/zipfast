@@ -199,6 +199,8 @@ fn options(dir: &std::path::Path) -> ProgressiveOptions {
             unix_modes: Default::default(),
             backslashes: Default::default(),
             hard_link_targets: Default::default(),
+            rar4_raw_names: false,
+            folder_times: Default::default(),
         },
         OsString::from("a.part01.rar"),
     );

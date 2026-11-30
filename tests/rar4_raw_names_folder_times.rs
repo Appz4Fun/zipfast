@@ -29,16 +29,40 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zipfast::extract::{self, FolderTimes, Mode, Options, Overwrite};
 
+/// Set in the child process [`in_utc`] starts.
+const UTC_CHILD: &str = "ZIPFAST_FOLDER_TIMES_UTC_CHILD";
+
+/// The expected times were taken with `TZ=UTC`, and RAR 4.x stores local time: runs `test` (this file's test of that
+/// name) in a child process with `TZ=UTC`, so the result doesn't depend on the host's zone. True in the child, where
+/// the test's body runs; false in the parent, once the child has passed.
+fn in_utc(test: &str) -> bool {
+    if std::env::var_os(UTC_CHILD).is_some() {
+        return true;
+    }
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TZ", "UTC")
+        .env(UTC_CHILD, "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{test} under TZ=UTC:\n{text}");
+    false
+}
+
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rar4/corrupted.rar");
 
 /// The first file, whose data checks out: its name as stored (raw bytes), and its sha256.
+#[cfg(target_os = "linux")]
 const RAW_NAME: &[u8] = b"test/C\x85:5\xe5\xcbB'";
 const PRIVATE_USE_NAME: &str = "test/C\u{E085}:5\u{E0E5}\u{E0CB}B'";
 const FIRST_SHA256: &str = "60603e05cb8c64bb9bb2f668c5ce12136a40f58e0dd195a2ac0de90ba43e6c15";
+#[cfg(target_os = "linux")]
 const FIRST_MTIME: u64 = 1_159_441_442;
 
 /// Every folder with the time 7-Zip leaves it (its archived time), and whether UnRAR leaves it at the extraction
@@ -142,6 +166,9 @@ fn run(dest: &Path, threads: usize, raw: bool, folder_times: FolderTimes) -> ext
 #[test]
 #[cfg(target_os = "linux")]
 fn a_raw_rar4_name_is_written_under_its_bytes_when_asked() {
+    if !in_utc("a_raw_rar4_name_is_written_under_its_bytes_when_asked") {
+        return;
+    }
     use std::os::unix::ffi::OsStrExt;
     let dir = tempfile::tempdir().unwrap();
     for threads in [1, 4] {
@@ -184,6 +211,9 @@ fn a_raw_rar4_name_keeps_its_private_use_name_by_default() {
 #[test]
 #[cfg(unix)]
 fn folder_times_at_end_keep_every_archived_time() {
+    if !in_utc("folder_times_at_end_keep_every_archived_time") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     for threads in [1, 4] {
         let out = dir.path().join(format!("end-{threads}"));
@@ -199,6 +229,9 @@ fn folder_times_at_end_keep_every_archived_time() {
 #[test]
 #[cfg(unix)]
 fn folder_times_at_entry_leave_later_changes_as_unrar_does() {
+    if !in_utc("folder_times_at_entry_leave_later_changes_as_unrar_does") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     for (threads, raw) in [(1, false), (4, false), (1, true), (4, true)] {
         let out = dir.path().join(format!("entry-{threads}-{raw}"));
