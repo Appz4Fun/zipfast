@@ -1073,24 +1073,16 @@ impl SevenZipWalker {
                             return Err(malformed(0, "7z signature header past the end of the volume"));
                         }
                     };
-                    if bytes[..6] != MAGIC {
-                        return Err(MapError::NotArchive);
-                    }
-                    if bytes[6] != 0 {
-                        return Err(unsupported(0, "7z major version"));
-                    }
-                    let stored = u32::from_le_bytes(bytes[8..12].try_into().expect("four bytes"));
-                    let actual = crate::crc32::hash(&bytes[12..32]);
-                    if stored != actual {
-                        return Err(checksum(0, stored, actual));
-                    }
-                    let offset = u64::from_le_bytes(bytes[12..20].try_into().expect("eight bytes"));
-                    self.header_len = u64::from_le_bytes(bytes[20..28].try_into().expect("eight bytes"));
-                    self.header_crc = u32::from_le_bytes(bytes[28..32].try_into().expect("four bytes"));
-                    self.header_at = SIGNATURE_LEN
-                        .checked_add(offset)
-                        .filter(|at| at.checked_add(self.header_len).is_some())
-                        .ok_or_else(|| malformed(0, "7z next header offset"))?;
+                    use crate::sevenzip::header::{HeaderError, StartHeader};
+                    let start = StartHeader::parse(&bytes).map_err(|e| match e {
+                        HeaderError::UnsupportedVersion { .. } => unsupported(0, "7z major version"),
+                        HeaderError::StartHeaderCrc { stored, actual } => checksum(0, stored, actual),
+                        HeaderError::Truncated { .. } => malformed(0, "7z signature header past the end of the volume"),
+                        _ => MapError::NotArchive,
+                    })?;
+                    self.header_len = start.next_header_size;
+                    self.header_crc = start.next_header_crc;
+                    self.header_at = start.next_header().map_err(|_| malformed(0, "7z next header offset"))?.start;
                     if self.header_len == 0 {
                         // An empty archive.
                         return self.map(MapEnd::Complete, Streams::default(), Vec::new()).map(Poll::Ready);
@@ -1685,6 +1677,66 @@ fn strip(mut map: MemberMap) -> MemberMap {
     map.folders.clear();
     map.volumes = 0;
     map
+}
+
+/// What a next header's bytes are, read without decoding anything: the shape [`crate::sevenzip::header`] reports.
+pub(crate) enum NextHeaderShape {
+    /// `kHeader`: the header itself.
+    Plain,
+    /// `kEncodedHeader`: the header is packed into one folder of one packed stream, which starts `pack_pos` bytes
+    /// after the signature header.
+    Encoded {
+        pack_pos: u64,
+        pack_size: u64,
+        pack_crc: Option<u32>,
+        unpacked_size: u64,
+        unpacked_crc: Option<u32>,
+        encrypted: bool,
+    },
+}
+
+/// Why a next header's shape could not be read.
+pub(crate) enum ShapeError {
+    UnknownId(u64),
+    Malformed(&'static str),
+    Unsupported(&'static str),
+}
+
+/// Reads the id of a next header and, for an encoded header, its streams info (the same parse and layout check a
+/// walk makes), under `limits`. Nothing is decoded.
+pub(crate) fn next_header_shape(
+    bytes: &[u8],
+    limits: crate::progressive::ProgressiveLimits,
+) -> Result<NextHeaderShape, ShapeError> {
+    let usage = Usage::new(limits);
+    let mut reader = Reader::new(bytes, &usage);
+    let bad = |e: Bad| match e {
+        Bad::Malformed(what) => ShapeError::Malformed(what),
+        Bad::Unsupported(what) => ShapeError::Unsupported(what),
+        Bad::Failure(_) => ShapeError::Malformed("7z encoded header exceeds the parse limits"),
+    };
+    match reader.number().map_err(bad)? {
+        ID_HEADER => Ok(NextHeaderShape::Plain),
+        ID_ENCODED_HEADER => {
+            let streams = reader.streams_info().map_err(bad)?;
+            if streams.folders.len() != 1 || streams.folders[0].packed_streams.len() != 1 {
+                return Err(ShapeError::Unsupported("7z encoded header layout"));
+            }
+            // The one folder's one packed stream is the first one listed (`streams_info` checked it is listed).
+            let pack_size = *streams.pack_sizes.first().ok_or(ShapeError::Malformed("7z pack sizes missing"))?;
+            let pack_crc = streams.pack_crcs.first().copied().flatten();
+            let folder = &streams.folders[0];
+            Ok(NextHeaderShape::Encoded {
+                pack_pos: streams.pack_pos,
+                pack_size,
+                pack_crc,
+                unpacked_size: folder.unpacked_size(),
+                unpacked_crc: folder.crc,
+                encrypted: folder.aes().is_some(),
+            })
+        }
+        id => Err(ShapeError::UnknownId(id)),
+    }
 }
 
 /// A Windows FILETIME (100 ns units since 1601) as seconds and nanoseconds since 1970.

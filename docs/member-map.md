@@ -217,7 +217,8 @@ A 7z set is one archive, possibly cut into plain byte pieces (`name.7z.001`, `na
 back into it. Archive offsets run over the volumes in order; `MapPiece::volume`, `MapPiece::packed` and the
 `PackedSpan`s are per-volume, cut at volume boundaries. The walk reads only:
 
-1. the 32-byte signature header at offset 0 (its CRC is checked), which says where the next header is;
+1. the 32-byte signature header at offset 0 (its CRC is checked), which says where the next header is (the same
+   code as [`sevenzip::header`](7z-headers.md));
 2. the volumes' lengths, opening volumes in order until they reach the end of the next header (over a
    `VolumeSource` later volumes are asked for by index, with names counting up the numeric extension:
    `set.7z.001`, `set.7z.002`, ...). As for split ZIP sets, volumes stay open for the walk, at most
