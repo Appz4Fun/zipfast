@@ -45,11 +45,13 @@ Seven files in one 7zAES-over-Copy folder (2^19 key rounds), password `pw`, made
 
 File number `i` (0 for `a.bin`) holds the bytes of the formula above. The folder's output is 95 bytes and its packed
 stream 96, so the last member ends in the padded block; members start inside folder blocks 0 and 1 (`skip` < 32),
-and two (`c.bin`, `d.bin`) start exactly on a block. This file was made during review and its exact command was not
-kept; `7z l -slt -ppw small.7z` shows `Method = Copy 7zAES:19`, `Solid = +`, `Blocks = 1`, `Headers Size = 306`
-(a compressed header) and the files dated 2026-11-30, which matches:
+and two (`c.bin`, `d.bin`) start exactly on a block. Made during review, in
+`docker run --platform linux/amd64 --network none debian:stable-slim`, with:
 
-    7z a -t7z -m0=Copy -ms=1g -mhe=off -ppw small.7z a.bin b.bin c.bin d.bin e.bin f.bin g.bin
+    7z a -t7z -m0=Copy -ms=1g -mhe=off -mhc=off -ppw small.7z a.bin b.bin c.bin d.bin e.bin f.bin g.bin
+
+`7z l -slt -ppw small.7z` shows `Method = Copy 7zAES:19`, `Solid = +`, `Blocks = 1` and `Headers Size = 306` (a plain
+274-byte header plus the 32-byte start header), with the files dated 2026-11-30.
 
 ## `media.7z`: a later member named as media
 
