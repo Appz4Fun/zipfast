@@ -150,9 +150,10 @@ pub enum MapEnd {
     /// volume was cut cannot be told from the lengths alone.
     HeaderUnavailable { volume: u32, offset: u64, suspect: Option<u32> },
     /// ZIP, a live local-header walk ([`ZipLiveMap`]) that has not read the central directory yet: the walk stands
-    /// at `offset` in volume `volume` (its frontier). Members whose local headers came before are listed; one whose
-    /// size is not known yet (a data descriptor not reached) has `unpacked_size: None` and `complete: false`.
-    Walking { volume: u32, offset: u64 },
+    /// at logical offset `frontier` (the volumes back to back), which is `at` = (volume, offset in it) when the given
+    /// volume lengths or the bytes read prove it. Members whose local headers came before are listed; one whose size
+    /// is not known yet (a data descriptor not reached) has `unpacked_size: None` and `complete: false`.
+    Walking { frontier: u64, at: Option<(u32, u64)> },
 }
 
 /// What is wrong with the header a walk stopped at ([`MapEnd::Damaged`], [`VolumeEnd::Damaged`]).

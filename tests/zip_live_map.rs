@@ -588,7 +588,9 @@ fn caller_supplies_the_size() {
     assert_eq!(status.wait, ZipLiveWait::Budget);
     assert_eq!(status.part, WalkPart::Data { member: 1 });
     let packed = set.data[1].1 as u64;
-    live.supply_end(1, SuppliedEnd::new(packed).size(30_000)).unwrap();
+    // the decode is dropped, so its check is gone: both the size and the CRC are needed
+    assert!(matches!(live.supply_end(1, SuppliedEnd::new(packed).size(30_000)), Err(ZipLiveError::Refused(_))));
+    live.supply_end(1, SuppliedEnd::new(packed).size(30_000).crc32(crc32fast::hash(&specs[1].data))).unwrap();
     let status = live.advance(&mut articles).unwrap();
     assert_eq!(status.wait, ZipLiveWait::Done);
     let m = live.member(1).unwrap();
@@ -987,7 +989,9 @@ fn offsets_near_the_end_of_u64_do_not_wrap() {
     stream.truncate(cd);
     let mut articles = ArticleBuffer::new(1 << 30);
     articles.insert(0, 0, &stream).unwrap();
-    let mut live = ZipLiveMap::new(ZipLiveOptions::new());
+    let mut unlimited = ZipLiveOptions::new();
+    unlimited.limits.source_bytes = u64::MAX;
+    let mut live = ZipLiveMap::new(unlimited.clone());
     let v0 = u64::MAX - 10;
     live.set_volume_len(0, v0).unwrap();
     assert!(matches!(live.set_volume_len(1, 100), Err(ZipLiveError::Refused(_))));
@@ -1002,7 +1006,7 @@ fn offsets_near_the_end_of_u64_do_not_wrap() {
     let mut articles = ArticleBuffer::new(1 << 30);
     articles.insert(0, 0, &set2).unwrap();
     articles.insert(0, u64::MAX - 20, &[b'P', b'K', 6, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-    let mut live = ZipLiveMap::new(ZipLiveOptions::new());
+    let mut live = ZipLiveMap::new(unlimited);
     live.set_volume_len(0, u64::MAX).unwrap();
     let result = live.advance(&mut articles);
     assert!(matches!(result, Err(ZipLiveError::Malformed { .. }) | Ok(_)), "{result:?}");
@@ -1081,4 +1085,483 @@ fn local_zip64_extra_holds_both_sizes() {
     assert_eq!(status.wait, ZipLiveWait::Done, "{status:?}");
     let m = live.member(0).unwrap();
     assert_eq!((m.size, m.packed_size), (Some(data.len() as u64), Some(set.data[0].1 as u64)));
+}
+
+// ---- Review fixes ----
+
+fn run_one(volumes: &[Vec<u8>], options: ZipLiveOptions) -> (ZipLiveMap, Result<ZipLiveStatus, ZipLiveError>) {
+    let mut articles = ArticleBuffer::new(1 << 30);
+    insert_all(&mut articles, volumes);
+    let mut live = ZipLiveMap::new(options);
+    set_lens(&mut live, volumes);
+    let result = live.advance(&mut articles);
+    (live, result)
+}
+
+/// Absolute offset of the `index`-th central directory record.
+fn central_at(stream: &[u8], index: usize) -> usize {
+    let first = stream.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let mut at = first;
+    for _ in 0..index {
+        let (n, e, c) = (le16(stream, at + 28), le16(stream, at + 30), le16(stream, at + 32));
+        at += 46 + n + e + c;
+    }
+    at
+}
+
+fn le16(b: &[u8], at: usize) -> usize {
+    u16::from_le_bytes([b[at], b[at + 1]]) as usize
+}
+
+fn end_at(stream: &[u8]) -> usize {
+    stream.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap()
+}
+
+/// Recuts a whole stream at `cuts`.
+fn recut(stream: &[u8], cuts: &[usize]) -> Vec<Vec<u8>> {
+    let mut volumes = Vec::new();
+    let mut start = 0;
+    for &c in cuts.iter().chain(std::iter::once(&stream.len())) {
+        volumes.push(stream[start..c].to_vec());
+        start = c;
+    }
+    volumes
+}
+
+#[test]
+fn streamed_output_is_charged_to_logical_output_bytes() {
+    let set = build(&[spec("s.txt", text(30_000, 60), 8).desc(Desc::Signed)], &[], false, Alter::None);
+    let mut options = ZipLiveOptions::new();
+    options.limits.logical_output_bytes = 1_000;
+    let (_, result) = run_one(&set.volumes, options);
+    assert!(
+        matches!(
+            result,
+            Err(ZipLiveError::Limit { resource: zipfast::progressive::Resource::LogicalOutputBytes, limit: 1_000, .. })
+        ),
+        "{result:?}"
+    );
+    // within the budget the walk finishes
+    let mut options = ZipLiveOptions::new();
+    options.limits.logical_output_bytes = 30_000;
+    let (_, result) = run_one(&set.volumes, options);
+    assert_eq!(result.unwrap().wait, ZipLiveWait::Done);
+}
+
+/// A source that records the largest read it was asked for.
+struct Widest<'a>(&'a mut ArticleBuffer, usize);
+
+impl PackedSource for Widest<'_> {
+    fn read_packed(&mut self, volume: u32, offset: u64, buf: &mut [u8]) -> PackedRead {
+        self.1 = self.1.max(buf.len());
+        self.0.read_packed(volume, offset, buf)
+    }
+}
+
+#[test]
+fn read_chunk_is_bounded_by_the_limits() {
+    let set = build(&[spec("s.txt", text(30_000, 61), 8).desc(Desc::Signed)], &[], false, Alter::None);
+    let mut articles = ArticleBuffer::new(1 << 30);
+    insert_all(&mut articles, &set.volumes);
+    let mut options = ZipLiveOptions::new();
+    options.read_chunk = 1 << 20;
+    options.limits.read_chunk = 4_096;
+    let mut live = ZipLiveMap::new(options);
+    set_lens(&mut live, &set.volumes);
+    let mut source = Widest(&mut articles, 0);
+    assert_eq!(live.advance(&mut source).unwrap().wait, ZipLiveWait::Done);
+    assert!(source.1 <= 4_096 && source.1 > 0, "widest read {}", source.1);
+}
+
+/// One WinZip AES member (strength `strength` in the local header, `cd_strength` in the directory), sizes filled in.
+fn aes_zip(strength: u8, cd_strength: u8) -> (Vec<u8>, usize) {
+    let salt = 4 + 4 * strength as usize;
+    let packed = salt + 2 + 40 + 10;
+    let extra = |s: u8| [&[0x01u8, 0x99, 7, 0, 2, 0, b'A', b'E', s][..], &8u16.to_le_bytes()].concat();
+    let mut out = Vec::new();
+    let header = |out: &mut Vec<u8>, central: bool, s: u8| {
+        out.extend(if central { &b"PK\x01\x02"[..] } else { &b"PK\x03\x04"[..] });
+        if central {
+            out.extend(0x031Eu16.to_le_bytes());
+        }
+        out.extend(51u16.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(99u16.to_le_bytes());
+        out.extend([0, 0x60, 0x21, 0x5a]);
+        out.extend(0u32.to_le_bytes());
+        out.extend((packed as u32).to_le_bytes());
+        out.extend(40u32.to_le_bytes());
+        out.extend(5u16.to_le_bytes());
+        out.extend(11u16.to_le_bytes());
+        if central {
+            out.extend([0u8; 6]);
+            out.extend((0o100644u32 << 16).to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+        }
+        out.extend(b"a.bin");
+        out.extend(extra(s));
+    };
+    header(&mut out, false, strength);
+    let data_start = out.len();
+    out.extend((0..packed).map(|i| i as u8));
+    let cd = out.len();
+    header(&mut out, true, cd_strength);
+    let cd_size = out.len() - cd;
+    out.extend(b"PK\x05\x06");
+    out.extend([0u8; 4]);
+    out.extend(1u16.to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend((cd_size as u32).to_le_bytes());
+    out.extend((cd as u32).to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    (out, data_start)
+}
+
+#[test]
+fn aes_member_is_complete_only_with_its_whole_salt_and_verifier() {
+    let (zip, data_start) = aes_zip(3, 3);
+    let len = zip.len() as u64;
+    // the header and 5 of the 18 salt and verifier bytes held
+    let mut articles = ArticleBuffer::new(1 << 30);
+    articles.insert(0, 0, &zip[..data_start + 5]).unwrap();
+    let mut live = ZipLiveMap::new(ZipLiveOptions::new());
+    live.set_volume_len(0, len).unwrap();
+    let status = live.advance(&mut articles).unwrap();
+    assert!(matches!(status.wait, ZipLiveWait::Bytes { .. }), "{status:?}");
+    assert_eq!(status.members, 1);
+    assert!(!live.map_member(0).unwrap().complete, "salt pending");
+    assert!(!live.map().members[0].complete);
+    // the rest of the salt lost
+    articles.mark_lost(0, data_start as u64 + 5..data_start as u64 + 18);
+    let status = live.advance(&mut articles).unwrap();
+    assert!(matches!(status.wait, ZipLiveWait::Hole { .. }), "{status:?}");
+    assert!(!live.map_member(0).unwrap().complete, "salt in a hole");
+    // all of it there
+    let mut articles = ArticleBuffer::new(1 << 30);
+    articles.insert(0, 0, &zip).unwrap();
+    let status = live.advance(&mut articles).unwrap();
+    assert_eq!(status.wait, ZipLiveWait::Done, "{status:?}");
+    assert!(live.map_member(0).unwrap().complete);
+    assert!(live.map_member(1).is_none());
+    // a directory naming another strength
+    let (zip, _) = aes_zip(3, 1);
+    let (_, result) = run_one(&[zip], ZipLiveOptions::new());
+    assert!(
+        matches!(result, Err(ZipLiveError::Directory(ZipDirectoryMismatch::Aes { entry: 0, member: 0 }))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn set_volume_len_overflow_drops_the_later_volume() {
+    let mut options = ZipLiveOptions::new();
+    options.limits.source_bytes = u64::MAX;
+    let mut live = ZipLiveMap::new(options);
+    for v in [0, 1, 2, 4] {
+        live.set_volume_len(v, 100).unwrap();
+    }
+    // volume 5 is not placed yet (3 is unknown), so its length is taken
+    live.set_volume_len(5, u64::MAX - 10).unwrap();
+    // volume 3 places 4 and 5; 5's start overflows: 5 is dropped, not 3
+    live.set_volume_len(3, 100).unwrap();
+    assert_eq!(live.volume_len(3), Some(100));
+    assert_eq!(live.volume_len(5), None);
+    assert_eq!(live.locate(450), Some((4, 50)));
+    // a length that itself overflows is refused, and changes nothing
+    let mut options = ZipLiveOptions::new();
+    options.limits.source_bytes = u64::MAX;
+    let mut live = ZipLiveMap::new(options);
+    live.set_volume_len(0, 100).unwrap();
+    assert!(matches!(live.set_volume_len(1, u64::MAX - 10), Err(ZipLiveError::Refused(_))));
+    assert_eq!(live.volume_len(1), None);
+    live.set_volume_len(1, 100).unwrap();
+    // a length past limits.source_bytes
+    let mut options = ZipLiveOptions::new();
+    options.limits.source_bytes = 1_000;
+    let mut live = ZipLiveMap::new(options);
+    assert!(matches!(live.set_volume_len(0, 1_001), Err(ZipLiveError::Limit { .. })));
+    live.set_volume_len(0, 1_000).unwrap();
+}
+
+#[test]
+fn a_volume_length_is_replaced_while_nothing_depends_on_it() {
+    let specs = three_deflated();
+    let probe = build(&specs, &[], true, Alter::None);
+    let cuts = cuts_every(probe.stream.len(), 16_384);
+    let set = build(&specs, &cuts, true, Alter::None);
+    let mut articles = ArticleBuffer::new(1 << 30);
+    articles.insert(0, 0, &set.volumes[0]).unwrap();
+    let mut live = ZipLiveMap::new(ZipLiveOptions::new());
+    let len0 = set.volumes[0].len() as u64;
+    // a wrong length, fixed before anything past volume 0 is read
+    live.set_volume_len(0, len0 + 7).unwrap();
+    live.set_volume_len(0, len0).unwrap();
+    assert_eq!(live.volume_len(0), Some(len0));
+    articles.insert(1, 0, &set.volumes[1]).unwrap();
+    live.set_volume_len(1, set.volumes[1].len() as u64).unwrap();
+    live.advance(&mut articles).unwrap();
+    // volume 1 has been read from: volume 0's length is settled
+    assert!(matches!(live.set_volume_len(0, len0 + 1), Err(ZipLiveError::Refused(_))));
+    assert_eq!(live.volume_len(0), Some(len0));
+}
+
+#[test]
+fn run_budget_zero_still_moves() {
+    let set = build(&[spec("s.txt", text(20_000, 62), 8).desc(Desc::Signed)], &[], false, Alter::None);
+    let mut articles = ArticleBuffer::new(1 << 30);
+    insert_all(&mut articles, &set.volumes);
+    let mut options = ZipLiveOptions::new();
+    options.run_budget = 0;
+    let mut live = ZipLiveMap::new(options);
+    set_lens(&mut live, &set.volumes);
+    let mut last = 0;
+    for _ in 0..1_000_000 {
+        let status = live.advance(&mut articles).unwrap();
+        if status.wait == ZipLiveWait::Done {
+            assert_eq!(live.member(0).unwrap().size, Some(20_000));
+            return;
+        }
+        assert_eq!(status.wait, ZipLiveWait::Budget);
+        // each call moves the frontier or the decoder: the scan never sits still for long
+        last = last.max(status.frontier);
+    }
+    panic!("a zero budget never finished (frontier {last})");
+}
+
+#[test]
+fn supply_end_while_decoding_needs_size_and_crc() {
+    let data = text(40_000, 63);
+    let set = build(&[spec("s.txt", data.clone(), 8).desc(Desc::Signed)], &[], false, Alter::None);
+    let mut articles = ArticleBuffer::new(1 << 30);
+    insert_all(&mut articles, &set.volumes);
+    let mut options = ZipLiveOptions::new();
+    options.run_budget = 1_000;
+    let mut live = ZipLiveMap::new(options);
+    set_lens(&mut live, &set.volumes);
+    let status = live.advance(&mut articles).unwrap();
+    assert_eq!((status.wait, status.part), (ZipLiveWait::Budget, WalkPart::Data { member: 0 }));
+    let packed = set.data[0].1 as u64;
+    let crc = crc32fast::hash(&data);
+    for end in [SuppliedEnd::new(packed), SuppliedEnd::new(packed).size(40_000), SuppliedEnd::new(packed).crc32(crc)] {
+        assert!(matches!(live.supply_end(0, end), Err(ZipLiveError::Refused(_))));
+    }
+    live.supply_end(0, SuppliedEnd::new(packed).size(40_000).crc32(crc)).unwrap();
+    let mut status = live.advance(&mut articles).unwrap();
+    while status.wait == ZipLiveWait::Budget {
+        status = live.advance(&mut articles).unwrap();
+    }
+    assert_eq!(status.wait, ZipLiveWait::Done);
+    assert_eq!(live.member(0).unwrap().sizes_from, Some(SizeSource::Caller));
+    // a wrong CRC is caught by the descriptor
+    let mut options = ZipLiveOptions::new();
+    options.run_budget = 1_000;
+    let mut live = ZipLiveMap::new(options);
+    set_lens(&mut live, &set.volumes);
+    live.advance(&mut articles).unwrap();
+    live.supply_end(0, SuppliedEnd::new(packed).size(40_000).crc32(crc ^ 1)).unwrap();
+    let result = live.advance(&mut articles);
+    assert!(matches!(result, Err(ZipLiveError::Descriptor { member: 0, .. })), "{result:?}");
+}
+
+#[test]
+fn frontier_at_is_only_reported_when_proven() {
+    let specs = three_deflated();
+    let probe = build(&specs, &[], true, Alter::None);
+    let cuts = cuts_every(probe.stream.len(), 16_384);
+    let set = build(&specs, &cuts, true, Alter::None);
+    let mut articles = ArticleBuffer::new(1 << 30);
+    insert_all(&mut articles, &set.volumes);
+    let mut live = ZipLiveMap::new(ZipLiveOptions::new());
+    // no lengths: the first member's data is skipped past volume 0's bytes read, into a volume not proven
+    let status = live.advance(&mut articles).unwrap();
+    assert!(matches!(status.wait, ZipLiveWait::Bytes { volume: 0, .. }), "{status:?}");
+    assert!(status.frontier >= set.volumes[0].len() as u64, "{status:?}");
+    assert_eq!(status.frontier_at, None);
+    assert_eq!(live.map().end, MapEnd::Walking { frontier: status.frontier, at: None });
+    // the lengths prove it, and the status follows at once
+    set_lens(&mut live, &set.volumes);
+    let at = live.locate(status.frontier);
+    assert!(at.is_some());
+    assert_eq!(live.status().frontier_at, at);
+    assert_eq!(live.map().end, MapEnd::Walking { frontier: status.frontier, at });
+    assert_eq!(live.advance(&mut articles).unwrap().wait, ZipLiveWait::Done);
+}
+
+#[test]
+fn a_volume_past_the_hinted_ones_is_a_distinct_wait() {
+    let specs = three_deflated();
+    let probe = build(&specs, &[], true, Alter::None);
+    let cuts = cuts_every(probe.stream.len(), 16_384);
+    let set = build(&specs, &cuts, true, Alter::None);
+    assert!(set.volumes.len() >= 3);
+    let mut articles = ArticleBuffer::new(1 << 30);
+    insert_all(&mut articles, &set.volumes);
+    // hints for two volumes only: the walk does not ask for a third
+    let hints = set.volumes[..2].iter().map(|v| v.len() as u64).collect();
+    let mut live = ZipLiveMap::new(ZipLiveOptions::new().volume_hints(hints));
+    set_lens(&mut live, &set.volumes[..2]);
+    let status = live.advance(&mut articles).unwrap();
+    assert!(matches!(status.wait, ZipLiveWait::PastVolumes { volume: 2, .. }), "{status:?}");
+}
+
+#[test]
+fn descriptor_forms_prefer_the_one_a_signature_follows() {
+    // an empty Deflate member with a ZIP64 descriptor but no local ZIP64 extra: the 16-byte signed form reads as
+    // (CRC 0, packed 2, size 0) too, and agrees; only the 24-byte form is followed by the next local header
+    let mut empty = spec("e.txt", Vec::new(), 8).desc(Desc::Signed64);
+    empty.zip64 = false;
+    let specs = vec![empty, spec("b.txt", text(2_000, 64), 8)];
+    let set = build(&specs, &[], false, Alter::None);
+    let (live, status) = walk_all(&set.volumes);
+    assert_eq!(status.wait, ZipLiveWait::Done, "{status:?}");
+    assert_eq!(live.member(0).unwrap().descriptor, Some(DescriptorForm::Signed64));
+    assert_eq!(decode(&live.map(), 1, &set.volumes), specs[1].data);
+
+    // the forms that fit in the bytes held are tried before waiting: a signed descriptor followed by a local
+    // header's signature is taken even though the bytes after that signature are lost
+    let specs = vec![spec("s.txt", text(3_000, 65), 8).desc(Desc::Signed), spec("b.txt", text(2_000, 66), 8)];
+    let set = build(&specs, &[], false, Alter::None);
+    let next = set.locals[1];
+    let mut articles = ArticleBuffer::new(1 << 30);
+    articles.insert(0, 0, &set.stream[..next + 4]).unwrap();
+    articles.mark_lost(0, next as u64 + 4..next as u64 + 30);
+    let mut live = ZipLiveMap::new(ZipLiveOptions::new());
+    live.set_volume_len(0, set.stream.len() as u64).unwrap();
+    let status = live.advance(&mut articles).unwrap();
+    assert_eq!(live.member(0).unwrap().descriptor, Some(DescriptorForm::Signed));
+    assert_eq!(status.frontier, next as u64, "{status:?}");
+    assert!(matches!(status.wait, ZipLiveWait::Hole { .. }), "{status:?}");
+}
+
+#[test]
+fn extra_data_record_is_unsupported() {
+    let mut set = build(&[spec("a.txt", text(500, 67), 8)], &[], false, Alter::None);
+    let cd = central_at(&set.stream, 0);
+    set.stream[cd..cd + 4].copy_from_slice(b"PK\x06\x08");
+    let (_, result) = run_one(&[set.stream], ZipLiveOptions::new());
+    assert!(matches!(result, Err(ZipLiveError::Unsupported { .. })), "{result:?}");
+}
+
+/// Puts a ZIP64 end record (with `extensible` bytes of extensible data, `values` as written) and, when `locator`,
+/// its locator before the end record.
+fn with_zip64_end(stream: &[u8], extensible: u64, values: (u64, u64, u64), locator: bool) -> Vec<u8> {
+    let end = end_at(stream);
+    let mut out = stream[..end].to_vec();
+    let z64 = out.len();
+    let (total, cd_size, cd_offset) = values;
+    out.extend(b"PK\x06\x06");
+    out.extend((44 + extensible).to_le_bytes());
+    out.extend([45, 0, 45, 0]);
+    out.extend([0u8; 8]);
+    out.extend(total.to_le_bytes());
+    out.extend(total.to_le_bytes());
+    out.extend(cd_size.to_le_bytes());
+    out.extend(cd_offset.to_le_bytes());
+    if extensible < 1_000 {
+        out.extend(vec![0u8; extensible as usize]);
+    }
+    if locator {
+        out.extend(b"PK\x06\x07");
+        out.extend(0u32.to_le_bytes());
+        out.extend((z64 as u64).to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+    }
+    out.extend(&stream[end..]);
+    out
+}
+
+#[test]
+fn zip64_end_record_is_bounded_and_checked() {
+    let set = build(&[spec("a.txt", text(500, 68), 8), spec("b.txt", text(500, 69), 0)], &[], false, Alter::None);
+    let cd = central_at(&set.stream, 0) as u64;
+    let cd_size = end_at(&set.stream) as u64 - cd;
+    let good = (2, cd_size, cd);
+    // agreeing, with extensible data and the locator
+    let (_, result) = run_one(&[with_zip64_end(&set.stream, 20, good, true)], ZipLiveOptions::new());
+    assert_eq!(result.unwrap().wait, ZipLiveWait::Done);
+    // a huge declared extensible size fails at once, without waiting for (or skipping to) bytes that cannot exist
+    let (_, result) = run_one(&[with_zip64_end(&set.stream, 1 << 40, good, true)], ZipLiveOptions::new());
+    assert!(matches!(result, Err(ZipLiveError::Malformed { .. })), "{result:?}");
+    // no locator after it
+    let (_, result) = run_one(&[with_zip64_end(&set.stream, 0, good, false)], ZipLiveOptions::new());
+    assert!(matches!(result, Err(ZipLiveError::Malformed { .. })), "{result:?}");
+    // values that differ from the end record's non-sentinel ones
+    for bad in [(3, cd_size, cd), (2, cd_size + 1, cd), (2, cd_size, cd + 1)] {
+        let (_, result) = run_one(&[with_zip64_end(&set.stream, 0, bad, true)], ZipLiveOptions::new());
+        assert!(matches!(result, Err(ZipLiveError::Malformed { .. })), "{bad:?}: {result:?}");
+    }
+}
+
+#[test]
+fn digital_signature_record_is_skipped_by_its_size() {
+    let set = build(&[spec("a.txt", text(500, 70), 8), spec("b.txt", text(500, 71), 8)], &[], false, Alter::None);
+    let end = end_at(&set.stream);
+    let mut stream = set.stream[..end].to_vec();
+    stream.extend(b"PK\x05\x05");
+    stream.extend(7u16.to_le_bytes());
+    stream.extend(b"PK\x01\x02sig"); // signature data that looks like a record must not be read as one
+    stream.extend(&set.stream[end..]);
+    let end = end_at(&stream);
+    let cd_size = u32::from_le_bytes(stream[end + 12..end + 16].try_into().unwrap()) + 6 + 7;
+    stream[end + 12..end + 16].copy_from_slice(&cd_size.to_le_bytes());
+    let (live, result) = run_one(std::slice::from_ref(&stream), ZipLiveOptions::new());
+    assert_eq!(result.unwrap().wait, ZipLiveWait::Done);
+    assert!(live.map().complete);
+}
+
+#[test]
+fn sixteen_bit_count_wraps_without_zip64() {
+    let specs: Vec<Spec> = (0..65_537).map(|i| spec(&format!("{:x}", i % 16), Vec::new(), 0)).collect();
+    let mut options = ZipLiveOptions::new();
+    options.limits.entries = 1 << 20;
+    options.limits.header_bytes = 1 << 30;
+    options.limits.metadata_bytes = 1 << 30;
+    options.limits.name_bytes = 1 << 30;
+    options.run_budget = u64::MAX;
+    let set = build(&specs, &[], false, Alter::None);
+    let end = end_at(&set.stream);
+    assert_eq!(le16(&set.stream, end + 10), 1, "the count wrapped");
+    let (live, result) = run_one(&set.volumes, options.clone());
+    assert_eq!(result.unwrap().wait, ZipLiveWait::Done);
+    assert_eq!(live.member_count(), 65_537);
+    // a count off by one is still caught
+    let set = build(&specs, &[], false, Alter::Count);
+    let (_, result) = run_one(&set.volumes, options);
+    assert!(
+        matches!(result, Err(ZipLiveError::Directory(ZipDirectoryMismatch::Count { walked: 65_537, directory: 2 }))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn split_set_offsets_past_their_disk_are_malformed() {
+    let specs = three_deflated();
+    let probe = build(&specs, &[], true, Alter::None);
+    let cuts = cuts_every(probe.stream.len(), 16_384);
+    let set = build(&specs, &cuts, true, Alter::None);
+    // member 1's record re-addressed from (disk d, offset o) to (disk d-1, len(d-1) + o): logically the same place
+    let mut stream = set.stream.clone();
+    let rec = central_at(&stream, 1);
+    let disk = le16(&stream, rec + 34);
+    assert!(disk > 0);
+    let offset = u32::from_le_bytes(stream[rec + 42..rec + 46].try_into().unwrap());
+    let prev = (cuts[disk - 1] - if disk >= 2 { cuts[disk - 2] } else { 0 }) as u32;
+    stream[rec + 34..rec + 36].copy_from_slice(&((disk - 1) as u16).to_le_bytes());
+    stream[rec + 42..rec + 46].copy_from_slice(&(offset + prev).to_le_bytes());
+    let (_, result) = run_one(&recut(&stream, &cuts), ZipLiveOptions::new());
+    assert!(matches!(result, Err(ZipLiveError::Malformed { .. })), "{result:?}");
+}
+
+#[test]
+fn a_split_set_cannot_pass_for_a_byte_split() {
+    // logical offsets, disk 0 throughout, as a byte split has them, but volume 0 starts with the spanning signature
+    let specs = three_deflated();
+    let whole = build(&specs, &[], true, Alter::None);
+    let cuts = cuts_every(whole.stream.len(), 16_384);
+    let (_, result) = run_one(&recut(&whole.stream, &cuts), ZipLiveOptions::new());
+    assert!(matches!(result, Err(ZipLiveError::Malformed { .. })), "{result:?}");
+    // without the signature it is a byte split, and reads
+    let whole = build(&specs, &[], false, Alter::None);
+    let (_, result) = run_one(&recut(&whole.stream, &cuts), ZipLiveOptions::new());
+    assert_eq!(result.unwrap().wait, ZipLiveWait::Done);
 }

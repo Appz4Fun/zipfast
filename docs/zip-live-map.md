@@ -13,23 +13,29 @@ use zipfast::map::{ArticleBuffer, FeedDecoder, FeedOptions, SuppliedEnd, ZipLive
 
 let mut articles = ArticleBuffer::new(256 << 20);              // or VolumeFiles: the FeedDecoder's own sources
 let mut live = ZipLiveMap::new(ZipLiveOptions::new().volume_hints(nzb_sizes));
+let mut last = None;
 loop {
     let (volume, offset, bytes, file_size) = next_article();
     articles.insert(volume, offset, &bytes)?;                  // or articles.mark_lost(volume, range)
     live.set_volume_len(volume, file_size)?;                   // the yEnc header's size= (idempotent)
     let status = live.advance(&mut articles)?;                 // never waits
-    match status.wait {
-        ZipLiveWait::Size { member, .. } => { /* supply_end(member, ...) if the size is known elsewhere */ }
-        ZipLiveWait::Done => break,                            // directory read and reconciled
-        _ => {}                                                // Bytes / Hole / Budget: run again later
+    if let ZipLiveWait::Size { member, .. } = status.wait {
+        /* supply_end(member, ...) if the size is known elsewhere */
     }
-    let map = live.map();
-    for (i, m) in map.members.iter().enumerate() {
-        if m.complete && !started[i] {                         // sizes known, every volume it crosses placed
-            decoders.push(FeedDecoder::new(&map, i, FeedOptions::new(None))?);
+    // a new member, a member's end found, a volume length given: rebuild the map only then
+    let changed = last.as_ref() != Some(&status) || length_was_new;
+    if changed {
+        let map = live.map();                                  // O(members): not after every article
+        for (i, m) in map.members.iter().enumerate() {
+            if m.complete && !started[i] {                     // sizes known, every volume it crosses placed
+                decoders.push(FeedDecoder::new(&map, i, FeedOptions::new(None))?);
+            }
         }
     }
+    let done = status.wait == ZipLiveWait::Done;               // directory read and reconciled
+    last = Some(status);
     // run each decoder from `articles` as usual (docs/feed-decoder.md)
+    if done { break }
 }
 ```
 
@@ -49,10 +55,15 @@ The walk uses the [feed decoder's](feed-decoder.md) push model: it pulls from a 
 
 - `set_volume_len(volume, len)`: a volume's exact length (yEnc `=ybegin size=`, or a finished file). The walk crosses
   from a volume into the next only when that volume's length is given; the hints and the bytes held are never used
-  to guess it. Giving a length twice is fine. A length that differs from one given before, or is shorter than bytes
-  already read from the volume, is `Refused` and changes nothing.
+  to guess it. Giving a length twice is fine. A length shorter than bytes already read from the volume is `Refused`
+  and changes nothing. A different length replaces the old one only while no later volume has been read from;
+  otherwise it is `Refused`. A length over `limits.source_bytes` fails `Limit`. If a length would put a later
+  volume's start past `u64`, that later volume's length is dropped (and the call that gave it `Refused`), never an
+  earlier one.
 - `ZipLiveOptions::volume_hints`: the sizes the NZB lists, exact or not. They are hints only. A wait at or past a
-  volume's hinted size sets `past_hint`, which means "give this volume's exact length".
+  volume's hinted size sets `past_hint`, which means "give this volume's exact length". When hints are given and a
+  declared size or offset reaches a volume past the last hinted one, the walk waits with `PastVolumes { volume,
+  offset }` instead of asking the source for a volume the set does not have.
 - The volumes are read back to back as one logical stream. Every offset the walk reports is logical (in that stream)
   or a `(volume, offset in it)` pair. Volume 0 may start with the spanning signature `PK\x07\x08` (or the one-piece
   marker `PK00`), which is skipped and counted, as Info-ZIP disk 0 offsets count it.
@@ -86,17 +97,21 @@ The walk then moves past the member's data:
   Deflate ends on its own. That gives the packed size (the bytes the decoder consumed), the size and the CRC. The
   descriptor is then read where the stream ended and checked against all three. The forms tried are `Signed` (16 bytes),
   `Unsigned` (12), `Signed64` (24) and `Unsigned64` (20), the 8-byte forms first when the local header has a ZIP64
-  extra field, and the signed forms only when the signature is there. The first form that agrees is taken, so
-  nothing is ever taken from a byte pattern alone. `advance_with(source, sink)` writes the decoded output to a
-  `StreamedSink` as it goes (`write(member, offset, bytes)`, in order). That is how a streamed member decodes live
+  extra field, and the signed forms only when the signature is there. Only the forms that fit in the bytes held are
+  tried; when none agrees and a longer form is still unread, the walk waits for its bytes. A form that agrees is
+  never taken from a byte pattern alone. When more than one agrees, the one followed by a record signature
+  (local header, directory record, end records) is taken, else the first in the order above. `advance_with(source, sink)` writes the decoded output to a
+  `StreamedSink` as it goes (`write(member, offset, bytes)`, in order). Each output chunk is charged to
+  `limits.logical_output_bytes`, and the walk fails `Limit` once it runs out. That is how a streamed member decodes live
   before its size is known. `advance` drops that output; use one or the other throughout.
 - **Flag bit 3 otherwise**: the walk stops, `ZipLiveWait::Size { member, reason }`, with `reason` one of
   `StoredDeferred` (stored data has no end of its own), `Encrypted` (cannot be decoded without the password) or
   `Method { id }` (only Deflate and Deflate64 are decoded to their end). The member stays listed.
 
 `supply_end(member, SuppliedEnd::new(packed).size(s).crc32(c))` gives a member's end from elsewhere: another copy's
-listing, a decoder, a PAR2 file. It is taken when the walk has stopped at that member or is decoding its stream (the
-decode is dropped). The walk then reads the descriptor after `packed` bytes, checks it against what was given (a
+listing, a decoder, a PAR2 file. It is taken when the walk has stopped at that member, or is decoding its stream (the
+decode is dropped): there both the size and the CRC must be given, since the decode that would check them is gone,
+else `Refused`. The walk then reads the descriptor after `packed` bytes, checks it against what was given (a
 plain stored member's size must equal its packed size), takes the size and CRC from it, and goes on to the next local
 header. For a member whose sizes are already known, `supply_end` only checks them. A wrong supplied size makes the
 descriptor check fail (`ZipLiveError::Descriptor`).
@@ -112,9 +127,9 @@ where a header belongs is `Malformed`.
 | field | meaning |
 |---|---|
 | `frontier` | the logical offset the walk has read and checked up to: every local header, streamed member's data and descriptor before it is walked. Data of members with known sizes is skipped, not read |
-| `frontier_at` | the frontier as (volume, offset): where the walk reads next |
+| `frontier_at` | the frontier as `Some((volume, offset))` when the given lengths (or the bytes read) prove which volume it is in, else `None`: never a guess. It is recomputed when `set_volume_len` places it |
 | `part` | what it is reading, naming the member it waits on: `Start`, `Header { member }` (a header not listed yet), `Prefix { member }`, `Data { member }`, `Descriptor { member }`, `Directory`, `Done` |
-| `wait` | `Bytes { volume, offset, past_hint }` (not arrived), `Hole { volume, offset }` (the source answered `Hole`), `Size { member, reason }`, `Budget` (this call spent `run_budget`: packed bytes read plus one per 32 output bytes; advance again), `Done` |
+| `wait` | `Bytes { volume, offset, past_hint }` (not arrived), `Hole { volume, offset }` (the source answered `Hole`), `PastVolumes { volume, offset }` (past the hinted volumes), `Size { member, reason }`, `Budget` (this call spent `run_budget`: packed bytes read plus one per 32 output bytes; advance again), `Done` |
 | `members` | how many members are listed |
 
 **Holes.** The walk never guesses past a hole. At a hole in a local header, a descriptor, the directory or a streamed
@@ -126,10 +141,11 @@ gathered header bytes are kept.
 
 `map()` builds a `MemberMap` (`format: Zip`) that `FeedDecoder` and `MemberReader` read as they read any ZIP map.
 
-- Until the end record is read, `complete` is false and `end` is the new `MapEnd::Walking { volume, offset }`, at the
-  frontier. Once the directory agrees, `end` is `Complete`. After a failure it is `Damaged { volume, offset, reason }`
+- Until the end record is read, `complete` is false and `end` is the new `MapEnd::Walking { frontier, at }`: the
+  logical frontier, and `at` as `status.frontier_at` has it (None unless proven). Once the directory agrees, `end` is `Complete`. After a failure it is `Damaged { volume, offset, reason }`
   at the frontier.
-- A member is `complete` when its sizes are known and the given lengths place all of its data. Its pieces are then
+- A member is `complete` when its sizes are known and the given lengths place all of its data, and, for a WinZip
+  AES member, once all of its salt, verifier and nothing less have been read. Its pieces are then
   cut at volume boundaries exactly as the directory walk cuts them (`tests/zip_live_map.rs` checks they are equal),
   and it carries its CRC as `checks`. `complete` says placed, not held: the decoder still waits for bytes that have
   not come.
@@ -142,8 +158,8 @@ gathered header bytes are kept.
 - Before the directory is read, `attributes` and `unix_mode` are unknown (0 and None); after it, they are the
   directory's. Times come from the local header's DOS fields.
 - `members()` / `member(i)` give the walk's own view (above), `locate(logical)` places a logical offset.
-- `map()` and `members()` build every member afresh, O(members) per call: call them when `status.members` or a
-  wait changes, not after every article.
+- `map()` and `members()` build every member afresh, O(members) per call: call them when the status changes or a
+  length is given, not after every article. `map_member(i)` builds one member as `map()` would.
 
 **The end of the set dead.** Nothing more is needed: the map stays usable as it stands, every member listed
 `complete` decodes from the bytes held, and members whose data runs into the dead part stay incomplete.
@@ -158,16 +174,27 @@ fields resolved, and checked as it is read. A disagreement stops the walk with
 |---|---|
 | `Name { entry, member }` | the raw name bytes differ from the local header's |
 | `Flags { entry, member, walked, directory }` | the encryption flags (bits 0 and 6) differ |
+| `Aes { entry, member }` | the WinZip AES extra fields differ in strength or real method, or only one record has one |
 | `Method { entry, member, walked, directory }` | the method as stored differs |
 | `Crc32`, `PackedSize`, `Size` | differs from what the walk knows (local header, descriptor or caller) |
 | `Offset { entry, member, walked, directory }` | the record's offset is no walked member's; `member` is the walked member at the record's position |
 | `MissingLocal { entry, directory }` | a record past the walked members, pointing at no local header |
 | `Duplicate { entry, member }` | two records point at the same local header |
 | `MissingFromDirectory { member }` | at the end record: a walked member no record lists |
-| `Count { walked, directory }` | at the end record: its entry count is not the number of members walked |
+| `Count { walked, directory }` | at the end record: its entry count is not the number of members walked (without a ZIP64 end record the 16-bit count is compared modulo 65,536, since writers let it wrap) |
 
 The end record (and the ZIP64 end record its sentinels point to) must also put the directory where it was read, give
-its size, and name the volume it is in as its disk (a byte split says 0). Otherwise the walk fails `Malformed`. The
+its size, and name the volume it is in as its disk. Otherwise the walk fails `Malformed`. Also `Malformed`:
+
+- a ZIP64 end record whose values differ from the end record's where those are not sentinels;
+- a ZIP64 end record whose extensible data is longer than `header_allocation`, or that the ZIP64 end locator does not
+  follow;
+- a record (or the directory start) at an offset at or past the end of its disk, when that disk is not the last and
+  its length is given.
+
+A byte split (disk 0 throughout) is accepted only when every record says disk 0 and volume 0 has no spanning
+signature: an Info-ZIP split set cannot pass for one. A digital signature record (`PK\x05\x05`) after the last
+directory record is skipped by its size and counted in the directory's size. The
 map walked so far stays readable after any of these failures.
 
 ## Failures

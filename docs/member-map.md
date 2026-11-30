@@ -40,7 +40,7 @@ How a walk ends is `MemberMap::end`:
 | `MissingVolume { volume }` | the volume source answered `Missing`, or the memory slice ended, after volume 0 |
 | `Truncated { volume, offset }` | the volume ended before its headers did; `offset` is the start of the header being read (the end of the signature when the bytes end inside the main header); pieces already announced are listed even when their data lies past the end |
 | `Damaged { volume, offset, reason }` | the header at `offset` in volume `volume` is damaged or unsupported (see below); members and pieces whose headers came before it are listed, a member split across it is `complete: false` |
-| `Walking { volume, offset }` | ZIP, [live maps](zip-live-map.md): the local-header walk stands at `offset` in volume `volume` and has not read the central directory yet |
+| `Walking { frontier, at }` | ZIP, [live maps](zip-live-map.md): the local-header walk stands at logical offset `frontier` (`at`: as (volume, offset) when proven) and has not read the central directory yet |
 | `HeaderUnavailable { volume, offset, suspect }` | 7z: the archive's header at archive offset `offset` is not in the bytes available, because volume `volume` is missing or ends before its advertised length (a cut set); no members are listed. `suspect` is a hint only (see [7z](#7z)) |
 
 Failures are `MapError`: `NotArchive`, `MissingFirstVolume`, `PasswordRequired`, `WrongPassword`,

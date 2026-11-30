@@ -39,6 +39,8 @@ const SIG_END: [u8; 4] = *b"PK\x05\x06";
 const SIG_ZIP64_END: [u8; 4] = *b"PK\x06\x06";
 const SIG_ZIP64_LOCATOR: [u8; 4] = *b"PK\x06\x07";
 const SIG_EXTRA_DATA: [u8; 4] = *b"PK\x06\x08";
+/// The central directory's digital signature record.
+const SIG_SIGNATURE: [u8; 4] = *b"PK\x05\x05";
 /// The data descriptor signature, which is also the spanning signature at the start of a split set's first volume.
 const SIG_DESCRIPTOR: [u8; 4] = *b"PK\x07\x08";
 /// The "temporary spanning" marker some writers leave at the start of a split archive that ended up in one piece.
@@ -266,6 +268,9 @@ pub enum ZipLiveWait {
     /// The bytes at `offset` in volume `volume` are lost (the source answered [`PackedRead::Hole`]). Nothing past
     /// them is read; the walk goes on once the source holds them.
     Hole { volume: u32, offset: u64 },
+    /// A declared size or offset reaches volume `volume`, past the volumes [`ZipLiveOptions::volume_hints`] lists:
+    /// either the hints are short or the archive lies. Give the exact volume lengths (or more hints) to go on.
+    PastVolumes { volume: u32, offset: u64 },
     /// Member `member`'s end cannot be found from its bytes ([`Undelimited`]): the walk stops there until
     /// [`ZipLiveMap::supply_end`] gives its packed size.
     Size { member: usize, reason: Undelimited },
@@ -283,8 +288,9 @@ pub struct ZipLiveStatus {
     /// The logical offset the walk has read and checked up to: every local header, streamed member's data and
     /// descriptor before it is walked. Data of members with known sizes is skipped, never read.
     pub frontier: u64,
-    /// The frontier as (volume, offset in it): where the walk reads next.
-    pub frontier_at: (u32, u64),
+    /// The frontier as (volume, offset in it), when the given volume lengths (or the bytes read) prove it: None when
+    /// it lies past the bytes known to be in a volume whose length is not given.
+    pub frontier_at: Option<(u32, u64)>,
     /// What the walk is reading there, naming the member it waits on.
     pub part: WalkPart,
     pub wait: ZipLiveWait,
@@ -307,6 +313,11 @@ pub enum ZipDirectoryMismatch {
         member: usize,
         walked: u16,
         directory: u16,
+    },
+    /// The WinZip AES extra fields disagree on the strength or the real method, or only one has one.
+    Aes {
+        entry: u64,
+        member: usize,
     },
     Method {
         entry: u64,
@@ -514,6 +525,12 @@ struct Dir {
     by_offset: HashMap<u64, usize>,
     /// the ZIP64 end record: (total entries, directory size, directory disk, directory offset)
     zip64: Option<(u64, u64, u32, u64)>,
+    /// a ZIP64 end record was read: its locator must come next
+    expect_locator: bool,
+    /// every record says disk 0 (a byte split, or a single volume)
+    all_disk0: bool,
+    /// a record's offset lies past the end of its disk (only a byte split may say so)
+    past_disk: bool,
 }
 
 enum Phase {
@@ -570,6 +587,8 @@ pub struct ZipLiveMap {
     budget: u64,
     /// the end record's disk number, once read
     last_volume: Option<u32>,
+    /// volume 0 starts with a spanning signature (an Info-ZIP split set)
+    marker: bool,
     /// the map end of a stopped walk
     failed_at: Option<MapEnd>,
     status: ZipLiveStatus,
@@ -615,6 +634,18 @@ impl Zip64Fields<'_> {
     }
 }
 
+/// A data descriptor's (CRC32, packed size, size), from bytes holding the whole form.
+fn descriptor_fields(b: &[u8], form: DescriptorForm) -> (u32, u64, u64) {
+    let b = &b[if form.signed() { 4 } else { 0 }..];
+    let crc = le32(b, 0);
+    if form.wide() { (crc, le64(b, 4), le64(b, 12)) } else { (crc, u64::from(le32(b, 4)), u64::from(le32(b, 8))) }
+}
+
+/// Whether `b` starts with the signature of a record that may follow a data descriptor.
+fn is_record_signature(b: &[u8]) -> bool {
+    [SIG_LOCAL, SIG_CENTRAL, SIG_END, SIG_ZIP64_END, SIG_EXTRA_DATA, SIG_SIGNATURE].iter().any(|sig| b.starts_with(sig))
+}
+
 fn le16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
@@ -651,6 +682,7 @@ impl ZipLiveMap {
             buf: Vec::new(),
             budget,
             last_volume: None,
+            marker: false,
             failed_at: None,
             status: ZipLiveStatus::default(),
         }
@@ -668,31 +700,44 @@ impl ZipLiveMap {
                 attempted: u64::from(volume) + 1,
             });
         }
-        let v = volume as usize;
-        match self.lens.get(v).copied().flatten() {
-            Some(old) if old == len => return Ok(()),
-            Some(_) => return Err(ZipLiveError::Refused("the volume's length was given before as another")),
-            None => {}
+        let cap = self.options.limits.source_bytes;
+        if len > cap {
+            return Err(ZipLiveError::Limit { resource: Resource::SourceBytes, limit: cap, attempted: len });
         }
+        let v = volume as usize;
         if self.min_lens.get(v).is_some_and(|&seen| len < seen) {
             return Err(ZipLiveError::Refused("the volume is shorter than bytes already read from it"));
+        }
+        match self.lens.get(v).copied().flatten() {
+            Some(old) if old == len => return Ok(()),
+            // a length nothing depends on yet (no byte of a later volume read) may be corrected
+            Some(_) if self.min_lens.iter().skip(v + 1).any(|&seen| seen > 0) => {
+                return Err(ZipLiveError::Refused("the volume's length was given before as another"));
+            }
+            Some(_) => self.starts.truncate(self.starts.len().min(v + 1)),
+            None => {}
         }
         if self.lens.len() <= v {
             self.lens.resize(v + 1, None);
         }
         self.lens[v] = Some(len);
-        // extend the known prefix of starts (only when this volume closes a gap at its end)
-        let mut starts = Vec::new();
+        // extend the known prefix of starts (when this volume closes a gap at its end)
         let mut last = *self.starts.last().expect("starts[0]");
-        for len in self.lens[self.starts.len() - 1..].iter().map_while(|l| *l) {
+        let from = self.starts.len() - 1;
+        for w in from..self.lens.len() {
+            let Some(len) = self.lens[w] else { break };
             let Some(next) = last.checked_add(len) else {
-                self.lens[v] = None;
-                return Err(ZipLiveError::Refused("volume lengths overflow"));
+                // the volume that overflows is dropped, whichever it is
+                self.lens[w] = None;
+                if w == v {
+                    return Err(ZipLiveError::Refused("volume lengths overflow"));
+                }
+                break;
             };
-            starts.push(next);
+            self.starts.push(next);
             last = next;
         }
-        self.starts.extend(starts);
+        self.status.frontier_at = self.locate(self.status.frontier);
         Ok(())
     }
 
@@ -735,7 +780,13 @@ impl ZipLiveMap {
         }
         let current = match &self.phase {
             Phase::Stopped { member: at, .. } => *at == member,
-            Phase::Stream(scan) => scan.member == member,
+            Phase::Stream(scan) if scan.member == member => {
+                // the decoded check is dropped, so the descriptor must agree with all of the caller's facts
+                if end.size.is_none() || end.crc32.is_none() {
+                    return Err(ZipLiveError::Refused("a member being decoded needs its size and CRC supplied"));
+                }
+                true
+            }
             Phase::Descriptor(expect) if expect.member == member => {
                 let agrees = expect.packed == end.packed_size
                     && end.size.zip(expect.size).is_none_or(|(a, b)| a == b)
@@ -799,13 +850,14 @@ impl ZipLiveMap {
     /// are known and whose data the given volume lengths place are `complete` (with their CRC as `checks`), the
     /// others list the pieces placed so far, and a member whose size is not known yet has `unpacked_size: None`.
     pub fn map(&self) -> MemberMap {
-        let members = self.members.iter().enumerate().map(|(i, m)| self.map_member(i, m)).collect();
+        let members = self.members.iter().enumerate().map(|(i, m)| self.mapped(i, m)).collect();
         let done = matches!(self.phase, Phase::Done);
-        let (fv, fo) = self.status.frontier_at;
+        let frontier = self.status.frontier;
+        let (fv, _, _) = self.place(frontier);
         let end = match (&self.failed_at, done) {
             (Some(end), _) => *end,
             (None, true) => MapEnd::Complete,
-            (None, false) => MapEnd::Walking { volume: fv, offset: fo },
+            (None, false) => MapEnd::Walking { frontier, at: self.locate(frontier) },
         };
         MemberMap {
             format: MapFormat::Zip,
@@ -819,7 +871,13 @@ impl ZipLiveMap {
         }
     }
 
-    fn map_member(&self, index: usize, m: &ZipLiveMember) -> super::MapMember {
+    /// Member `index` alone as [`map`](Self::map) would list it: cheaper than a whole map after each article when
+    /// only a member or two changed. None past the members walked.
+    pub fn map_member(&self, index: usize) -> Option<super::MapMember> {
+        self.members.get(index).map(|m| self.mapped(index, m))
+    }
+
+    fn mapped(&self, index: usize, m: &ZipLiveMember) -> super::MapMember {
         let (host, external) = m.attributes.unwrap_or((0, 0));
         let mtime = crate::zip::dos_time(m.local.mod_time, m.local.mod_date).map(crate::localtime::local_to_utc);
         let name = m.name.clone().unwrap_or_else(|| String::from_utf8_lossy(&m.raw_name).into_owned());
@@ -845,8 +903,14 @@ impl ZipLiveMap {
         };
         let (pieces, placed) = self.cut(m.header, m.data_start, data_end);
         let known = m.packed_size.is_some() && m.size.is_some();
+        // a WinZip AES member's cipher parameters are its salt and verifier: complete only once they are read
+        let aes_ready = match m.aes_info {
+            Some((strength, _, _)) => m.aes_prefix.len() == 4 + 4 * usize::from(strength) + 2,
+            None => m.method != METHOD_AES,
+        };
         let prefix = (!m.aes_prefix.is_empty()).then_some(m.aes_prefix.as_slice());
-        let mut member = build_zip_member(index as u64, &entry, Some(&m.local), prefix, pieces, known && placed);
+        let complete = known && placed && aes_ready;
+        let mut member = build_zip_member(index as u64, &entry, Some(&m.local), prefix, pieces, complete);
         if m.name.is_none() {
             member.name = None;
             member.raw_name = m.raw_name.clone();
@@ -928,8 +992,7 @@ impl ZipLiveMap {
             Phase::Done => (self.pos, WalkPart::Done),
             Phase::Failed => (self.status.frontier, self.status.part),
         };
-        let (volume, offset, _) = self.place(frontier);
-        ZipLiveStatus { frontier, frontier_at: (volume, offset), part, wait, members: next }
+        ZipLiveStatus { frontier, frontier_at: self.locate(frontier), part, wait, members: next }
     }
 
     fn advance_inner(
@@ -940,7 +1003,7 @@ impl ZipLiveMap {
         if matches!(self.phase, Phase::Failed) {
             return Err(ZipLiveError::Stopped);
         }
-        self.budget = self.options.run_budget;
+        self.budget = self.options.run_budget.max(1);
         match self.walk(source, &mut sink) {
             Ok(wait) => {
                 self.status = self.make_status(wait);
@@ -948,7 +1011,8 @@ impl ZipLiveMap {
             }
             Err(error) => {
                 let status = self.make_status(ZipLiveWait::Done);
-                let (volume, offset) = status.frontier_at;
+                // the record that failed was read there, so its place is known in practice
+                let (volume, offset, _) = self.place(status.frontier);
                 self.failed_at = Some(MapEnd::Damaged { volume, offset, reason: error.damage() });
                 self.status = status;
                 self.phase = Phase::Failed;
@@ -967,7 +1031,12 @@ impl ZipLiveMap {
                 attempted: u64::from(volume) + 1,
             });
         }
-        let chunk = self.options.read_chunk.clamp(64, 64 << 20);
+        let hints = &self.options.volume_hints;
+        if !hints.is_empty() && volume as usize >= hints.len() {
+            return Ok(Read::Wait(ZipLiveWait::PastVolumes { volume, offset }));
+        }
+        let ceiling = usize::try_from(self.options.limits.read_chunk).unwrap_or(usize::MAX).clamp(64, 64 << 20);
+        let chunk = self.options.read_chunk.clamp(64, ceiling);
         if self.buf.len() < chunk {
             self.buf.resize(chunk, 0);
         }
@@ -1052,7 +1121,8 @@ impl ZipLiveMap {
                         return Ok(wait);
                     }
                     let sig: [u8; 4] = self.scratch[..4].try_into().expect("four bytes");
-                    self.pos = if sig == SIG_DESCRIPTOR || sig == SIG_ONE_SPAN { 4 } else { 0 };
+                    self.marker = sig == SIG_DESCRIPTOR || sig == SIG_ONE_SPAN;
+                    self.pos = if self.marker { 4 } else { 0 };
                     self.phase = Phase::Header;
                 }
                 Phase::Header => {
@@ -1075,6 +1145,9 @@ impl ZipLiveMap {
                                 matched: vec![false; self.members.len()],
                                 by_offset,
                                 zip64: None,
+                                expect_locator: false,
+                                all_disk0: true,
+                                past_disk: false,
                             }));
                         }
                         SIG_EXTRA_DATA => {
@@ -1349,6 +1422,7 @@ impl ZipLiveMap {
             scan.pend += step.consumed;
             scan.consumed += step.consumed as u64;
             if step.produced > 0 {
+                self.usage.charge(Resource::LogicalOutputBytes, step.produced as u64).map_err(ZipLiveError::limit)?;
                 let bytes = &scan.outbuf[..step.produced];
                 scan.crc.update(bytes);
                 if let Some(sink) = sink.as_deref_mut() {
@@ -1372,8 +1446,11 @@ impl ZipLiveMap {
     fn descriptor(&mut self, source: &mut dyn PackedSource) -> Result<Option<ZipLiveWait>, ZipLiveError> {
         let Phase::Descriptor(expect) = &self.phase else { unreachable!() };
         let (at, index) = (expect.at, expect.member);
-        if let Some(wait) = self.gather(source, at, 12)? {
-            return Ok(Some(wait));
+        // the longest form and the signature of the record after it
+        let wait = self.gather(source, at, 28)?;
+        let have = self.scratch.len();
+        if have < 12 {
+            return Ok(wait);
         }
         let zip64 = self.members[index].zip64;
         let signed = self.scratch[..4] == SIG_DESCRIPTOR;
@@ -1384,36 +1461,54 @@ impl ZipLiveMap {
             (false, true) => &[Unsigned64, Unsigned],
             (false, false) => &[Unsigned, Unsigned64],
         };
+        let Phase::Descriptor(expect) = &self.phase else { unreachable!() };
+        let m = &self.members[index];
+        let plain_stored = !m.encrypted && m.method == 0;
+        // The forms whose bytes are held are tried; one followed by a record signature is taken at once. When two
+        // forms agree (an empty stream's 24-byte descriptor also reads as a 16-byte one), that decides.
+        let mut first = None;
+        let mut chosen = None;
+        let mut untried = false;
         for &form in order {
-            if let Some(wait) = self.gather(source, at, form.bytes() as usize)? {
-                return Ok(Some(wait));
+            let len = form.bytes() as usize;
+            if have < len {
+                untried = true;
+                continue;
             }
-            let b = &self.scratch[if form.signed() { 4 } else { 0 }..];
-            let crc = le32(b, 0);
-            let (packed, size) =
-                if form.wide() { (le64(b, 4), le64(b, 12)) } else { (u64::from(le32(b, 4)), u64::from(le32(b, 8))) };
-            let Phase::Descriptor(expect) = &self.phase else { unreachable!() };
-            let m = &self.members[index];
-            let plain_stored = !m.encrypted && m.method == 0;
+            let (crc, packed, size) = descriptor_fields(&self.scratch, form);
             let size_ok = match expect.size {
                 Some(want) => want == size,
                 None => !plain_stored || size == packed,
             };
-            if packed == expect.packed && size_ok && expect.crc.is_none_or(|want| want == crc) {
-                let source_of = expect.source;
-                let m = &mut self.members[index];
-                m.packed_size = Some(packed);
-                m.size = Some(size);
-                m.crc32 = Some(crc);
-                m.sizes_from = Some(source_of);
-                m.descriptor = Some(form);
-                self.pos = at + form.bytes();
-                self.phase = Phase::Header;
-                return Ok(None);
+            if packed != expect.packed || !size_ok || expect.crc.is_some_and(|want| want != crc) {
+                continue;
             }
+            if self.scratch.get(len..len + 4).is_some_and(is_record_signature) {
+                chosen = Some(form);
+                break;
+            }
+            first = first.or(Some(form));
         }
-        let (volume, offset, _) = self.place(at);
-        Err(ZipLiveError::Descriptor { member: index, volume, offset })
+        let form = match (chosen, wait) {
+            (Some(form), _) => form,
+            (None, None) if first.is_some() => first.expect("checked"),
+            (None, Some(wait)) if first.is_some() || untried => return Ok(Some(wait)),
+            _ => {
+                let (volume, offset, _) = self.place(at);
+                return Err(ZipLiveError::Descriptor { member: index, volume, offset });
+            }
+        };
+        let (crc, packed, size) = descriptor_fields(&self.scratch, form);
+        let source_of = expect.source;
+        let m = &mut self.members[index];
+        m.packed_size = Some(packed);
+        m.size = Some(size);
+        m.crc32 = Some(crc);
+        m.sizes_from = Some(source_of);
+        m.descriptor = Some(form);
+        self.pos = at + form.bytes();
+        self.phase = Phase::Header;
+        Ok(None)
     }
 
     /// Reads one central directory or end record and checks it against the walk. None after each record.
@@ -1423,11 +1518,28 @@ impl ZipLiveMap {
         }
         let sig: [u8; 4] = self.scratch[..4].try_into().expect("four bytes");
         let Phase::Directory(dir) = &mut self.phase else { unreachable!() };
-        if sig != SIG_CENTRAL && dir.records_end.is_none() {
+        if dir.expect_locator && sig != SIG_ZIP64_LOCATOR {
+            return Err(self.malformed_at(self.pos, "no ZIP64 end locator after the ZIP64 end record"));
+        }
+        // the digital signature is the directory's last record and counts in its size
+        if sig != SIG_CENTRAL && sig != SIG_SIGNATURE && dir.records_end.is_none() {
             dir.records_end = Some(self.pos);
         }
         match sig {
             SIG_CENTRAL if dir.records_end.is_none() => self.central(source),
+            SIG_SIGNATURE if dir.records_end.is_none() => {
+                if let Some(wait) = self.gather(source, self.pos, 6)? {
+                    return Ok(Some(wait));
+                }
+                let len = 6 + usize::from(le16(&self.scratch, 4));
+                if let Some(wait) = self.gather(source, self.pos, len)? {
+                    return Ok(Some(wait));
+                }
+                self.pos += len as u64;
+                let Phase::Directory(dir) = &mut self.phase else { unreachable!() };
+                dir.records_end = Some(self.pos);
+                Ok(None)
+            }
             SIG_ZIP64_END => {
                 if let Some(wait) = self.gather(source, self.pos, ZIP64_END_LEN)? {
                     return Ok(Some(wait));
@@ -1435,13 +1547,16 @@ impl ZipLiveMap {
                 let b = &self.scratch;
                 let record = le64(b, 4);
                 let (cd_disk, total, cd_size, cd_offset) = (le32(b, 20), le64(b, 32), le64(b, 40), le64(b, 48));
-                if record < (ZIP64_END_LEN - 12) as u64 {
+                // the extensible data after the fixed fields is skipped, not read: bounded as a header would be
+                let fixed = (ZIP64_END_LEN - 12) as u64;
+                if record < fixed || record - fixed > self.options.limits.header_allocation {
                     return Err(self.malformed_at(self.pos, "ZIP64 end record size"));
                 }
                 let next = record.checked_add(12).and_then(|len| self.pos.checked_add(len));
                 let next = next.ok_or(self.malformed_at(self.pos, "ZIP64 end record size"))?;
                 let Phase::Directory(dir) = &mut self.phase else { unreachable!() };
                 dir.zip64 = Some((total, cd_size, cd_disk, cd_offset));
+                dir.expect_locator = true;
                 self.pos = next;
                 Ok(None)
             }
@@ -1449,6 +1564,8 @@ impl ZipLiveMap {
                 if let Some(wait) = self.gather(source, self.pos, ZIP64_LOCATOR_LEN)? {
                     return Ok(Some(wait));
                 }
+                let Phase::Directory(dir) = &mut self.phase else { unreachable!() };
+                dir.expect_locator = false;
                 self.pos += ZIP64_LOCATOR_LEN as u64;
                 Ok(None)
             }
@@ -1493,7 +1610,14 @@ impl ZipLiveMap {
             .and_then(|d| self.starts.get(d))
             .and_then(|start| start.checked_add(offset))
             .ok_or(self.malformed_at(self.pos, "central record's disk number or offset"))?;
+        let aes = aes_info(extra);
+        let past_disk = usize::try_from(disk)
+            .ok()
+            .and_then(|d| self.lens.get(d).copied().flatten().filter(|_| d + 1 < self.starts.len()))
+            .is_some_and(|len| offset >= len);
         let Phase::Directory(dir) = &mut self.phase else { unreachable!() };
+        dir.all_disk0 &= disk == 0;
+        dir.past_disk |= past_disk;
         let entry = dir.entries;
         dir.entries += 1;
         let found = dir.by_offset.get(&logical).copied();
@@ -1521,6 +1645,8 @@ impl ZipLiveMap {
             Some(ZipDirectoryMismatch::Flags { entry, member, walked: walked.flags, directory: h.flags })
         } else if walked.method != h.method {
             Some(ZipDirectoryMismatch::Method { entry, member, walked: walked.method, directory: h.method })
+        } else if walked.aes_info.map(|(s, _, m)| (s, m)) != aes.map(|(s, _, m)| (s, m)) {
+            Some(ZipDirectoryMismatch::Aes { entry, member })
         } else if walked.crc32.is_some_and(|c| c != h.crc32) {
             Some(ZipDirectoryMismatch::Crc32 { entry, member, walked: walked.crc32.unwrap_or(0), directory: h.crc32 })
         } else if walked.packed_size.is_some_and(|p| p != packed) {
@@ -1546,46 +1672,58 @@ impl ZipLiveMap {
     /// Checks the end record against the directory read and the walk, and ends the walk.
     fn end_record(&mut self) -> Result<(), ZipLiveError> {
         let b = &self.scratch;
-        let (disk, cd_disk, total, cd_size, cd_offset) =
+        let (disk, cd_disk16, total16, cd_size32, cd_offset32) =
             (le16(b, 4), le16(b, 6), le16(b, 10), le32(b, 12), le32(b, 16));
         let Phase::Directory(dir) = &self.phase else { unreachable!() };
         let z64 = dir.zip64;
-        let total = match z64 {
-            Some((t, ..)) if total == 0xFFFF => t,
-            _ => u64::from(total),
+        // the ZIP64 end record's values stand in for sentinels; where the end record holds a value, both must agree
+        let pick = |wire: u64, sentinel: u64, wide: Option<u64>| match wide {
+            Some(w) if wire == sentinel || wire == w => Some(w),
+            Some(_) => None,
+            None => Some(wire),
         };
-        let cd_size = match z64 {
-            Some((_, s, ..)) if cd_size == u32::MAX => s,
-            _ => u64::from(cd_size),
-        };
-        let cd_disk = match z64 {
-            Some((_, _, d, _)) if cd_disk == 0xFFFF => d,
-            _ => u32::from(cd_disk),
-        };
-        let cd_offset = match z64 {
-            Some((.., o)) if cd_offset == u32::MAX => o,
-            _ => u64::from(cd_offset),
+        let fields = (
+            pick(u64::from(cd_size32), u64::from(u32::MAX), z64.map(|z| z.1)),
+            pick(u64::from(cd_disk16), 0xFFFF, z64.map(|z| u64::from(z.2))),
+            pick(u64::from(cd_offset32), u64::from(u32::MAX), z64.map(|z| z.3)),
+            pick(u64::from(total16), 0xFFFF, z64.map(|z| z.0)),
+        );
+        let (Some(cd_size), Some(cd_disk), Some(cd_offset), Some(total)) = fields else {
+            return Err(self.malformed_at(self.pos, "the ZIP64 end record disagrees with the end record"));
         };
         if let Some(member) = dir.matched.iter().position(|m| !m) {
             return Err(ZipLiveError::Directory(ZipDirectoryMismatch::MissingFromDirectory { member }));
         }
         let walked = self.members.len() as u64;
-        if total != walked || dir.entries != walked {
+        // without a ZIP64 end record the 16-bit count wraps past 65,535 entries
+        let counts = if z64.is_some() {
+            total == walked && dir.entries == walked
+        } else {
+            total == walked % 65_536 && dir.entries == walked
+        };
+        if !counts {
             return Err(ZipLiveError::Directory(ZipDirectoryMismatch::Count { walked, directory: total }));
+        }
+        let (volume, _, _) = self.place(self.pos);
+        let disk = if disk == 0xFFFF && z64.is_some() { volume } else { u32::from(disk) };
+        // A single-disk archive cut into byte pieces (`.zip.001`, ...) says disk 0 throughout, its offsets logical
+        // already. An Info-ZIP split set (spanning signature, records on later disks) cannot pass for one.
+        let byte_split = disk == 0 && cd_disk == 0 && dir.all_disk0 && !self.marker;
+        if disk != volume && !byte_split {
+            return Err(self.malformed_at(self.pos, "end record's disk number"));
+        }
+        let cd_past = usize::try_from(cd_disk)
+            .ok()
+            .and_then(|d| self.lens.get(d).copied().flatten().filter(|_| d + 1 < self.starts.len()))
+            .is_some_and(|len| cd_offset >= len);
+        if !byte_split && (dir.past_disk || cd_past) {
+            return Err(self.malformed_at(self.pos, "a directory offset past the end of its disk"));
         }
         let records_end = dir.records_end.unwrap_or(self.pos);
         let start =
             usize::try_from(cd_disk).ok().and_then(|d| self.starts.get(d)).and_then(|s| s.checked_add(cd_offset));
         if start != Some(dir.start) || records_end - dir.start != cd_size {
             return Err(self.malformed_at(self.pos, "end record's directory size or offset"));
-        }
-        let (volume, _, _) = self.place(self.pos);
-        let disk = if disk == 0xFFFF && z64.is_some() { volume } else { u32::from(disk) };
-        // A single-disk archive cut into byte pieces (`.zip.001`, ...) says disk 0 throughout: its offsets are
-        // logical already.
-        let byte_split = disk == 0 && cd_disk == 0;
-        if disk != volume && !byte_split {
-            return Err(self.malformed_at(self.pos, "end record's disk number"));
         }
         self.last_volume = Some(volume);
         self.pos += END_LEN as u64;
