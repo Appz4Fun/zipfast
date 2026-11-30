@@ -19,9 +19,9 @@
 use std::io::{Read, Write};
 
 use zipfast::bzip2_blocks::{
-    BLOCK_MAGIC, Bzip2BlockError, DEFAULT_MAX_CANDIDATES, FIRST_BLOCK_BIT, Found, MAX_BLOCK_WORK, MarkerKind,
-    ScanOptions, StreamCrc, decode_block_at, decode_stream, find_marker, next_block, peek_block_crc, read_end_at,
-    resume, stream_level,
+    BLOCK_MAGIC, BLOCK_SPAN_COST, Budget, Bzip2BlockError, DEFAULT_MAX_CANDIDATES, FIRST_BLOCK_BIT, Found,
+    MAX_BLOCK_WORK, MarkerKind, RESUMED_COST, ScanOptions, StreamCrc, decode_block_at, decode_stream, find_marker,
+    next_block, next_block_with, peek_block_crc, read_end_at, resume, resume_with, stream_level,
 };
 
 const MAX: u64 = 1 << 30;
@@ -489,9 +489,12 @@ fn codec_hook_reads_concatenated_streams_and_restarts() {
     assert_eq!(streams[1].data, b);
 
     // the limit counts both streams
-    let streams = zipfast::codec::bzip2_resume(&both, 0, a.len() as u64 + 1000).unwrap();
+    // (entries and spans count too)
+    let first_cost = a.len() as u64 + RESUMED_COST + streams[0].blocks.len() as u64 * BLOCK_SPAN_COST;
+    let streams = zipfast::codec::bzip2_resume(&both, 0, first_cost + RESUMED_COST + 1000).unwrap();
     assert_eq!(streams.len(), 2);
-    assert_eq!(streams[1].stopped, Some(Bzip2BlockError::OutputLimit { limit: 1000 }));
+    assert_eq!(streams[0].data, a);
+    assert!(matches!(streams[1].stopped, Some(Bzip2BlockError::OutputLimit { .. })), "{:?}", streams[1].stopped);
 }
 
 /// The first block of the `bzip2` crate's level-9 stream of 46,600,000 zero bytes: 32 bytes that expand to
@@ -518,7 +521,7 @@ fn a_flood_of_expanding_false_candidates_stops_quickly() {
     let one = ScanOptions { max_output: 1000, max_work: MAX_BLOCK_WORK, ..Default::default() };
     let t = std::time::Instant::now();
     let budget_out = Bzip2BlockError::WorkLimit { next_bit: 256 };
-    assert_eq!(zipfast::codec::bzip2_resume_with(&buf, 0, &one), Err(budget_out));
+    assert_eq!(zipfast::codec::bzip2_resume_with(&buf, 0, &one, &mut Budget::new(&one)), Err(budget_out));
     // a budget below one block's counts as one block's, so a scan always decides its first candidate
     let tiny = ScanOptions { max_work: 1, ..Default::default() };
     assert_eq!(next_block(&buf, 0, &tiny).err(), Some(budget_out));
@@ -587,10 +590,11 @@ fn candidates_rejected_while_parsing_are_charged_across_streams() {
     let buf = w.done();
     assert!(buf.len() > 1_500_000, "{}", buf.len());
     let t = std::time::Instant::now();
-    let last_error = |options: &ScanOptions| match zipfast::codec::bzip2_resume_with(&buf, 32, options) {
-        Err(e) => e,
-        Ok(streams) => streams.last().unwrap().stopped.unwrap(),
-    };
+    let last_error =
+        |options: &ScanOptions| match zipfast::codec::bzip2_resume_with(&buf, 32, options, &mut Budget::new(options)) {
+            Err(e) => e,
+            Ok(streams) => streams.last().unwrap().stopped.unwrap(),
+        };
     // the bits each candidate read are charged: with no cap on the count, the work budget stops the flood
     let err = last_error(&ScanOptions { max_work: MAX_BLOCK_WORK, max_candidates: u32::MAX, ..Default::default() });
     assert!(matches!(err, Bzip2BlockError::WorkLimit { .. }), "{err:?}");
@@ -611,7 +615,7 @@ fn candidates_rejected_while_parsing_are_charged_across_streams() {
     let buf = w.done();
     let stream_bits = buf.len() as u64 * 8 / 10;
     let options = ScanOptions { max_candidates: 150, max_work: u64::MAX, ..Default::default() };
-    let err = match zipfast::codec::bzip2_resume_with(&buf, 32, &options) {
+    let err = match zipfast::codec::bzip2_resume_with(&buf, 32, &options, &mut Budget::new(&options)) {
         Err(e) => e,
         Ok(streams) => streams.last().unwrap().stopped.unwrap(),
     };
@@ -919,4 +923,118 @@ fn hand_built_blocks_hit_each_rejection() {
     w.table(&lens);
     w.symbols(&lens, &[2; 51]);
     assert_eq!(corrupt(&w.done(), 9), "data runs past the selectors");
+}
+
+/// `n` copies of the false 46 MB block (stored CRC bit flipped), each 32 bytes.
+fn false_zero_blocks(n: usize) -> Vec<u8> {
+    let mut bad = ZERO_BLOCK;
+    bad[6] ^= 1;
+    bad.iter().copied().cycle().take(32 * n).collect()
+}
+
+#[test]
+fn one_budget_bounds_a_rescan_loop_over_the_whole_member() {
+    let buf = false_zero_blocks(1025);
+    let options = ScanOptions { max_output: 1000, max_work: MAX_BLOCK_WORK, ..Default::default() };
+    let mut budget = Budget::new(&options);
+    let t = std::time::Instant::now();
+    // the documented loop: go on from next_bit after each stop, until a call makes no progress
+    let (mut from, mut calls) = (0u64, 0);
+    let stop = loop {
+        calls += 1;
+        assert!(calls < 100, "the loop runs on");
+        match next_block_with(&buf, from, &options, &mut budget) {
+            Ok(Found::Block(b)) => from = b.end_bit,
+            Ok(Found::End(e)) => from = e.end_bit,
+            Err(
+                e @ (Bzip2BlockError::WorkLimit { next_bit } | Bzip2BlockError::TooManyCandidates { next_bit, .. }),
+            ) => {
+                if next_bit == from {
+                    break e;
+                }
+                from = next_bit;
+            }
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(budget.remaining(), 0);
+    assert_eq!(stop, Bzip2BlockError::WorkLimit { next_bit: from });
+    assert!(calls <= 3, "{calls} calls");
+    // a spent budget answers at once, anywhere
+    let quick = std::time::Instant::now();
+    assert_eq!(next_block_with(&buf, 5000, &options, &mut budget), Err(Bzip2BlockError::WorkLimit { next_bit: 5000 }));
+    assert!(quick.elapsed() < std::time::Duration::from_millis(50));
+    eprintln!("rescan loop: {calls} calls, {:?}", t.elapsed());
+    assert!(t.elapsed() < std::time::Duration::from_secs(if cfg!(debug_assertions) { 20 } else { 2 }));
+}
+
+#[test]
+fn blocks_that_fail_after_a_restart_are_charged() {
+    // [a real 1-byte block][a false 46 MB block], 20 times over, bit-contiguous
+    let one = compress(b"a", 9);
+    let sp = spans(&one);
+    let bad = false_zero_blocks(1);
+    let mut buf = Vec::new();
+    let mut bits = 0;
+    for _ in 0..20 {
+        push_bits(&mut buf, &mut bits, &one, sp[0].0, sp[0].1);
+        push_bits(&mut buf, &mut bits, &bad, 0, 256);
+    }
+    let options = ScanOptions { max_work: MAX_BLOCK_WORK, ..Default::default() };
+    let mut budget = Budget::new(&options);
+    let (mut from, mut calls, mut out) = (0u64, 0, Vec::new());
+    loop {
+        calls += 1;
+        assert!(calls < 100, "the loop runs on");
+        match resume_with(&buf, from, &options, &mut budget) {
+            Ok(r) => {
+                out.extend_from_slice(&r.data);
+                match r.stopped {
+                    Some(Bzip2BlockError::Crc { .. }) => from = r.next_bit,
+                    other => panic!("{other:?}"),
+                }
+            }
+            Err(Bzip2BlockError::WorkLimit { .. } | Bzip2BlockError::TooManyCandidates { .. }) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    // the first false block, decoded after a real one, spends the smallest budget
+    assert_eq!(out, b"a");
+    assert_eq!(calls, 2);
+    assert_eq!(budget.remaining(), 0);
+}
+
+#[test]
+fn entries_and_spans_count_against_the_output_room() {
+    let one = compress(b"a", 9);
+    let buf: Vec<u8> = one.iter().copied().cycle().take(one.len() * 10_000).collect();
+    let per = 1 + BLOCK_SPAN_COST + RESUMED_COST;
+    let streams = zipfast::codec::bzip2_resume(&buf, 0, 50 * per).unwrap();
+    assert_eq!(streams.len(), 51, "50 that fit, then the one that says the room is used up");
+    assert!(streams[..50].iter().all(|s| s.data == b"a" && s.stream_crc_verified() == Some(true)));
+    assert_eq!(streams[50].stopped, Some(Bzip2BlockError::OutputLimit { limit: 50 * per }));
+    assert_eq!(streams[50].next_bit, 50 * one.len() as u64 * 8);
+    // with room for all, all come back
+    assert_eq!(zipfast::codec::bzip2_resume(&buf[..one.len() * 100], 0, MAX).unwrap().len(), 100);
+}
+
+#[test]
+fn an_empty_stream_counts_only_when_another_follows() {
+    let empty = compress(&[], 9);
+    let options = ScanOptions { max_candidates: 0, ..Default::default() };
+    let streams = zipfast::codec::bzip2_resume_with(&empty, 0, &options, &mut Budget::new(&options)).unwrap();
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0].stopped, None);
+    assert_eq!(streams[0].stream_crc_verified(), Some(true));
+    // data after the end isn't another stream either
+    let mut tail = empty.clone();
+    tail.extend_from_slice(b"junk");
+    let streams = zipfast::codec::bzip2_resume_with(&tail, 0, &options, &mut Budget::new(&options)).unwrap();
+    assert_eq!(streams.len(), 1);
+    // a second stream: the first, empty, is charged, and the stop is at the second's header
+    let two = [empty.clone(), empty.clone()].concat();
+    let streams = zipfast::codec::bzip2_resume_with(&two, 0, &options, &mut Budget::new(&options)).unwrap();
+    assert_eq!(streams.len(), 2);
+    assert_eq!(streams[1].stopped, Some(Bzip2BlockError::TooManyCandidates { tried: 1, next_bit: 14 * 8 }));
+    assert_eq!(streams[1].next_bit, 14 * 8);
 }

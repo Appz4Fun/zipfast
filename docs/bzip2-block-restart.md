@@ -56,7 +56,9 @@ block's bytes in order.
 | `decode_stream(data, max_output) -> Result<DecodedStream, _>` | a whole stream, strictly (each block where the last ended, stream CRC checked) |
 | `ScanOptions { level, max_candidates, max_work, max_output }` | the scan's level and its bounds (see below) |
 | `stream_level`, `max_block_len`, `crc` | header level, block bound, CRC-32/BZIP2 |
-| `zipfast::codec::bzip2_resume_with(packed, from_bit, &ScanOptions)`, `bzip2_resume(packed, from_bit, max_output)` | the 7z hook (below) |
+| `next_block_with`, `resume_with` (`..., &ScanOptions, &mut Budget`) | the same, spending from a caller-owned `Budget` (below) |
+| `Budget` (`new(&ScanOptions)`, `remaining`, `tried`) | what the scans over one member may still spend |
+| `zipfast::codec::bzip2_resume_with(packed, from_bit, &ScanOptions, &mut Budget)`, `bzip2_resume(packed, from_bit, max_output)` | the 7z hook (below) |
 
 - **`Block::end_bit`** is the bit just past the block: where the next block's magic, or the end marker, starts.
 - **Checking the stream CRC after a restart.** `Resumed::stream_crc_verified()` gives an answer only when decoding
@@ -100,6 +102,30 @@ data can cost.
   candidates can't hide what follows. The 7z hook keeps one count across streams, and a stream that yields no block
   counts as a candidate. That bounds the entries a run of empty streams can add: 1M empty 14-byte streams give
   1,026 entries.
+
+**One budget per member.** `next_block`, `resume` and `bzip2_resume` each start a fresh budget, so a repair loop
+that calls one of them again and again (from each `next_bit`) would get a full budget per call. Crafted data can make
+every call cost that much. A loop over one member uses the `_with` variants instead, with one `Budget` for the whole
+member.
+
+- **What a budget charges.** Rejected candidates, and blocks that fail after a restart (`resume`'s follow-on blocks),
+  are charged to it. Accepted blocks are not.
+- **A spent budget stays spent.** Once a candidate is cut off by the budget, the work left is 0. Every later call
+  with it returns `WorkLimit`, or `TooManyCandidates` once the count is passed, at once and at `from_bit`. A loop
+  stops when a call makes no progress, and doesn't go on except with a new budget by choice.
+- **Measured.** A loop over 1 MB of the false 46 MB block below now ends in 2 calls and 97 ms; with a fresh budget
+  per call it would take about 15 minutes. Alternating a real 1-byte block with a false 46 MB block, resumed in a
+  loop, ends in 87 ms.
+
+**Entries count against the output room.** Each `BlockSpan` counts `BLOCK_SPAN_COST` bytes against `max_output`,
+and each `Resumed` entry of the 7z hook counts `RESUMED_COST`. So many tiny streams can't outgrow the room the
+caller allowed. A stream that would pass it ends the result with an entry stopped with `OutputLimit`. With a 64 MiB
+room, 1M one-block streams (37 MB) give 220,000 entries, about 73 MB of heap including `Vec` slack. A pbzip2 file
+(about 900 KB of output per stream) is barely affected.
+
+**Empty streams.** An empty stream is counted only when another stream header follows it, so a file holding just
+an empty stream is fine even with `max_candidates: 0`. The entry for a stop that counting causes has `next_bit` at
+the next header.
 
 The tests keep the constructions these bounds were sized against:
 

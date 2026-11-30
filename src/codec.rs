@@ -189,7 +189,7 @@ pub fn bzip2_resume(
     max_output: u64,
 ) -> Result<Vec<crate::bzip2_blocks::Resumed>, crate::bzip2_blocks::Bzip2BlockError> {
     let options = crate::bzip2_blocks::ScanOptions { max_output, ..Default::default() };
-    bzip2_resume_with(packed, from_bit, &options)
+    bzip2_resume_with(packed, from_bit, &options, &mut crate::bzip2_blocks::Budget::new(&options))
 }
 
 /// Restart decoding of a 7z BZip2 coder's packed bytes at the first intact block at or after bit `from_bit`, for a
@@ -208,15 +208,22 @@ pub fn bzip2_resume(
 /// blocks, `stopped` saying why and `next_bit` at its header. The only quiet stop is bytes after an end marker that
 /// do not start `BZh1`-`BZh9`: data after the end.
 ///
-/// `options` bounds the whole call: at most `max_output` bytes in all, and one work budget and one candidate count
-/// across every stream. A stream that yields no block counts as a rejected candidate, which bounds how many entries
-/// a run of empty streams can add; passing the count adds a last entry stopped with `TooManyCandidates`.
+/// `options.max_output` bounds the whole call. Besides the output, each entry counts
+/// [`crate::bzip2_blocks::RESUMED_COST`] bytes and each block [`crate::bzip2_blocks::BLOCK_SPAN_COST`], so the
+/// entries can't outgrow the room either; a stream that would pass it adds a last entry stopped with `OutputLimit`.
+/// `budget` is spent across every stream, and is the caller's so that a repair loop calling this again (say from a
+/// `stopped` entry's `next_bit`) keeps one budget for the whole member (see [`crate::bzip2_blocks::Budget`]). A stream
+/// that yields no block, followed by another stream, counts as a rejected candidate, which bounds how many entries a
+/// run of empty streams can add; passing the count adds a last entry stopped with `TooManyCandidates`.
 pub fn bzip2_resume_with(
     packed: &[u8],
     from_bit: u64,
     options: &crate::bzip2_blocks::ScanOptions,
+    budget: &mut crate::bzip2_blocks::Budget,
 ) -> Result<Vec<crate::bzip2_blocks::Resumed>, crate::bzip2_blocks::Bzip2BlockError> {
-    use crate::bzip2_blocks::{Budget, Bzip2BlockError, Resumed, ScanOptions, StreamCrc, resume_in, stream_level};
+    use crate::bzip2_blocks::{
+        Bzip2BlockError, RESUMED_COST, Resumed, ScanOptions, StreamCrc, resume_in, stream_level,
+    };
     let failed = |e: Bzip2BlockError, next_bit: u64| Resumed {
         data: Vec::new(),
         blocks: Vec::new(),
@@ -229,21 +236,15 @@ pub fn bzip2_resume_with(
     let level = stream_level(packed).unwrap_or(options.level);
     let header = stream_level(packed).is_ok().then_some(0);
     let options = ScanOptions { level, ..*options };
-    let mut budget = Budget::new(&options);
-    let first = resume_in(packed, from_bit, &options, options.max_output, header, &mut budget)?;
-    let mut left = options.max_output - first.data.len() as u64;
+    let room = options.max_output.saturating_sub(RESUMED_COST);
+    let first = resume_in(packed, from_bit, &options, room, header, budget)?;
+    let mut left = options.max_output.saturating_sub(first.cost());
     let mut streams = vec![first];
     while let Some(last) = streams.last()
         && last.stopped.is_none()
         && let Some(end) = last.end
     {
-        if last.blocks.is_empty()
-            && let Err(e) = budget.reject(&options, 0, last.next_bit)
-        {
-            let at = last.next_bit;
-            streams.push(failed(e, at));
-            break;
-        }
+        let empty = last.blocks.is_empty();
         let byte = end.end_byte();
         let rest = usize::try_from(byte).ok().and_then(|b| packed.get(b..)).unwrap_or_default();
         if rest.is_empty() {
@@ -258,12 +259,21 @@ pub fn bzip2_resume_with(
                 break;
             }
         };
+        // another stream follows: an empty one before it counts as a rejected candidate
+        if empty && let Err(e) = budget.reject(&options, 0, byte * 8) {
+            streams.push(failed(e, byte * 8));
+            break;
+        }
+        if left < RESUMED_COST {
+            streams.push(failed(Bzip2BlockError::OutputLimit { limit: options.max_output }, byte * 8));
+            break;
+        }
         let options = ScanOptions { level, ..options };
         let start = byte * 8 + crate::bzip2_blocks::FIRST_BLOCK_BIT;
         // a following stream with a damaged first block restarts at its next intact block, as the first did
-        match resume_in(packed, start, &options, left, Some(byte), &mut budget) {
+        match resume_in(packed, start, &options, left - RESUMED_COST, Some(byte), budget) {
             Ok(next) => {
-                left -= next.data.len() as u64;
+                left = left.saturating_sub(next.cost());
                 streams.push(next);
             }
             Err(e) => {
