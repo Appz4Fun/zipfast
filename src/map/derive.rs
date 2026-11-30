@@ -22,6 +22,8 @@
 //!   first (rar's `-v<size>`), from the first and last volumes' headers, without reading the middle ones.
 //! - [`derive_uniform_split`] gives the lengths and offsets of a byte split (`.001`, `.7z.001`, a split ZIP) from
 //!   its first and last volumes' lengths, checked against the 7z start header or the ZIP end record.
+//! - [`derive_split_from_first`] gives the same layout without the last volume, from the first volume and the
+//!   volume count and sizes the caller vouches for (an NZB's, yEnc-decoded), or says it is unknown.
 //! - [`rar5_last_volume_len`] says which lengths a set's last RAR 5.0 volume may have when it is built like a
 //!   middle sibling: rar pads middle volumes behind their end header, the last one not.
 //!
@@ -88,8 +90,13 @@ pub enum DeriveRefusal {
     Unprovable,
     /// Middle volume `volume`, read, differs from what the rule gives it.
     ReadDisagrees { volume: u32 },
-    /// The split's lengths do not fit what its 7z start header or ZIP end record says.
+    /// The split's lengths do not fit what its 7z start header or ZIP end record says, or the lengths given
+    /// contradict each other or the uniform rule.
     SplitMismatch(&'static str),
+    /// [`derive_split_from_first`]: what was given does not prove the layout (a size not known, a 7z start header
+    /// not held). Nothing contradicts the rule; read more (the last volume, a middle volume's size) and try again or
+    /// fall back to [`derive_uniform_split`].
+    SplitUnknown(&'static str),
 }
 
 impl std::fmt::Display for DeriveRefusal {
@@ -107,6 +114,7 @@ impl std::fmt::Display for DeriveRefusal {
             Self::Unprovable => write!(f, "a compressed member's middle layout needs a middle volume read"),
             Self::ReadDisagrees { volume } => write!(f, "volume {volume} read differs from the derived layout"),
             Self::SplitMismatch(what) => write!(f, "split lengths do not fit the {what}"),
+            Self::SplitUnknown(what) => write!(f, "split layout not provable: {what}"),
         }
     }
 }
@@ -385,6 +393,176 @@ pub fn derive_uniform_split(
         })
         .collect();
     Ok(UniformSplit { volumes, confirmed })
+}
+
+/// How the first volume of a split is checked in [`derive_split_from_first`].
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum FirstVolume<'a> {
+    /// A plain byte split (`name.001`, ...), or any split whose first volume says nothing about the whole (a split
+    /// ZIP's `.z01`: its volume count is in the last volume's end record): only the sizes say anything.
+    Bare,
+    /// A split 7z (`name.7z.001`, ...): `head` is the first volume's first bytes, at least the archive's 32-byte
+    /// start header, whose next header offset and size give the whole archive's length.
+    SevenZip { head: &'a [u8] },
+}
+
+/// A split known from its first volume and what the caller vouches for (an NZB's file list, every size the
+/// yEnc-decoded length of that volume), for [`derive_split_from_first`].
+#[derive(Clone, Copy, Debug)]
+pub struct SplitFromFirst<'a> {
+    /// What the first volume says.
+    pub first: FirstVolume<'a>,
+    /// How many volumes the set has.
+    pub count: u32,
+    /// Each volume's decoded length by zero-based index, `None` where it is not known (a volume whose every article
+    /// is lost). Must hold exactly `count` entries.
+    pub sizes: &'a [Option<u64>],
+    /// The first volume's length as the caller holds it (the whole volume fetched), when it does: it must be the
+    /// size given for volume 0.
+    pub first_held_len: Option<u64>,
+}
+
+/// A uniform split's layout as [`derive_split_from_first`] derives it: every volume but the last is `volume_len`
+/// bytes, back to back in the joined stream. Nothing is allocated per volume.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct SplitLayout {
+    /// The length of the first volume and of every middle one.
+    pub volume_len: u64,
+    /// How many volumes the set has (at least two).
+    pub count: u32,
+    /// The last volume's length: the size given for it, or the 7z start header's archive length less the other
+    /// volumes. `None` for a bare split whose last size is not known: its start is known, its end not.
+    pub last_len: Option<u64>,
+    /// Whether the format's own record confirmed the lengths (the 7z start header), rather than the sizes alone.
+    pub confirmed: bool,
+}
+
+impl SplitLayout {
+    // The fields are public to read, so a caller can also change them: every method below uses checked arithmetic
+    // and gives `None` (or saturates) rather than panicking on a layout `derive_split_from_first` did not produce.
+
+    /// Where the last volume starts in the joined stream: `(count - 1) * volume_len`, checked when derived
+    /// (saturates on a layout changed by the caller).
+    pub fn last_start(&self) -> u64 {
+        u64::from(self.count.saturating_sub(1)).saturating_mul(self.volume_len)
+    }
+
+    /// The joined stream's length, when the last volume's length is known.
+    pub fn total(&self) -> Option<u64> {
+        self.last_len.and_then(|l| self.last_start().checked_add(l))
+    }
+
+    /// The zero-based indexes of the middle volumes (empty for two volumes).
+    pub fn middles(&self) -> Range<u32> {
+        1..self.count.saturating_sub(1).max(1)
+    }
+
+    /// Volume `index`'s range in the joined stream. `None` past the last volume, or for the last volume when its
+    /// length is not known.
+    pub fn volume(&self, index: u32) -> Option<Range<u64>> {
+        let last = self.count.checked_sub(1)?;
+        if index > last {
+            return None;
+        }
+        let start = u64::from(index).checked_mul(self.volume_len)?;
+        let len = if index < last { self.volume_len } else { self.last_len? };
+        Some(start..start.checked_add(len)?)
+    }
+
+    /// Which volume holds byte `offset` of the joined stream, and where in it: `(volume, offset in the volume)`.
+    /// `None` past the end (or, when the last volume's length is not known, past its start).
+    pub fn locate(&self, offset: u64) -> Option<(u32, u64)> {
+        let last = self.count.checked_sub(1)?;
+        let index = offset.checked_div(self.volume_len)?.min(u64::from(last)) as u32;
+        let within = offset.checked_sub(u64::from(index).checked_mul(self.volume_len)?)?;
+        let len = if index == last { self.last_len? } else { self.volume_len };
+        (within < len).then_some((index, within))
+    }
+
+    /// Every volume's range, as [`derive_uniform_split`] gives them, when the last volume's length is known. Allocates
+    /// one range per volume (`count` of them: as many as the sizes the caller passed).
+    pub fn to_uniform_split(&self) -> Option<UniformSplit> {
+        self.last_len?;
+        let volumes = (0..self.count).map(|i| self.volume(i)).collect::<Option<Vec<_>>>()?;
+        Some(UniformSplit { volumes, confirmed: self.confirmed })
+    }
+}
+
+/// Derives the layout of a split whose volumes are all as long as the first but the last (7-Zip's `-v`, `split -b`,
+/// zip's `-s`) from its first volume and the count and sizes the caller vouches for, without the last volume (RustyGet
+/// soak r0047: a donor copy that had lost its last volume cost 17.4 MB read to lend 1.8 MB).
+///
+/// The layout is taken only when it is proved by what is given:
+///
+/// - `count` is at least two ([`DeriveRefusal::TooFewVolumes`]) and `sizes` holds exactly `count` entries.
+/// - Volume 0's size is known and not zero, and the first volume held (`first_held_len`, a 7z `head`) is not
+///   longer or shorter than it says.
+/// - Every middle volume's size is known and equals volume 0's: a middle size not known is
+///   [`DeriveRefusal::SplitUnknown`], one that differs is [`DeriveRefusal::SplitMismatch`].
+/// - The last volume, when its size is known, is not empty and not longer than the first.
+/// - A split 7z's start header gives the archive's length: the last volume is that less the others, which must be
+///   from one byte to `volume_len` and equal the last size given, if any. A head shorter than the 32-byte start header
+///   is [`DeriveRefusal::SplitUnknown`]; an invalid one is [`DeriveRefusal::SplitMismatch`].
+///
+/// A bare split's last length is the size given, or `None` when not known: the middle volumes and the last one's
+/// start are still proved by the sizes. Every length sum is checked for overflow. Nothing is verified against data.
+pub fn derive_split_from_first(set: &SplitFromFirst<'_>) -> Result<SplitLayout, DeriveRefusal> {
+    let count = set.count;
+    if count < 2 {
+        return Err(DeriveRefusal::TooFewVolumes);
+    }
+    if u32::try_from(set.sizes.len()).ok() != Some(count) {
+        return Err(DeriveRefusal::SplitMismatch("volume count: the sizes given are not one per volume"));
+    }
+    let volume_len = set.sizes[0].ok_or(DeriveRefusal::SplitUnknown("the first volume's size is not known"))?;
+    if volume_len == 0 {
+        return Err(DeriveRefusal::SplitMismatch("rule: the first volume is empty"));
+    }
+    if set.first_held_len.is_some_and(|held| held != volume_len) {
+        return Err(DeriveRefusal::SplitMismatch("first volume's size: the volume held has another length"));
+    }
+    let last_index = (count - 1) as usize;
+    for size in &set.sizes[1..last_index] {
+        match size {
+            None => return Err(DeriveRefusal::SplitUnknown("a middle volume's size is not known")),
+            Some(len) if *len != volume_len => {
+                return Err(DeriveRefusal::SplitMismatch("rule: a middle volume is not as long as the first"));
+            }
+            Some(_) => {}
+        }
+    }
+    let given_last = set.sizes[last_index];
+    if given_last.is_some_and(|len| len == 0 || len > volume_len) {
+        return Err(DeriveRefusal::SplitMismatch("rule: the last volume is the shortest, none is empty"));
+    }
+    let last_start =
+        u64::from(count - 1).checked_mul(volume_len).ok_or(DeriveRefusal::SplitMismatch("rule: length overflow"))?;
+    let (last_len, confirmed) = match set.first {
+        FirstVolume::Bare => (given_last, false),
+        FirstVolume::SevenZip { head } => {
+            if head.len() as u64 > volume_len {
+                return Err(DeriveRefusal::SplitMismatch("first volume's size: the head held is longer"));
+            }
+            if head.len() < 32 {
+                return Err(DeriveRefusal::SplitUnknown("the 7z start header is not held"));
+            }
+            let total = seven_zip_archive_len(head).ok_or(DeriveRefusal::SplitMismatch("7z start header"))?;
+            let last = total
+                .checked_sub(last_start)
+                .filter(|&last| last > 0 && last <= volume_len)
+                .ok_or(DeriveRefusal::SplitMismatch("7z start header's archive length"))?;
+            if given_last.is_some_and(|len| len != last) {
+                return Err(DeriveRefusal::SplitMismatch("7z start header's archive length"));
+            }
+            (Some(last), true)
+        }
+    };
+    if let Some(last) = last_len {
+        last_start.checked_add(last).ok_or(DeriveRefusal::SplitMismatch("rule: length overflow"))?;
+    }
+    Ok(SplitLayout { volume_len, count, last_len, confirmed })
 }
 
 /// The whole length of a 7z archive from its start header (the first 32 bytes, checksum checked): the header plus

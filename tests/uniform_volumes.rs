@@ -14,14 +14,16 @@
 // ENJOYMENT, OR NON-INFRINGEMENT. See the RPL for specific language governing
 // rights and limitations under the RPL.
 
-//! `MemberMap::from_volume_head`, `derive_uniform_rar`, `derive_uniform_split` and `rar5_last_volume_len`
+//! `MemberMap::from_volume_head`, `derive_uniform_rar`, `derive_uniform_split`, `derive_split_from_first` and
+//! `rar5_last_volume_len`
 //! (`docs/uniform-volumes.md`), on the heads of rar 7.30 sets (`tests/fixtures/uniform-volumes`), the committed split
 //! 7z and ZIP sets, and, when present, the full local corpora.
 
 use std::path::{Path, PathBuf};
 use zipfast::map::{
-    DeriveRefusal, LastVolumeFit, MapOptions, MemberMap, SplitKind, UniformRarSet, VolumeEnd, VolumeMap,
-    derive_uniform_rar, derive_uniform_split, rar5_last_volume_len, seven_zip_archive_len,
+    DeriveRefusal, FirstVolume, LastVolumeFit, MapOptions, MemberMap, SplitFromFirst, SplitKind, SplitLayout,
+    UniformRarSet, VolumeEnd, VolumeMap, derive_split_from_first, derive_uniform_rar, derive_uniform_split,
+    rar5_last_volume_len, seven_zip_archive_len,
 };
 
 fn fixture(rel: &str) -> PathBuf {
@@ -313,4 +315,217 @@ fn local_corpora_never_derive_wrong() {
         }
     }
     eprintln!("local corpora: {derived_total} middle volumes derived exactly");
+}
+
+fn from_first(
+    first: FirstVolume<'_>,
+    sizes: &[Option<u64>],
+    first_held_len: Option<u64>,
+) -> Result<SplitLayout, DeriveRefusal> {
+    derive_split_from_first(&SplitFromFirst { first, count: sizes.len() as u32, sizes, first_held_len })
+}
+
+/// The sizes an NZB gives for `parts`, the last one lost (`None`).
+fn sizes_without_last(parts: &[&[u8]]) -> Vec<Option<u64>> {
+    let mut sizes: Vec<_> = parts.iter().map(|p| Some(p.len() as u64)).collect();
+    *sizes.last_mut().unwrap() = None;
+    sizes
+}
+
+/// A valid 7z start header whose next header lies at `offset` and is `size` bytes long.
+fn seven_zip_head(offset: u64, size: u64) -> Vec<u8> {
+    let mut head = vec![b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4, 0, 0, 0, 0];
+    head.extend_from_slice(&offset.to_le_bytes());
+    head.extend_from_slice(&size.to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes());
+    let crc = zipfast::crc32::hash(&head[12..32]);
+    head[8..12].copy_from_slice(&crc.to_le_bytes());
+    head
+}
+
+#[test]
+fn seven_zip_split_without_its_last_volume() {
+    let whole = std::fs::read(fixture("7z/store_method.7z")).unwrap();
+    for size in [1000usize, 2048, 3000] {
+        let parts = split(&whole, size);
+        let count = parts.len() as u32;
+        assert!(count >= 3, "{size}: want middle volumes");
+        let sizes = sizes_without_last(&parts);
+        let got = from_first(FirstVolume::SevenZip { head: parts[0] }, &sizes, Some(size as u64)).unwrap();
+        assert!(got.confirmed);
+        assert_eq!((got.volume_len, got.count), (size as u64, count));
+        assert_eq!(got.last_len, Some(parts[parts.len() - 1].len() as u64));
+        assert_eq!(got.total(), Some(whole.len() as u64));
+        assert_eq!(got.middles(), 1..count - 1);
+        let mut at = 0u64;
+        for (i, part) in parts.iter().enumerate() {
+            let range = got.volume(i as u32).unwrap();
+            assert_eq!(range, at..at + part.len() as u64);
+            assert_eq!(&whole[range.start as usize..range.end as usize], *part);
+            at = range.end;
+        }
+        assert_eq!(got.volume(count), None);
+        // Every byte is located in the volume that holds it.
+        for offset in [0, size as u64 - 1, size as u64, whole.len() as u64 - 1] {
+            let (v, within) = got.locate(offset).unwrap();
+            assert_eq!(whole[offset as usize], parts[v as usize][within as usize]);
+        }
+        assert_eq!(got.locate(whole.len() as u64), None);
+        // The same layout as the last-volume path, which needs the last volume's length.
+        let last = parts[parts.len() - 1].len() as u64;
+        let old = derive_uniform_split(SplitKind::SevenZip { first_head: parts[0] }, size as u64, last, count).unwrap();
+        assert_eq!(got.to_uniform_split(), Some(old));
+        // With the last size known as well, it must agree.
+        let mut all = sizes.clone();
+        *all.last_mut().unwrap() = Some(last);
+        assert_eq!(from_first(FirstVolume::SevenZip { head: parts[0] }, &all, None), Ok(got));
+        if last > 1 {
+            *all.last_mut().unwrap() = Some(last - 1);
+            assert!(matches!(
+                from_first(FirstVolume::SevenZip { head: parts[0] }, &all, None),
+                Err(DeriveRefusal::SplitMismatch(_))
+            ));
+        }
+        // Only the start header is needed: a 32-byte head is enough.
+        assert_eq!(from_first(FirstVolume::SevenZip { head: &parts[0][..32] }, &sizes, None), Ok(got));
+    }
+    // The committed two-volume split, its second volume lost.
+    let a = std::fs::read(fixture("7z/multi_volume.7z.001")).unwrap();
+    let b = std::fs::read(fixture("7z/multi_volume.7z.002")).unwrap();
+    let got = from_first(FirstVolume::SevenZip { head: &a }, &[Some(a.len() as u64), None], None).unwrap();
+    assert_eq!(got.last_len, Some(b.len() as u64));
+    assert_eq!(got.middles(), 1..1);
+}
+
+#[test]
+fn bare_split_without_its_last_volume() {
+    let sizes = [Some(100), Some(100), Some(100), None];
+    let got = from_first(FirstVolume::Bare, &sizes, Some(100)).unwrap();
+    assert!(!got.confirmed);
+    assert_eq!(got.last_len, None);
+    assert_eq!(got.last_start(), 300);
+    assert_eq!(got.total(), None);
+    assert_eq!((got.volume(1), got.volume(2), got.volume(3)), (Some(100..200), Some(200..300), None));
+    assert_eq!(got.locate(250), Some((2, 50)));
+    assert_eq!(got.locate(300), None);
+    assert_eq!(got.to_uniform_split(), None);
+    // The last size known: the same as the last-volume path.
+    let got = from_first(FirstVolume::Bare, &[Some(100), Some(100), Some(100), Some(30)], None).unwrap();
+    assert_eq!(got.to_uniform_split(), Some(derive_uniform_split(SplitKind::Bare, 100, 30, 4).unwrap()));
+    assert_eq!(got.locate(329), Some((3, 29)));
+    assert_eq!(got.locate(330), None);
+    // A split ZIP's first volume says nothing about the whole: bare, and the same layout as the end record's.
+    let z01 = std::fs::read(fixture("zip-split/stored.z01")).unwrap();
+    let zip = std::fs::read(fixture("zip-split/stored.zip")).unwrap();
+    let (l, last) = (z01.len() as u64, zip.len() as u64);
+    let got = from_first(FirstVolume::Bare, &[Some(l), Some(l), Some(last)], Some(l)).unwrap();
+    let old = derive_uniform_split(SplitKind::Zip { last_tail: &zip }, l, last, 3).unwrap();
+    assert_eq!(got.to_uniform_split().unwrap().volumes, old.volumes);
+}
+
+#[test]
+fn split_layout_unknown_when_not_provable() {
+    let unknown = |r: Result<SplitLayout, DeriveRefusal>| matches!(r, Err(DeriveRefusal::SplitUnknown(_)));
+    // The first volume's size, or a middle one's, not known.
+    assert!(unknown(from_first(FirstVolume::Bare, &[None, Some(100), Some(30)], None)));
+    assert!(unknown(from_first(FirstVolume::Bare, &[Some(100), None, Some(100), Some(30)], None)));
+    assert!(unknown(from_first(FirstVolume::Bare, &[Some(100), Some(100), None, None], None)));
+    // A 7z head shorter than its start header.
+    let whole = std::fs::read(fixture("7z/store_method.7z")).unwrap();
+    let parts = split(&whole, 3000);
+    let sizes = sizes_without_last(&parts);
+    assert!(unknown(from_first(FirstVolume::SevenZip { head: &parts[0][..31] }, &sizes, None)));
+    assert!(unknown(from_first(FirstVolume::SevenZip { head: &[] }, &sizes, None)));
+    let err = from_first(FirstVolume::SevenZip { head: &[] }, &sizes, None).unwrap_err();
+    assert!(err.to_string().contains("not provable"));
+}
+
+#[test]
+fn split_layout_inconsistent_inputs_are_refused() {
+    let mismatch = |r: Result<SplitLayout, DeriveRefusal>| matches!(r, Err(DeriveRefusal::SplitMismatch(_)));
+    let whole = std::fs::read(fixture("7z/store_method.7z")).unwrap();
+    let parts = split(&whole, 3000);
+    let sizes = sizes_without_last(&parts);
+    fn seven(head: &[u8]) -> FirstVolume<'_> {
+        FirstVolume::SevenZip { head }
+    }
+    // Too few volumes.
+    for sizes in [&[][..], &[Some(100)][..]] {
+        assert_eq!(from_first(FirstVolume::Bare, sizes, None), Err(DeriveRefusal::TooFewVolumes));
+    }
+    // A count other than the sizes given (and a huge one: nothing is allocated for it).
+    for count in [3, 5, u32::MAX] {
+        let set = SplitFromFirst { first: FirstVolume::Bare, count, sizes: &[Some(100); 4], first_held_len: None };
+        assert!(mismatch(derive_split_from_first(&set)));
+    }
+    // Zero sizes, a longer last, non-uniform middles.
+    assert!(mismatch(from_first(FirstVolume::Bare, &[Some(0), Some(0), None], None)));
+    assert!(mismatch(from_first(FirstVolume::Bare, &[Some(100), Some(100), Some(0)], None)));
+    assert!(mismatch(from_first(FirstVolume::Bare, &[Some(100), Some(100), Some(101)], None)));
+    assert!(mismatch(from_first(FirstVolume::Bare, &[Some(100), Some(99), Some(100), None], None)));
+    assert!(mismatch(from_first(FirstVolume::Bare, &[Some(100), Some(101), None], None)));
+    // The first volume held is shorter or longer than its size.
+    assert!(mismatch(from_first(FirstVolume::Bare, &[Some(100), Some(100), None], Some(99))));
+    assert!(mismatch(from_first(seven(parts[0]), &sizes, Some(2999))));
+    let mut short = sizes.clone();
+    short[0] = Some(2999);
+    assert!(mismatch(from_first(seven(parts[0]), &short, None)));
+    // Overflow.
+    assert!(mismatch(from_first(FirstVolume::Bare, &[Some(u64::MAX), Some(u64::MAX), None], None)));
+    assert!(mismatch(from_first(FirstVolume::Bare, &[Some(u64::MAX / 2 + 1), Some(u64::MAX / 2 + 1), Some(1)], None)));
+    let big = u64::MAX / 2;
+    assert!(mismatch(from_first(FirstVolume::Bare, &[Some(big), Some(big), Some(big)], None)));
+    let huge = from_first(FirstVolume::Bare, &[Some(big), Some(big), Some(1)], None).unwrap();
+    // Indexes and offsets past the end of a layout this large answer None rather than overflow.
+    assert_eq!(huge.volume(3), None);
+    assert_eq!(huge.volume(u32::MAX), None);
+    assert_eq!(huge.locate(u64::MAX), None);
+    // A layout the caller changed afterwards (the fields are public) must not panic either.
+    let mut changed = huge;
+    changed.count = 0;
+    changed.volume_len = 0;
+    assert_eq!(changed.volume(0), None);
+    assert_eq!(changed.locate(5), None);
+    assert_eq!(changed.last_start(), 0);
+    assert!(changed.middles().is_empty());
+    // A damaged 7z start header.
+    let mut bad = parts[0].to_vec();
+    bad[13] ^= 1;
+    assert!(mismatch(from_first(seven(&bad), &sizes, None)));
+    // A count that does not fit the archive length: one volume more leaves the last empty, one fewer too long.
+    let mut more = sizes.clone();
+    *more.last_mut().unwrap() = Some(3000);
+    more.push(None);
+    assert!(mismatch(from_first(seven(parts[0]), &more, None)));
+    let mut fewer = sizes.clone();
+    fewer.pop();
+    *fewer.last_mut().unwrap() = None;
+    assert!(mismatch(from_first(seven(parts[0]), &fewer, None)));
+    // Hostile start headers: an archive length that overflows, or far past what the count allows.
+    for (offset, size) in [(u64::MAX, 1), (u64::MAX - 40, 0), (1 << 40, 0), (0, 0)] {
+        let head = seven_zip_head(offset, size);
+        assert!(mismatch(from_first(seven(&head), &[Some(100), Some(100), None], None)), "{offset} {size}");
+    }
+    // A crafted header whose length fits: 32 + 168 = 200 bytes over volumes of 100, 80 and 20.
+    let head = seven_zip_head(160, 8);
+    let got = from_first(seven(&head), &[Some(80), Some(80), None], None).unwrap();
+    assert_eq!(got.last_len, Some(40));
+    assert!(mismatch(from_first(seven(&head), &[Some(80), Some(80), Some(41)], None)));
+}
+
+#[test]
+fn split_layout_on_a_large_set_allocates_nothing_per_volume() {
+    // Many volumes of the largest length that does not overflow: each answer is arithmetic, no list is built.
+    let count = 200_000u32;
+    let len = u64::MAX / u64::from(count);
+    let mut sizes = vec![Some(len); count as usize];
+    *sizes.last_mut().unwrap() = None;
+    let got = from_first(FirstVolume::Bare, &sizes, None).unwrap();
+    assert_eq!(got.volume(count - 2), Some(u64::from(count - 2) * len..u64::from(count - 1) * len));
+    assert_eq!(got.locate(u64::from(count - 2) * len + 5), Some((count - 2, 5)));
+    assert_eq!(got.locate(u64::MAX), None);
+    *sizes.last_mut().unwrap() = Some(len);
+    let got = from_first(FirstVolume::Bare, &sizes, None).unwrap();
+    assert_eq!(got.total(), Some(u64::from(count) * len));
+    assert_eq!(got.locate(u64::from(count) * len - 1), Some((count - 1, len - 1)));
 }
