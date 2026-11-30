@@ -350,6 +350,19 @@ pub(super) fn zip_member(
                 as u64,
         )
         .map_err(|e| MapError::from_failure(0, e))?;
+    Ok(build_zip_member(ordinal, entry, local, aes_prefix, pieces, complete))
+}
+
+/// [`zip_member`] without charging the metadata budget: for a caller that charged the member once already and
+/// builds it again (the live walk's map snapshots).
+pub(super) fn build_zip_member(
+    ordinal: u64,
+    entry: &ZipEntry,
+    local: Option<&LocalHeader>,
+    aes_prefix: Option<&[u8]>,
+    pieces: Vec<ZipPiece>,
+    complete: bool,
+) -> MapMember {
     // As the extractor decides (src/zip.rs): flag bit 0, method 99, or an AES extra field.
     let encrypted = entry.flags & FLAG_ENCRYPTED != 0 || is_aes(entry);
     let method_id = entry.effective_method();
@@ -412,7 +425,7 @@ pub(super) fn zip_member(
             mapped
         })
         .collect();
-    Ok(MapMember {
+    MapMember {
         ordinal,
         raw_name: entry.name.as_bytes().to_vec(),
         name: Some(entry.name.clone()),
@@ -437,5 +450,5 @@ pub(super) fn zip_member(
         folder: None,
         dictionary: None,
         unpack_version: None,
-    })
+    }
 }

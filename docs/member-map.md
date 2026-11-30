@@ -40,6 +40,7 @@ How a walk ends is `MemberMap::end`:
 | `MissingVolume { volume }` | the volume source answered `Missing`, or the memory slice ended, after volume 0 |
 | `Truncated { volume, offset }` | the volume ended before its headers did; `offset` is the start of the header being read (the end of the signature when the bytes end inside the main header); pieces already announced are listed even when their data lies past the end |
 | `Damaged { volume, offset, reason }` | the header at `offset` in volume `volume` is damaged or unsupported (see below); members and pieces whose headers came before it are listed, a member split across it is `complete: false` |
+| `Walking { frontier, at }` | ZIP, [live maps](zip-live-map.md): the local-header walk stands at logical offset `frontier` (`at`: as (volume, offset) when proven) and has not read the central directory yet |
 | `HeaderUnavailable { volume, offset, suspect }` | 7z: the archive's header at archive offset `offset` is not in the bytes available, because volume `volume` is missing or ends before its advertised length (a cut set); no members are listed. `suspect` is a hint only (see [7z](#7z)) |
 
 Failures are `MapError`: `NotArchive`, `MissingFirstVolume`, `PasswordRequired`, `WrongPassword`,
@@ -196,6 +197,14 @@ from the end record. Hostile disk numbers (past the last volume) and offsets (pa
 directory offset that disagrees with the directory's position, a ZIP64 end record other than the one the locator
 points at) are `Malformed`; a local header offset past the end
 of an earlier volume reads as that volume being cut. A split set's `.zip` mapped on its own is `Unsupported`.
+
+### Live maps from local headers
+
+The builders above need the central directory, so a split set (or a single ZIP arriving front to back) cannot be
+mapped until its last volume is there. `ZipLiveMap` walks the local headers as the bytes arrive instead, lists each
+member as soon as its header is read, delimits members with data descriptors by decoding their Deflate stream to its
+end, and reconciles the central directory when it comes; its `MemberMap` ends `MapEnd::Walking` until then. See
+[live ZIP maps](zip-live-map.md).
 
 ### Byte-split ZIP (`.zip.001`)
 
