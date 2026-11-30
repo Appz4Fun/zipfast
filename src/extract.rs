@@ -56,11 +56,12 @@ pub(crate) use rename::{
     RUN_RENAME_ATTEMPTS, RenameBudget, RenameError, RenameMode, Reserved, claim_candidate, rename_noreplace,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     /// read every file and check it, write nothing
     Test,
-    /// write every file under the destination
+    /// write every file under the destination (the default)
+    #[default]
     Extract,
 }
 
@@ -122,7 +123,12 @@ impl Overwrite {
     }
 }
 
-#[derive(Clone, Debug)]
+/// How a run tests or extracts an archive.
+///
+/// [`Options::default`] is [`Mode::Extract`] with an empty `dest`, which an extracting caller sets, and every other
+/// field at the default its own documentation names: the behaviour a run had before that field was added, every
+/// compatibility option off. Set what differs and take the rest with `..Options::default()`.
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     pub mode: Mode,
     pub dest: PathBuf,

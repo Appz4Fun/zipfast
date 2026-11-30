@@ -51,38 +51,7 @@ fn fixture(dir: &str, name: &str) -> PathBuf {
 }
 
 fn options(mode: Mode, dest: &Path) -> Options {
-    Options {
-        mode,
-        dest: dest.to_path_buf(),
-        overwrite: Overwrite::Always,
-        flatten: false,
-        threads: Some(1),
-        protected_paths: Default::default(),
-        parallel_min: None,
-        select: None,
-        windows_safe_names: false,
-        special_entries: SpecialEntries::Refuse,
-        fallback_mtime: None,
-        compressed_tar: CompressedTar::Members,
-        version_naming: VersionNaming::Semicolon,
-        preexisting_links: Default::default(),
-        refused_link_placeholder: false,
-        restart_from_first_volume: false,
-        replace_placed_links: false,
-        keep_broken: false,
-        attempt_continued_members: false,
-        encrypted_links: Default::default(),
-        damaged_input: Default::default(),
-        unsupported_filters: Default::default(),
-        unverified_output: Default::default(),
-        salvage_truncated_zip: false,
-        seven_zip_strict: false,
-        rar4_raw_names: false,
-        folder_times: Default::default(),
-        unix_modes: Default::default(),
-        backslashes: Default::default(),
-        hard_link_targets: Default::default(),
-    }
+    Options { mode, dest: dest.to_path_buf(), overwrite: Overwrite::Always, threads: Some(1), ..Options::default() }
 }
 
 fn mtime(path: &Path) -> SystemTime {
