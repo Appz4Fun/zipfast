@@ -2830,7 +2830,8 @@ fn streams_of(map: &MemberMap) -> Vec<Stream> {
 }
 
 /// The packed bytes of a handover plan's stream before its restart: what the plan never needs (for a 7z LZMA2
-/// plan with [`Lzma2Framing::HeaderWalk`], except the chunk headers in them).
+/// plan with [`Lzma2Framing::HeaderWalk`], except the chunk headers in them; for a stored ZipCrypto plan, from after
+/// the 12-byte encryption header).
 pub fn skipped_spans(map: &MemberMap, plan: &OpenAt) -> Vec<PackedSpan> {
     let spans: Vec<PackedSpan> = match plan.start {
         Start::Lzma2 { folder, .. } => map.folders.get(folder as usize).map(|f| f.packed.clone()).unwrap_or_default(),
@@ -2849,16 +2850,16 @@ pub fn skipped_spans(map: &MemberMap, plan: &OpenAt) -> Vec<PackedSpan> {
             })
             .unwrap_or_default(),
     };
+    // a stored ZipCrypto plan needs the 12-byte encryption header before its restart
+    let from = if matches!(plan.start, Start::ZipCrypto { .. }) { super::ZIPCRYPTO_HEADER } else { 0 };
     spans
         .into_iter()
-        .filter(|s| s.stream.start < plan.fetch_from)
+        .filter(|s| s.stream.start.max(from) < s.stream.end.min(plan.fetch_from))
         .map(|s| {
+            let start = s.stream.start.max(from);
             let end = s.stream.end.min(plan.fetch_from);
-            PackedSpan {
-                volume: s.volume,
-                packed: s.packed.start..s.packed.start + (end - s.stream.start),
-                stream: s.stream.start..end,
-            }
+            let at = s.packed.start + (start - s.stream.start);
+            PackedSpan { volume: s.volume, packed: at..at + (end - start), stream: start..end }
         })
         .collect()
 }

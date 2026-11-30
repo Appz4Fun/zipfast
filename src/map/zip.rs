@@ -27,7 +27,6 @@ use std::task::{Context, Poll};
 use zip_container::{DirectoryError, DirectoryParser, LOCAL_HEADER_LEN, Limits, LocalHeader, local_layout};
 
 const FLAG_ENCRYPTED: u16 = 0x0001;
-const FLAG_DESCRIPTOR: u16 = 0x0008;
 const FLAG_STRONG: u16 = 0x0040;
 const METHOD_AES: u16 = 99;
 pub(super) const CHUNK: usize = 64 << 10;
@@ -440,8 +439,7 @@ pub(super) fn build_zip_member(
             _ => (None, OutputMapping::None),
         }
     } else if let Some(local) = local {
-        let check =
-            if entry.flags & FLAG_DESCRIPTOR != 0 { (local.mod_time >> 8) as u8 } else { (entry.crc32 >> 24) as u8 };
+        let check = super::zipcrypto_check(entry.flags, entry.crc32, local.mod_time);
         (
             Some(CipherParams::ZipCrypto { check }),
             if stored { OutputMapping::Sequential { skip: 12 } } else { OutputMapping::None },

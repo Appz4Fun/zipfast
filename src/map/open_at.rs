@@ -21,7 +21,15 @@
 //! opening a member at an output offset from the map alone: for stored and encrypted-stored members it is the whole
 //! answer; for RAR 5.0 compressed members, 7z LZMA2 folders and ZIP Deflate entries it names the packed bytes to fetch
 //! and the known plaintext to supply, and [`complete_rar5`] / [`complete_lzma2`] / [`complete_deflate`] finish the job
-//! once those bytes are held.
+//! once those bytes are held. A stored ZipCrypto member restarts at any byte from the plaintext before it
+//! ([`resume_zipcrypto`] / [`complete_zipcrypto`]).
+
+mod zipcrypto;
+
+pub use zipcrypto::{
+    ZIPCRYPTO_HEADER, ZipCryptoEntry, ZipCryptoError, ZipCryptoRestart, ZipCryptoResume, complete_zipcrypto,
+    resume_zipcrypto, zipcrypto_check, zipcrypto_entry,
+};
 
 use super::{
     CoderKind, Lzma2ChunkKind, Lzma2DecodeError, Lzma2DecodeOptions, Lzma2End, Lzma2Index, Lzma2IndexOptions,
@@ -48,7 +56,8 @@ pub enum Layer {
     StoredCbc,
     /// Stored and WinZip AES (counter mode) encrypted.
     StoredCounter,
-    /// Stored and ZipCrypto encrypted: decrypting needs every earlier byte.
+    /// Stored and ZipCrypto encrypted: the keys at a byte depend on the password, the 12-byte encryption header and
+    /// every plaintext byte before it.
     StoredSequential,
     /// RAR 5.0 compressed (methods 1 to 5), possibly AES-CBC encrypted under the compression.
     Rar5Compressed,
@@ -82,6 +91,9 @@ pub enum RestartGrain {
     /// Deflate block starts, found by [`crate::inflate64::restart::restart`] over the packed bytes from the plan's
     /// `fetch_from` and the known plaintext; the map cannot list them.
     DeflateBlocks,
+    /// Any byte, given the plaintext before it from the member's start, the password and the 12-byte encryption
+    /// header (ZipCrypto): the keys are moved over the header and that plaintext, and decryption starts at the byte.
+    KnownPlaintext,
 }
 
 /// How a member restarts.
@@ -140,6 +152,9 @@ pub enum OpenAtError {
     /// The map's description of the member is inconsistent (a hand-edited map): for
     /// [`super::OutputMapping::CbcSkip`], a folder offset that the prefix does not put on a block boundary.
     Malformed(&'static str),
+    /// A stored ZipCrypto restart failed: a malformed header or known plaintext, a wrong password (the check byte),
+    /// short packed bytes, or a CRC32 that refuses the known prefix and the decrypted rest.
+    ZipCrypto(ZipCryptoError),
 }
 
 impl std::fmt::Display for OpenAtError {
@@ -164,6 +179,7 @@ impl std::fmt::Display for OpenAtError {
             Self::OutputLimit { limit } => write!(f, "the resumed output would exceed {limit} bytes"),
             Self::Deflate(e) => write!(f, "{e}"),
             Self::Malformed(what) => write!(f, "malformed map: {what}"),
+            Self::ZipCrypto(e) => write!(f, "{e}"),
         }
     }
 }
@@ -195,7 +211,7 @@ pub fn member_restart(map: &MemberMap, member: usize) -> Result<MemberRestart, O
             MemberRestart { stream_start, ..stored(Layer::StoredCbc, RestartGrain::Block16) }
         }
         (_, OutputMapping::Counter { .. }) => stored(Layer::StoredCounter, RestartGrain::AnyByte),
-        (_, OutputMapping::Sequential { .. }) => stored(Layer::StoredSequential, RestartGrain::StartOnly),
+        (_, OutputMapping::Sequential { .. }) => stored(Layer::StoredSequential, RestartGrain::KnownPlaintext),
         (MapMethod::Compressed { .. }, _) if map.format == MapFormat::Rar5 => MemberRestart {
             layer: Layer::Rar5Compressed,
             grain: RestartGrain::Rar5Blocks,
@@ -338,7 +354,8 @@ pub struct OpenAt {
     /// Where in the packed stream (the member's; a 7z LZMA2 member's folder's) the bytes needed begin.
     pub fetch_from: u64,
     /// The packed bytes to fetch, from `fetch_from` to the end of the member's (or folder's) packed stream, per
-    /// volume, in stream order. Pieces missing from the map are missing here too.
+    /// volume, in stream order. Pieces missing from the map are missing here too. A [`Start::ZipCrypto`] plan's
+    /// spans begin with the 12-byte encryption header (packed stream `0..12`), before `fetch_from`.
     pub spans: Vec<PackedSpan>,
     /// How a RAR 5.0 restart's window is filled, from [`OpenAtOptions::seed`].
     pub seed: Seed,
@@ -391,6 +408,15 @@ pub enum Start {
         /// somewhere before the restart, which only the search finds, and the CRC32 proof covers the whole entry).
         donor: Range<u64>,
     },
+    /// A stored ZipCrypto member: fetch the 12-byte encryption header (packed stream `0..12`, the spans' first) and
+    /// the packed bytes from `fetch_from` (`12 + target`) to the end, and run [`resume_zipcrypto`] or
+    /// [`complete_zipcrypto`] with the password, the header and the known plaintext `donor`. Decryption starts at
+    /// the target itself; the member's CRC32 over the known prefix and the decrypted rest proves the result.
+    ZipCrypto {
+        /// The known plaintext to supply: exactly the member's output before the target, from its start (the keys
+        /// at the target depend on every byte of it).
+        donor: Range<u64>,
+    },
 }
 
 /// How a [`Start::Lzma2`] plan learns where the folder's LZMA2 chunks start. Only a walk of chunk headers from the
@@ -421,12 +447,16 @@ pub enum Lzma2Framing {
 /// Stored members (plain, AES-CBC, WinZip AES) restart where [`Start::At`] says, and `spans` are exactly the packed
 /// bytes from there to the member's end, as [`MapMember::packed_spans`] gives them. Compressed RAR 5.0 members and
 /// 7z LZMA2 folders restart at points only their packed bytes show: the plan names the bytes to fetch and the known
-/// plaintext to supply, and [`complete_rar5`] or [`complete_lzma2`] finds the restart once they are held.
+/// plaintext to supply, and [`complete_rar5`] or [`complete_lzma2`] finds the restart once they are held. A stored
+/// ZipCrypto member ([`RestartGrain::KnownPlaintext`]) restarts at the offset itself from the plaintext before it,
+/// [`Start::ZipCrypto`]; it alone also plans an offset equal to its size (only the header is fetched, and the CRC32
+/// proves the known plaintext).
 pub fn open_at(map: &MemberMap, member: usize, offset: u64, options: &OpenAtOptions) -> Result<OpenAt, OpenAtError> {
     let restart = member_restart(map, member)?;
     let m = &map.members[member];
     let size = m.unpacked_size.ok_or(OpenAtError::SizeUnknown)?;
-    if offset >= size {
+    let at_end_ok = restart.grain == RestartGrain::KnownPlaintext && offset == size;
+    if offset >= size && !at_end_ok {
         return Err(OpenAtError::PastEnd { offset, size });
     }
     let plan = |start, fetch_from, spans| {
@@ -536,6 +566,10 @@ pub fn open_at(map: &MemberMap, member: usize, offset: u64, options: &OpenAtOpti
                 p.fetch_from,
                 stream_spans(m.pieces.iter().map(|q| (q.volume, q.packed.clone(), q.stream_offset)), p.fetch_from),
             )
+        }
+        RestartGrain::KnownPlaintext => {
+            let (spans, fetch_from) = zipcrypto::plan_spans(m, offset, size)?;
+            plan(Start::ZipCrypto { donor: 0..offset }, fetch_from, spans)
         }
         RestartGrain::StartOnly => Err(OpenAtError::StartOnly(restart.layer)),
     }

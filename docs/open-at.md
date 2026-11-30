@@ -10,7 +10,8 @@ from the new copy's [member map](member-map.md), built from header bytes alone:
 - `open_at(&map, member, offset, &OpenAtOptions) -> OpenAt` plans opening the member at member output offset
   `offset`. It reads nothing: plain data in, plain data out.
 - `complete_rar5` and `complete_lzma2` finish a compressed plan once the packed bytes it named are held;
-  `complete_deflate` reads a ZIP Deflate plan's packed bytes from a reader and writes the rest of the entry.
+  `complete_deflate` reads a ZIP Deflate plan's packed bytes from a reader and writes the rest of the entry;
+  `resume_zipcrypto` / `complete_zipcrypto` finish a stored ZipCrypto plan from the plaintext before the target.
 
 ## Layers and restart points
 
@@ -19,14 +20,55 @@ from the new copy's [member map](member-map.md), built from header bytes alone:
 | `Stored` (RAR, ZIP, 7z Copy) | `AnyByte` | any byte, from the map | `Start::At { output: offset }` and exact spans |
 | `StoredCbc` (RAR 5.0 / 4.x AES, every member of a 7zAES-over-Copy folder) | `Block16` | any 16-byte block of the decoder's stream; the ciphertext block before it is the IV (the member's IV for block 0) | `Start::At { output }`, the block start at or before `offset` (`offset & !15` when `stream_start` is 0); the spans start with the IV block |
 | `StoredCounter` (WinZip AES) | `AnyByte` | any byte | `Start::At { output: offset }` |
-| `StoredSequential` (ZipCrypto) | `StartOnly` | the start only | `OpenAtError::StartOnly` |
+| `StoredSequential` (ZipCrypto) | `KnownPlaintext` | any byte, given the password, the 12-byte encryption header and the plaintext from the member's start to the byte | `Start::ZipCrypto { donor: 0..offset }`; the spans are the header, then `12 + offset` to the end |
 | `Rar5Compressed` (methods 1-5, AES under them too) | `Rar5Blocks` | block starts, found by `resync_near` over held packed bytes and known plaintext | `Start::Rar5 { stream_target, estimate, first, donor }` |
 | `SevenZipLzma2` (LZMA2, 7zAES under it too) | `Lzma2Chunks` | chunks that reset the LZMA state or store their bytes, found by walking the folder's chunk headers back from its end marker | `Start::Lzma2 { folder, folder_target, dict_prop, donor }` |
 | `ZipDeflate` (ZIP method 8, not encrypted) | `DeflateBlocks` | Deflate block starts (and symbol boundaries inside fixed-code blocks), found by `inflate64::restart::restart` over packed bytes and known plaintext, proven by overlap | `Start::Deflate { plan, donor }` |
 | `Other` (RAR 4.x compressed, other ZIP methods, encrypted ZIP compressed entries, other 7z coders) | `StartOnly` | the start only | `OpenAtError::StartOnly` |
 
 For stored layers `spans` are exactly `MapMember::packed_spans(output..size)`: the packed bytes from the restart to
-the member's end, per volume. Nothing before them is needed.
+the member's end, per volume. Nothing before them is needed. ZipCrypto is the exception: its spans also start with
+the encryption header (below).
+
+## Stored ZipCrypto
+
+Traditional PKWARE encryption (APPNOTE.TXT, "Traditional PKWARE Encryption") is a stream cipher of three 32-bit
+keys. They start from the password; each byte decrypted is the ciphertext byte XORed with a keystream byte drawn from
+the third key, and the keys then take in the *plaintext* byte. A member's packed stream is a 12-byte encryption
+header followed by the encrypted data, so the keys before member output byte `n` depend on the password, the header
+and the plaintext `0..n` alone, never on the ciphertext between the header and `n`. A handover that holds the output
+before the target therefore moves the keys over it and decrypts from packed stream byte `12 + target` on.
+
+- `open_at` gives `Start::ZipCrypto { donor: 0..offset }`, `fetch_from = 12 + offset` and `spans` = the header
+  (packed stream `0..12`) followed by `12 + offset` to the member's end. Only for this layer may `offset` equal the
+  size: the spans are then the header alone, and the CRC32 proves the held plaintext. `skipped_spans` lists packed
+  stream `12..12 + offset`.
+- `resume_zipcrypto(&map, &plan, password, header, known, prefix_crc) -> ZipCryptoResume` checks the header and the
+  known plaintext and returns a decryptor at the target: `decrypt(&mut chunk)` in place, piece by piece, then
+  `finish()`. `complete_zipcrypto(.., reader, &mut sink)` does both over a reader of the packed bytes from
+  `fetch_from` (it reads no further than the member's end) and returns `ZipCryptoRestart { target, decrypted, crc32 }`.
+  Errors are `OpenAtError::ZipCrypto(ZipCryptoError)`.
+- Without a map: `ZipCryptoResume::new(&ZipCryptoEntry { size, crc32, check }, password, header, target, known,
+  prefix_crc)`, with `zipcrypto_check(flags, crc32, mod_time)` for the check byte.
+
+In order:
+
+1. `header` must be 12 bytes (`ZipCryptoError::Header`), the target at most the size (`Target`) and `known` exactly the
+   `target` bytes before it, from the member's start (`Known`; longer or shorter is refused, not trimmed).
+2. The header is decrypted and its last byte compared with the check byte: the high byte of the local header's DOS
+   time when flag bit 3 (data descriptor) is set, as Info-ZIP writes encrypted entries, and of the CRC32 otherwise
+   (`WrongPassword`). Nothing past the header is needed for that. A wrong password passes it once in 256.
+3. The CRC32 of `known` is computed; a `prefix_crc` given must equal it (`PrefixCrc`). It is never taken on trust:
+   the keys are moved over `known`, and a CRC32 of other bytes would let a wrong `known` through whenever the rest is
+   too short to garble it (at the size nothing is decrypted at all).
+4. The keys are moved over `known`, byte by byte (CPU only, no reads, no allocation).
+5. The rest is decrypted. `finish` requires every byte to the size (`Truncated`; more is `TooLong`) and the member's
+   CRC32 over the known prefix and the decrypted rest (`Crc`). A corrupted prefix gives wrong keys, so the rest
+   decrypts to noise and the CRC32 refuses it. On any error after output was written, discard the sink's bytes.
+
+`tests/zip_crypto_restart.rs` checks restarts at 0, 1, 11, 12, 13, the middle, size - 1 and size against a full
+decrypt on an Info-ZIP member (data descriptor, time check byte) and a 7-Zip member (no descriptor, CRC32 check
+byte), with a counting reader proving only the header and the bytes from the target on are read.
 
 A later member of a 7zAES-over-Copy folder (`OutputMapping::CbcSkip`, folder offset `s` > 0) has its folder's
 blocks: `member_restart` gives `StoredCbc` / `Block16` with `stream_start: s`, and `open_at` restarts at the member
@@ -287,6 +329,8 @@ in `RebuildOptions::plans`; `skipped_spans(&map, &plan)` lists them (see [contai
 
 ## Limits
 
+- Compressed ZipCrypto entries restart only at their start: their keys take in the compressed bytes under the
+  cipher, which the held output does not give.
 - RAR 4.x compressed members, ZIP entries compressed with other methods than Deflate (or encrypted) and 7z folders
   with coders other than LZMA2 (and 7zAES under it) restart only at their start.
 - `complete_lzma2` returns the decoded rest of the folder in one buffer (`Lzma2DecodeOptions::max_output`).
