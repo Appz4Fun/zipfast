@@ -174,3 +174,50 @@ pub(crate) fn decode(
         }
     }
 }
+
+/// Restart decoding of a 7z BZip2 coder's packed bytes at the first intact block at or after bit `from_bit`, for a
+/// repair tool holding a packed stream with a hole or damage before that point. See
+/// [`crate::bzip2_blocks::resume`] for how one stream restarts; this adds what a 7z coder needs on top:
+///
+/// - the block-size bound comes from the `BZh?` header at the start of `packed` when it is intact, else level 9;
+/// - a coder's output may span several concatenated streams (7-Zip's decoder reads on into the next): after each end
+///   marker, decoding goes on into a stream whose header starts at the next byte.
+///
+/// Returns one [`crate::bzip2_blocks::Resumed`] per stream reached, bit offsets relative to `packed`. Decoding stops
+/// at the first stream that stops early ([`crate::bzip2_blocks::Resumed::stopped`]), so only the last can be partial;
+/// a later stream whose first block is damaged restarts at its next intact block (its `from_stream_start` is false).
+/// Bytes after an end marker that are not a stream header that decodes end the output, as data after the end.
+/// At most `max_output` bytes are produced in all.
+///
+/// ```
+/// use zipfast::bzip2_blocks::Bzip2BlockError;
+/// assert_eq!(zipfast::codec::bzip2_resume(b"not bzip2", 0, 1 << 20).unwrap_err(), Bzip2BlockError::NotFound);
+/// ```
+pub fn bzip2_resume(
+    packed: &[u8],
+    from_bit: u64,
+    max_output: u64,
+) -> Result<Vec<crate::bzip2_blocks::Resumed>, crate::bzip2_blocks::Bzip2BlockError> {
+    use crate::bzip2_blocks::{ScanOptions, resume_in, stream_level};
+    let level = stream_level(packed).unwrap_or(9);
+    let header = stream_level(packed).is_ok().then_some(0);
+    let options = ScanOptions { level, ..ScanOptions::default() };
+    let first = resume_in(packed, from_bit, &options, max_output, header)?;
+    let mut left = max_output - first.data.len() as u64;
+    let mut streams = vec![first];
+    while let Some(last) = streams.last()
+        && last.stopped.is_none()
+        && let Some(end) = last.end
+    {
+        let byte = end.end_byte();
+        let Some(rest) = usize::try_from(byte).ok().and_then(|b| packed.get(b..)) else { break };
+        let Ok(level) = stream_level(rest) else { break };
+        let options = ScanOptions { level, ..ScanOptions::default() };
+        let start = byte * 8 + crate::bzip2_blocks::FIRST_BLOCK_BIT;
+        // a following stream with a damaged first block restarts at its next intact block, as the first did
+        let Ok(next) = resume_in(packed, start, &options, left, Some(byte)) else { break };
+        left -= next.data.len() as u64;
+        streams.push(next);
+    }
+    Ok(streams)
+}

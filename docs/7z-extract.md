@@ -84,7 +84,7 @@ copying out check for cancellation every chunk.
 | LZMA2 | `21` | the same; a stream of independent blocks (`7z -mmt`) decodes on several threads, see below |
 | Deflate | `040108` | flate2 |
 | Deflate64 | `040109` | zipfast's own streaming inflater (`zipfast::inflate64`), 64 KiB window |
-| BZip2 | `040202` | the bzip2 crate (pure Rust backend), multi-stream |
+| BZip2 | `040202` | the bzip2 crate (pure Rust backend), multi-stream; restart at an intact block through `codec::bzip2_resume` ([bzip2-block-restart.md](bzip2-block-restart.md)) |
 | Zstandard | `04F71101` | as the 7-Zip ZS fork writes it; zstd crate |
 | 7zAES | `06F10701` | AES-256-CBC, key from SHA-256 over `2^NumCyclesPower` rounds of salt, UTF-16LE password and counter |
 | BCJ (x86) | `03030103` | optional 4-byte start offset property |

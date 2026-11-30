@@ -33,6 +33,7 @@ mod test_stamps_tests;
 
 mod batch;
 pub mod blake2sp;
+pub mod bzip2_blocks;
 pub mod codec;
 pub mod crc32;
 pub mod crypto;
