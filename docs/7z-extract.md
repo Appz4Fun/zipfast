@@ -148,7 +148,8 @@ core), an LZMA2 coder whose output is at least 2 MiB decodes such blocks side by
 - Worker threads start only with a second piece: an LZMA-coded stream of one block (one-thread 7-Zip, `-mmt1`,
   liblzma) is decoded on the run's thread alone, with a short lookahead.
 
-Memory is bounded by `SevenZipLimits::lzma2_parallel_bytes`: by default an eighth of the machine's memory, at least
+Memory is bounded by `SevenZipLimits::lzma2_parallel_bytes`: by default an eighth of the machine's memory (or of a
+Linux cgroup's memory limit, v2 `memory.max` or v1 `memory.limit_in_bytes`, when that is lower), at least
 256 MiB and at most 2 GiB (1 GiB where the memory can't be read; at least 4 MiB is used). It is a cap, not an
 allocation: memory is taken only as blocks are decoded ahead of the one being written. Each worker costs its dictionary (the coder's, shrunk to the folder's output) and its one 1 MiB
 output buffer, which it makes only when it has output to make (a short last segment goes out in a buffer of its own

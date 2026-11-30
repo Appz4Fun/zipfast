@@ -714,3 +714,28 @@ fn verify_never_panics_on_mutations() {
         }
     }
 }
+
+/// The header-bytes budget is charged as the member map charges it (the signature header, the next header, an
+/// encoded header's packed stream and its decoded output): at the smallest limit the map accepts, the header
+/// verifies; one byte under it, both refuse it. Plain and encoded.
+#[test]
+fn verify_and_the_member_map_agree_on_the_header_bytes_limit() {
+    for name in ["store_method.7z", "store_method_enc_headers.7z"] {
+        let archive = fixture(name);
+        let (start, next, packed) = parts(&archive);
+        let at = |header_bytes: u64| ProgressiveLimits { header_bytes, ..ProgressiveLimits::default() };
+        let map_accepts = |header_bytes: u64| {
+            let mut options = MapOptions::new("a.7z");
+            options.limits = at(header_bytes);
+            MemberMap::from_memory_with(&[&archive], options).is_ok_and(|map| map.complete)
+        };
+        let min = (0..=archive.len() as u64 * 4).find(|&n| map_accepts(n)).unwrap_or_else(|| panic!("{name}"));
+        // more than the next header alone, which the cap check before the parse already covered
+        let read = 32 + next.len() as u64 + packed.as_ref().map_or(0, |p| p.len() as u64);
+        assert!(min >= read && min > next.len() as u64, "{name}: {min}");
+        let verified = verify_next_header(&start, &next, packed.as_deref(), at(min));
+        assert!(verified.is_ok(), "{name} at {min}: {verified:?}");
+        let refused = verify_next_header(&start, &next, packed.as_deref(), at(min - 1));
+        assert!(refused.is_err(), "{name} at {}: {refused:?}", min - 1);
+    }
+}

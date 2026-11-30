@@ -159,12 +159,16 @@ impl<'a> Extraction<'a> {
         // with keep_broken, as `unrar x -kb` keeps it)
         // a RAR 4.x file header cut short (HeaderCut::Header) is written under what of its name is there, as UnRAR
         // 7.30 decodes it (kept with keep_broken, an empty file mostly, as `unrar x -kb` keeps it); not a folder, a
-        // symbolic link, or one without a name
+        // symbolic link, one without a name, or one whose fields name what can't be unpacked (UnRAR decodes nothing
+        // of it, and no empty file may replace one already there)
         let blocked = member.issue.is_some_and(|issue| {
             let issue = &session.issues[issue];
             !((run.emit_unverified && super::cut_off(issue)) || super::cut_short(issue))
         }) || (header.cut == Some(crate::rar5::HeaderCut::Header)
-            && (header.name.is_empty() || header.is_dir() || header.is_rar4_symlink()));
+            && (header.name.is_empty()
+                || header.is_dir()
+                || header.is_rar4_symlink()
+                || header.rar4_unsupported().is_some()));
         if link.is_none() && (blocked || header.redirection.is_some()) {
             return run.test(session, index, None).map_err(SelectedStop::Native);
         }

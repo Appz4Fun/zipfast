@@ -1285,3 +1285,46 @@ fn a_whole_member_whose_deflate_runs_past_its_packed_size_keeps_what_decodes() {
     assert_eq!(same, 39118, "a.txt: the member's bytes it starts with");
     assert_eq!(fs::read(dest.join("b.txt")).unwrap(), b, "b.txt is whole");
 }
+
+/// A stored streamed member (flag 0x0008, CRC and sizes 0) cut before its data descriptor, with no central
+/// directory, whose bytes happen to match the CRC of 0 (none at all, or `9d 0a d9 6d`): it is still cut, so the read
+/// fails as truncated in 7z mode with `Emit` (as with `Withhold`) and is never reported whole. Bytes that don't match
+/// fail the same way.
+#[test]
+fn a_cut_stored_streamed_member_whose_bytes_match_crc_0_still_fails_as_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, data) in [("empty", &b""[..]), ("crc0", &[0x9d, 0x0a, 0xd9, 0x6d][..]), ("abcd", &b"abcd"[..])] {
+        assert!(label == "abcd" || zipfast::crc32::hash(data) == 0, "{label}");
+        let mut zip = local_header(0x0008, 0, 0, 0, 0, 0, "a.bin", &[]);
+        zip.extend_from_slice(data);
+        let archive = dir.path().join(format!("{label}.zip"));
+        fs::write(&archive, &zip).unwrap();
+        for unverified in [UnverifiedOutput::Emit, UnverifiedOutput::Withhold] {
+            let select = SelectOptions::new().damaged_input(DamagedInput::SevenZip).unverified_output(unverified);
+            let mut out = Vec::new();
+            let read = SelectedEntry::open_cancelable_with_options(
+                &archive,
+                0,
+                None,
+                u64::MAX,
+                Cancellation::default(),
+                select,
+            )
+            .and_then(|entry| {
+                entry.read(None, |chunk| {
+                    out.extend_from_slice(chunk);
+                    Ok(())
+                })
+            });
+            let error = read.expect_err(&format!("{label} {unverified:?}"));
+            let cause = match extract::UnverifiedWritten::of(&error) {
+                Some(written) => {
+                    assert_eq!(written.bytes, out.len() as u64, "{label} {unverified:?}");
+                    &written.cause
+                }
+                None => &error,
+            };
+            assert!(matches!(cause, zipfast::error::Error::Truncated), "{label} {unverified:?}: {error:?}");
+        }
+    }
+}

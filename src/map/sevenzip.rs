@@ -1806,6 +1806,13 @@ pub(crate) fn parse_next_header(
     walker.header_len = next.len() as u64;
     walker.lens = vec![end];
     let counted = |map: MemberMap| ParsedNextHeader { members: map.members.len(), folders: map.folders.len() };
+    // A walk charges every byte it reads to `header_bytes`: the signature header, the next header and an encoded
+    // header's packed stream, as well as each decoded coder output. Charge the same here, so a header that passes
+    // is one the walk accepts under the same limits.
+    let charge = |usage: &Usage, amount: u64| {
+        usage.charge(Resource::HeaderBytes, amount).map_err(|e| ParseNextError::Map(MapError::from_failure(0, e)))
+    };
+    charge(&walker.usage, SIGNATURE_LEN.saturating_add(next.len() as u64))?;
     if let Some(map) = walker.header(next, false)? {
         return Ok(counted(map));
     }
@@ -1824,6 +1831,7 @@ pub(crate) fn parse_next_header(
             return Err(checksum(0, crc, actual).into());
         }
     }
+    charge(&walker.usage, packed.len() as u64)?;
     let folder = &streams.folders[0];
     let key = walker.folder_key(folder, options)?;
     let decoded = decode_folder_unchecked(folder, packed, key.as_ref(), &walker.usage)

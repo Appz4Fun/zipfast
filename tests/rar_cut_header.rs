@@ -317,3 +317,31 @@ fn a_cut_rar29_member_ends_with_the_zeros_a_match_before_the_history_copies() {
         assert_eq!(tree(&out), want, "{cut}");
     }
 }
+
+/// A RAR 4.x file header cut short whose fields name what can't be unpacked (method 0x36, unpack version 99): UnRAR
+/// decodes nothing of it, so even with `keep_broken` nothing is written for it, and a file already at its name is
+/// kept under `Overwrite::Always`. The member is still reported failed.
+#[test]
+fn a_cut_rar4_header_of_an_unsupported_method_or_version_keeps_the_existing_file() {
+    let bytes = fixture("rar4/latest_winrar.rar");
+    // latest_winrar.rar's 1.txt header cut at 58, its name whole: version at 44, method at 45
+    for (label, at, value) in [("method", 45, 0x36u8), ("version", 44, 99)] {
+        let mut cut = bytes[..58].to_vec();
+        cut[at] = value;
+        let case = case(&[("t.rar", &cut)]);
+        let session_header = session(&case, DamagedInput::Salvage).unwrap();
+        let header = first_header(&session_header);
+        assert_eq!((header.cut(), header.name()), (Some(HeaderCut::Header), "1.txt"), "{label}");
+        drop(session_header);
+        let out = case.dir.path().join("kb");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("1.txt"), b"already here").unwrap();
+        let mut session = session(&case, DamagedInput::Salvage).unwrap();
+        let selected = session.select(|_| true).unwrap();
+        let opts = options(&out, Mode::Extract, DamagedInput::Salvage, true);
+        let summary = session.extract_selected(&selected, &opts, RarDecodeLimits::default(), |_| {}).unwrap();
+        assert_eq!(summary.failed, 1, "{label}");
+        assert_eq!(fs::read(out.join("1.txt")).unwrap(), b"already here", "{label}");
+        assert_eq!(tree(&out).len(), 1, "{label}");
+    }
+}

@@ -652,6 +652,12 @@ impl Archive {
                 let e = self.entries[index].clone();
                 Err(self.gap_crossed(&e).unwrap_or(error))
             }
+            // a member the cut reaches that still checks out (a stored streamed member whose bytes, or lack of
+            // them, happen to match its CRC) is not whole: it fails as cut, as one that doesn't check out does
+            Ok(()) => {
+                let e = self.entries[index].clone();
+                self.gap_crossed(&e).map_or(Ok(()), Err)
+            }
             read => read,
         }
     }
