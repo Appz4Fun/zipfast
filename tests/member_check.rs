@@ -14,11 +14,11 @@
 // ENJOYMENT, OR NON-INFRINGEMENT. See the RPL for specific language governing
 // rights and limitations under the RPL.
 
-//! `MemberMap::member_check`: a member's recorded CRC32 from its headers, plain (RAR 5.0, RAR 4.x) or keyed with
-//! the password (RAR 5.0 `-p`, `-hp`), checked against the plain CRC32 of the member's true output.
+//! `MemberMap::member_check`: a member's recorded CRC32 and BLAKE2sp from its headers, plain (RAR 5.0, RAR 4.x) or
+//! keyed with the password (RAR 5.0 `-p`, `-hp`), checked against plain checksums of the member's true output.
 
 mod common;
-use common::{FileSpec, archive};
+use common::{FileSpec, SIG, archive, blake, blake_record, end_block, file_block, main_block, vint};
 use std::path::{Path, PathBuf};
 use zipfast::extract::{self, Mode, Options, Overwrite};
 use zipfast::map::{MemberCheckError, MemberMap};
@@ -91,7 +91,7 @@ fn rar5_plain_crc_counts_the_other_files() {
     let map = MemberMap::from_memory(&[&bytes], "x.rar", None).unwrap();
     let check = map.member_check(2, None).unwrap();
     assert!(!check.keyed());
-    assert_eq!(check.recorded_crc32(), crc32fast::hash(b));
+    assert_eq!(check.recorded_crc32(), Some(crc32fast::hash(b)));
     assert!(check.matches(crc32fast::hash(b)));
     assert!(!check.matches(crc32fast::hash(a)));
     // the directory is not a file
@@ -99,7 +99,7 @@ fn rar5_plain_crc_counts_the_other_files() {
     // a password is not needed, and is ignored by an unkeyed check
     assert!(map.member_check(2, Some("pw")).unwrap().matches(crc32fast::hash(b)));
     let by_size = map.member_check_by_size(b.len() as u64, None).unwrap();
-    assert_eq!(by_size.recorded_crc32(), crc32fast::hash(b));
+    assert_eq!(by_size.recorded_crc32(), Some(crc32fast::hash(b)));
     assert_eq!(map.member_check(1, None).unwrap_err(), MemberCheckError::NoCrc32);
     assert_eq!(map.member_check(9, None).unwrap_err(), MemberCheckError::NoSuchMember);
     assert_eq!(map.member_check_by_size(12345, None).unwrap_err(), MemberCheckError::NoSuchMember);
@@ -115,7 +115,7 @@ fn rar5_encrypted_member_crc_is_keyed_and_the_key_stays_inside() {
     assert!(check.keyed());
     assert_eq!(check.others(), 0);
     // the recorded value is not the plain CRC32: the plain one matches only through the hash key
-    assert_ne!(check.recorded_crc32(), plain);
+    assert_ne!(check.recorded_crc32(), Some(plain));
     assert!(check.matches(plain));
     assert!(!check.matches(plain ^ 1));
     assert!(!format!("{check:?}").contains("hash_key"));
@@ -135,7 +135,7 @@ fn rar5_header_encrypted_member_crc_is_plain() {
     for given in [Some(pw.as_str()), None] {
         let check = map.member_check(0, given).unwrap();
         assert!(!check.keyed());
-        assert_eq!(check.recorded_crc32(), plain);
+        assert_eq!(check.recorded_crc32(), Some(plain));
         assert!(check.matches(plain));
     }
 }
@@ -148,7 +148,7 @@ fn rar4_encrypted_member_crc_stays_plain() {
     // RAR 4.x records the plain CRC32 of the output even with -p: no password is needed for the check
     let check = map.member_check(0, None).unwrap();
     assert!(!check.keyed());
-    assert_eq!(check.recorded_crc32(), plain);
+    assert_eq!(check.recorded_crc32(), Some(plain));
     assert!(check.matches(plain));
     assert!(!check.matches(plain.wrapping_add(1)));
 }
@@ -171,4 +171,126 @@ fn rar4_multi_volume_member_crc_comes_from_its_final_part() {
     let cut = map_files(&paths[..1], None);
     let i = cut.members.iter().position(|m| !m.is_dir && !m.complete).expect("a member split past volume 1");
     assert_eq!(cut.member_check(i, None).unwrap_err(), MemberCheckError::Incomplete);
+}
+
+const KDF_COUNT: u8 = 15;
+const SALT: [u8; 16] = [7; 16];
+
+/// A RAR 5.0 encryption record (type 1) without a password check value; `tweaked` sets the hash-key flag, under which
+/// the member's checksums are recorded keyed with the password.
+fn encryption_record(tweaked: bool) -> Vec<u8> {
+    let mut body = vec![1, 0, if tweaked { 2 } else { 0 }, KDF_COUNT];
+    body.extend(SALT);
+    body.extend([9u8; 16]); // IV
+    let mut record = Vec::new();
+    vint(body.len() as u64, &mut record);
+    record.extend(body);
+    record
+}
+
+fn hash_key(password: &str) -> [u8; 32] {
+    zipfast::crypto::derive_rar5_key_and_hash_key(password, KDF_COUNT, &SALT, None).unwrap().1
+}
+
+#[test]
+fn a_blake2sp_only_member_has_a_check() {
+    let data = b"payload checked by BLAKE2sp alone";
+    let spec = FileSpec { no_crc: true, extra: blake_record(blake(data)), ..FileSpec::new("f", data) };
+    let bytes = archive(&[spec, FileSpec::new("g", b"other")]);
+    let map = MemberMap::from_memory(&[&bytes], "x.rar", None).unwrap();
+    let check = map.member_check(0, None).unwrap();
+    assert!(!check.keyed());
+    assert_eq!(check.recorded_crc32(), None);
+    assert_eq!(check.recorded_blake2sp(), Some(blake(data)));
+    assert_eq!(check.others(), 1);
+    assert!(check.matches_blake2sp(&blake(data)));
+    assert!(!check.matches_blake2sp(&blake(b"something else")));
+    // no CRC32 is recorded: a CRC32 alone confirms nothing
+    assert!(!check.matches(crc32fast::hash(data)));
+    assert!(check.verify(None, Some(&blake(data))));
+    assert!(check.verify(Some(0xdead_beef), Some(&blake(data))), "a CRC32 the member does not record is ignored");
+    assert!(!check.verify(Some(crc32fast::hash(data)), None));
+    assert!(!check.verify(None, Some(&blake(b"something else"))));
+    assert!(format!("{check:?}").contains("blake2sp: true"));
+    assert_eq!(map.member_check_by_size(data.len() as u64, None).unwrap().recorded_blake2sp(), Some(blake(data)));
+}
+
+#[test]
+fn a_member_with_both_checksums_verifies_both() {
+    let data = b"payload checked by CRC32 and BLAKE2sp";
+    let spec = FileSpec { extra: blake_record(blake(data)), ..FileSpec::new("f", data) };
+    let bytes = archive(&[spec]);
+    let map = MemberMap::from_memory(&[&bytes], "x.rar", None).unwrap();
+    let check = map.member_check(0, None).unwrap();
+    let (crc, digest) = (crc32fast::hash(data), blake(data));
+    assert_eq!((check.recorded_crc32(), check.recorded_blake2sp()), (Some(crc), Some(digest)));
+    assert!(check.matches(crc));
+    assert!(check.matches_blake2sp(&digest));
+    assert!(check.verify(Some(crc), Some(&digest)));
+    // every recorded value must be given and match
+    assert!(!check.verify(Some(crc), None));
+    assert!(!check.verify(None, Some(&digest)));
+    assert!(!check.verify(Some(crc ^ 1), Some(&digest)));
+    assert!(!check.verify(Some(crc), Some(&blake(b"other"))));
+}
+
+#[test]
+fn keyed_blake2sp_is_tweaked_with_the_hash_key() {
+    let pw = "blake password";
+    let data = [0x5au8; 32];
+    let keyed = zipfast::crypto::rar5_tweak_blake2sp(&blake(&data), &hash_key(pw));
+    assert_ne!(keyed, blake(&data));
+    let mut extra = encryption_record(true);
+    extra.extend(blake_record(keyed));
+    let bytes = archive(&[FileSpec { no_crc: true, extra, ..FileSpec::new("f", &data) }]);
+    let map = MemberMap::from_memory(&[&bytes], "x.rar", None).unwrap();
+    let check = map.member_check(0, Some(pw)).unwrap();
+    assert!(check.keyed());
+    assert_eq!(check.recorded_blake2sp(), Some(keyed));
+    assert_eq!(check.recorded_crc32(), None);
+    // the caller gives the plain digest; the check tweaks it
+    assert!(check.matches_blake2sp(&blake(&data)));
+    assert!(check.verify(None, Some(&blake(&data))));
+    assert!(!check.matches_blake2sp(&keyed));
+    assert!(!format!("{check:?}").contains("hash_key"));
+    assert_eq!(map.member_check(0, None).unwrap_err(), MemberCheckError::PasswordRequired);
+    // no password check value is recorded: a wrong password builds a check that never matches
+    let wrong = map.member_check(0, Some("wrong")).unwrap();
+    assert!(!wrong.matches_blake2sp(&blake(&data)));
+}
+
+#[test]
+fn keyed_crc32_and_blake2sp_are_both_tweaked() {
+    let pw = "both";
+    let data = [0x33u8; 48];
+    let key = hash_key(pw);
+    let crc = zipfast::crypto::rar5_tweak_crc32(crc32fast::hash(&data), &key);
+    let digest = zipfast::crypto::rar5_tweak_blake2sp(&blake(&data), &key);
+    let mut extra = encryption_record(true);
+    extra.extend(blake_record(digest));
+    let spec = FileSpec { extra, ..FileSpec::new("f", &data) };
+    // the file header records the keyed CRC32, as rar writes it under the hash-key flag
+    let mut bytes = SIG.to_vec();
+    bytes.extend(main_block(false, None));
+    bytes.extend(file_block(&spec, &data, crc, false, false));
+    bytes.extend(end_block(false));
+    let map = MemberMap::from_memory(&[&bytes], "x.rar", None).unwrap();
+    let check = map.member_check(0, Some(pw)).unwrap();
+    assert!(check.keyed());
+    assert!(check.verify(Some(crc32fast::hash(&data)), Some(&blake(&data))));
+    assert!(!check.verify(Some(crc32fast::hash(&data)), None));
+    assert!(!check.verify(Some(crc32fast::hash(&data) ^ 1), Some(&blake(&data))));
+}
+
+#[test]
+fn an_unkeyed_encrypted_member_records_plain_blake2sp() {
+    // an encryption record without the hash-key flag: the digest is plain and no password is needed
+    let data = [0x11u8; 16];
+    let mut extra = encryption_record(false);
+    extra.extend(blake_record(blake(&data)));
+    let bytes = archive(&[FileSpec { no_crc: true, extra, ..FileSpec::new("f", &data) }]);
+    let map = MemberMap::from_memory(&[&bytes], "x.rar", None).unwrap();
+    let check = map.member_check(0, None).unwrap();
+    assert!(!check.keyed());
+    assert!(check.matches_blake2sp(&blake(&data)));
 }
