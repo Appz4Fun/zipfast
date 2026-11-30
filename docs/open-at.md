@@ -30,6 +30,13 @@ For stored layers `spans` are exactly `MapMember::packed_spans(output..size)`: t
 the member's end, per volume. Nothing before them is needed. ZipCrypto is the exception: its spans also start with
 the encryption header (below).
 
+A later member of a 7zAES-over-Copy folder (`OutputMapping::CbcSkip`, folder offset `s` > 0) has its folder's
+blocks: `member_restart` gives `StoredCbc` / `Block16` with `stream_start: s`, and `open_at` restarts at the member
+output offset where the folder block holding byte `s + offset` starts, `((s + offset) & !15) - s`, or at 0 when that
+block begins before the member. Decrypt the spans from their first block (its IV is the 16 bytes before it, or the
+folder IV for folder block 0) and drop the plaintext before stream offset `output + skip`. The folder's first member
+is `CbcBlocks` with `stream_start: 0`, as before.
+
 ## Stored ZipCrypto
 
 Traditional PKWARE encryption (APPNOTE.TXT, "Traditional PKWARE Encryption") is a stream cipher of three 32-bit
@@ -69,13 +76,6 @@ In order:
 `tests/zip_crypto_restart.rs` checks restarts at 0, 1, 11, 12, 13, the middle, size - 1 and size against a full
 decrypt on an Info-ZIP member (data descriptor, time check byte) and a 7-Zip member (no descriptor, CRC32 check
 byte), with a counting reader proving only the header and the bytes from the target on are read.
-
-A later member of a 7zAES-over-Copy folder (`OutputMapping::CbcSkip`, folder offset `s` > 0) has its folder's
-blocks: `member_restart` gives `StoredCbc` / `Block16` with `stream_start: s`, and `open_at` restarts at the member
-output offset where the folder block holding byte `s + offset` starts, `((s + offset) & !15) - s`, or at 0 when that
-block begins before the member. Decrypt the spans from their first block (its IV is the 16 bytes before it, or the
-folder IV for folder block 0) and drop the plaintext before stream offset `output + skip`. The folder's first member
-is `CbcBlocks` with `stream_start: 0`, as before.
 
 ## Compressed members
 

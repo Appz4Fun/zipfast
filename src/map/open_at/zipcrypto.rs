@@ -23,9 +23,9 @@
 //! move the keys over it and start decrypting at packed stream byte `12 + n`, reading no packed byte between the
 //! header and the target.
 
-use super::{OpenAt, OpenAtError, Start};
+use super::{Layer, OpenAt, OpenAtError, Start};
 use crate::crypto::ZipCrypto;
-use crate::map::{CipherParams, MapMember, MemberMap, PackedSpan};
+use crate::map::{CipherParams, MapMember, MemberMap, OutputMapping, PackedSpan};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 
@@ -264,6 +264,9 @@ fn entry_of(m: &MapMember) -> Result<ZipCryptoEntry, OpenAtError> {
     let Some(CipherParams::ZipCrypto { check }) = m.cipher else {
         return Err(OpenAtError::Incomplete("ZipCrypto cipher parameters"));
     };
+    if !matches!(m.mapping, OutputMapping::Sequential { skip: ZIPCRYPTO_HEADER }) {
+        return Err(OpenAtError::StartOnly(Layer::Other));
+    }
     let size = m.unpacked_size.ok_or(OpenAtError::SizeUnknown)?;
     let crc32 = m.checks.and_then(|c| c.crc32).ok_or(OpenAtError::Incomplete("the member's CRC32"))?;
     Ok(ZipCryptoEntry { size, crc32, check })
