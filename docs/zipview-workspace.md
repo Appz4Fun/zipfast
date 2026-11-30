@@ -15,7 +15,7 @@ The zipview import came from the local preservation branch
 `/Users/allen/.codex/worktrees/fea1/zipview-rpl-source`. Its Git origin was the
 local standalone checkout at `/Users/allen/git.xbmc4lyfe/zipview`, whose
 `origin/main` was the recorded parent.
-[Standalone upstream](https://github.com/xbmc4lyfe/zipview/tree/2c3d73a06b29987cea1510e903e437a482076745)
+[Standalone upstream](https://github.com/Appz4Fun/zipview/tree/2c3d73a06b29987cea1510e903e437a482076745) (code frozen at this commit; the repo was archived on 2026-11-29 with a README pointing here, and zipview is developed only in this workspace)
 
 At import commit `c0830e592e4cd008baba6a046621694ee2d3d7d8`, the
 committed tree was copied with `git archive`. That commit preserves the
