@@ -173,6 +173,14 @@ fn search_cap(options: &RestartOptions) -> u64 {
     (options.work / 8).clamp(4096, MAX_SEARCH)
 }
 
+/// The plan to retry with after `NotFound`: the widened region, cut to what one search holds, so a caller following
+/// retries never fetches bytes no search scans. `None` when the region searched (from `search_from`) cannot grow.
+fn capped_retry(plan: &DeflatePlan, search_from: u64, cap: u64) -> Option<DeflatePlan> {
+    let wider = plan.widened()?;
+    let fetch_from = wider.fetch_from.max(plan.estimate.saturating_sub(cap));
+    (fetch_from < search_from).then_some(DeflatePlan { fetch_from, ..wider })
+}
+
 fn min_overlap(options: &RestartOptions) -> u64 {
     options.min_overlap.max(WINDOW + 1)
 }
@@ -241,9 +249,9 @@ pub enum RestartError {
     /// [`RestartOptions::prefix_crc`]) and [`RestartOptions::allow_unproven`] is off. Nothing was read.
     Unproven,
     /// No candidate in the searched packed bytes was proven. `exhausted`: the work budget ran out first. `retry` is
-    /// the plan widened ([`DeflatePlan::widened`]), `None` when the search already started at the entry's start or
-    /// the region was cut to what one search holds ([`MAX_SEARCH`], or a work budget's worth). `searched` is the
-    /// region actually searched.
+    /// the plan widened ([`DeflatePlan::widened`]) and cut to what one search holds ([`MAX_SEARCH`], or a work
+    /// budget's worth), so following it never fetches bytes no search scans; `None` when the region searched cannot
+    /// grow (it starts at the entry's start, or is that large already). `searched` is the region actually searched.
     NotFound { searched: Range<u64>, candidates: u64, ambiguous: u64, exhausted: bool, retry: Option<DeflatePlan> },
     /// Decoding after the accepted restart failed at output offset `output`.
     Decode { output: u64, error: super::Error },
@@ -357,7 +365,7 @@ pub fn restart<R: Read, W: Write>(
                 candidates: s.stats.candidates,
                 ambiguous: s.stats.ambiguous,
                 exhausted: s.work > options.work,
-                retry: if search_from == plan.fetch_from { plan.widened() } else { None },
+                retry: capped_retry(plan, search_from, search_cap(options)),
             });
         }
         Err(Halt::Io(e)) => return Err(e.into()),
@@ -367,6 +375,7 @@ pub fn restart<R: Read, W: Write>(
     let Found { bit, output, block, entry_start, mut inf, mut at } = found;
     let mut pos = target;
     let mut crc = crate::crc32::Hasher::new();
+    let mut stalled = false;
     loop {
         let step =
             inf.step(&s.held.buf[at..], &mut s.out).map_err(|error| RestartError::Decode { output: pos, error })?;
@@ -383,12 +392,22 @@ pub fn restart<R: Read, W: Write>(
                 return Err(RestartError::Size { expected: entry.size, got: pos });
             }
             if !step.done {
-                end_of_stream(&mut inf, &mut s.held, &mut at, pos)?;
+                let borrowed = block == BlockKind::Fixed && !entry_start;
+                end_of_stream(&mut inf, &mut s.held, &mut at, pos, borrowed)?;
             }
             break;
         }
+        if inf.blocks() >= 1 {
+            // only a probe's first block is stopped at (see `prove`)
+            inf.set_block_stops(false);
+        }
         if step.produced == 0 && step.consumed == 0 && !s.held.stream(&mut at)? {
-            return Err(RestartError::Truncated { output: pos });
+            if stalled {
+                return Err(RestartError::Truncated { output: pos });
+            }
+            stalled = true;
+        } else {
+            stalled = false;
         }
     }
     let written = pos - target;
@@ -426,29 +445,43 @@ pub fn restart<R: Read, W: Write>(
 }
 
 /// At the entry's size the stream must end: nothing more decodes, and the block holding the size is the final one.
-/// The restart's own first block is the exception while it lasts: its "final" bit is not trusted (a fixed block
-/// restarted at a symbol boundary borrows it from the bits before), so it may end the stream at the size by just
-/// ending there.
+/// The one exception is a fixed-block probe's first block (`borrowed`): its "final" bit was borrowed from the bits
+/// before, so it may end the stream at the size by just ending there, but only with no packed byte left after it
+/// (beyond the partial byte its last bits are in). Anything after it must decode to a real end with no output.
 fn end_of_stream<R: Read>(
     inf: &mut Inflater,
     held: &mut Held<R>,
     at: &mut usize,
     pos: u64,
+    borrowed: bool,
 ) -> Result<(), RestartError> {
-    let first_open = inf.blocks() == 0;
     inf.set_block_stops(true);
     let mut one = [0u8; 1];
+    let mut stalled = false;
     loop {
+        if borrowed && inf.blocks() == 1 {
+            // The first block just ended at the size. With no whole byte left unread (in the bit buffer, the held
+            // bytes or the reader) that is the stream's end; otherwise the stream goes on and must end for real.
+            if inf.boundary().is_some_and(|extra| extra < 8) && *at == held.buf.len() && !held.stream(at)? {
+                return Ok(());
+            }
+        }
         let step = inf.step(&held.buf[*at..], &mut one).map_err(|error| RestartError::Decode { output: pos, error })?;
         *at += step.consumed;
         if step.produced != 0 {
             return Err(RestartError::Size { expected: pos, got: pos + 1 });
         }
-        if step.done || first_open && inf.blocks() >= 1 {
+        if step.done {
             return Ok(());
         }
         if step.consumed == 0 && !held.stream(at)? {
-            return Err(RestartError::Truncated { output: pos });
+            // no input left: one more step may still finish from the bits held, a second one cannot
+            if stalled {
+                return Err(RestartError::Truncated { output: pos });
+            }
+            stalled = true;
+        } else {
+            stalled = false;
         }
     }
 }
@@ -758,8 +791,9 @@ fn windowless_blocks(
         *cost += 32;
         let before = cells.len();
         let head = r.take(3)?;
-        // the first header's "final" bit is not trusted (see `Inflater::ignore_final`)
-        let last = head & 1 != 0 && !first;
+        // A fixed first header is a probe's, borrowed from the symbol before: its "final" bit is not trusted (see
+        // `Inflater::ignore_final`). A stored or dynamic header's is real.
+        let last = head & 1 != 0 && !(first && head >> 1 == 1);
         let marking = first;
         first = false;
         match head >> 1 {
@@ -949,7 +983,7 @@ impl<R: Read> Search<'_, R> {
             };
             if avail >= 3 {
                 self.stats.trials += 1;
-                if let Some((inf, at)) = self.prove(0, 0)? {
+                if let Some((inf, at)) = self.prove(0, 0, false)? {
                     return Ok(Some(Found { bit: 0, output: 0, block, entry_start: true, inf, at }));
                 }
             }
@@ -1042,7 +1076,7 @@ impl<R: Read> Search<'_, R> {
         let mut winner = None;
         for o in offsets {
             self.stats.trials += 1;
-            if let Some(proven) = self.prove(bit, o)? {
+            if let Some(proven) = self.prove(bit, o, block == BlockKind::Fixed)? {
                 if winner.is_some() {
                     self.stats.ambiguous += 1;
                     self.cells.clear();
@@ -1204,7 +1238,8 @@ impl<R: Read> Search<'_, R> {
     /// checks every byte against the known plaintext up to the target. The decoder, stopped at the target, and where
     /// its input goes on, when it holds. Each step is charged for the bytes it read and wrote; more than
     /// [`MAX_EMPTY_BLOCKS`] blocks in a row without output fail it.
-    fn prove(&mut self, bit: u64, o: u64) -> Result<Option<(Box<Inflater>, usize)>, Halt> {
+    /// `borrowed`: the first header is a fixed-block probe's, its "final" bit borrowed from the symbol before.
+    fn prove(&mut self, bit: u64, o: u64, borrowed: bool) -> Result<Option<(Box<Inflater>, usize)>, Halt> {
         let base = self.known_base;
         let history: &[u8] = if o == 0 || o < base {
             &[]
@@ -1213,7 +1248,12 @@ impl<R: Read> Search<'_, R> {
             &self.known[(from - base) as usize..(o - base) as usize]
         };
         let mut inf = Inflater::seeded(Variant::Deflate, history);
-        inf.ignore_final();
+        if borrowed {
+            // its first block may end the stream at the entry's size by just ending: stop at its end, before the
+            // padding after it reads as another header (see `end_of_stream`)
+            inf.ignore_final();
+            inf.set_block_stops(true);
+        }
         let Ok(byte) = usize::try_from(bit / 8) else { return Ok(None) };
         let used = (bit % 8) as u32;
         let Some(&first) = self.held.buf.get(byte) else { return Ok(None) };
@@ -1224,6 +1264,7 @@ impl<R: Read> Search<'_, R> {
         }
         let mut pos = o;
         let mut blocks_at_output = 0;
+        let mut stalled = false;
         while pos < self.target {
             let room = (self.target - pos).min(self.out.len() as u64) as usize;
             let step = match inf.step(&self.held.buf[at..], &mut self.out[..room]) {
@@ -1251,7 +1292,13 @@ impl<R: Read> Search<'_, R> {
                 return Ok(None);
             }
             if step.produced == 0 && step.consumed == 0 && !self.held.more()? {
-                return Ok(None);
+                // a step stopped at a block's end may make no progress once; a second one is out of input
+                if stalled {
+                    return Ok(None);
+                }
+                stalled = true;
+            } else {
+                stalled = false;
             }
         }
         Ok(Some((inf, at)))
@@ -1311,6 +1358,64 @@ mod tests {
         // over-long input never panics and stops at `max`
         windowless(&data, 0, &mut t, &mut cells, 2, &mut marks, &mut 0).unwrap();
         assert_eq!(cells.len(), 2);
+    }
+
+    /// At the size the stream must end. A fixed-block probe's first block may end it by just ending, with nothing
+    /// after it; a stored or dynamic block's real "final" bit is trusted; whatever follows must decode to a real end.
+    #[test]
+    fn the_stream_ends_at_the_size() {
+        // a non-final fixed block "ab", then `tail`
+        let stream = |tail: &dyn Fn(&mut BitWriter)| {
+            let mut w = BitWriter::default();
+            w.put(0, 1);
+            w.put(1, 2);
+            fixed(&mut w, u32::from(b'a'));
+            fixed(&mut w, u32::from(b'b'));
+            fixed(&mut w, 256);
+            tail(&mut w);
+            w.finish()
+        };
+        let run = |data: &[u8], borrowed: bool| {
+            let mut inf = Inflater::new(Variant::Deflate);
+            inf.set_block_stops(borrowed);
+            let mut out = [0u8; 2];
+            let step = inf.step(data, &mut out).unwrap();
+            assert_eq!((step.produced, &out), (2, b"ab"));
+            let mut held = Held {
+                buf: data.to_vec(),
+                reader: io::empty().take(0),
+                eof: false,
+                cap: usize::MAX,
+                read: 0,
+                scratch: vec![0; 64].into_boxed_slice(),
+            };
+            let mut at = step.consumed;
+            if step.done { Ok(()) } else { end_of_stream(&mut inf, &mut held, &mut at, 2, borrowed) }
+        };
+        let nothing = stream(&|_| {});
+        let r = run(&nothing, true);
+        assert!(r.is_ok(), "{r:?}");
+        assert!(matches!(run(&nothing, false), Err(RestartError::Truncated { output: 2 })));
+        // an empty final block after it (a sync flush, then the end): a real end either way
+        let empty_final = stream(&|w| {
+            w.put(1, 1);
+            w.put(1, 2);
+            fixed(w, 256);
+        });
+        assert!(run(&empty_final, true).is_ok());
+        assert!(run(&empty_final, false).is_ok());
+        // more output after it: the stream goes on past the size
+        let more = stream(&|w| {
+            w.put(1, 1);
+            w.put(1, 2);
+            fixed(w, u32::from(b'c'));
+            fixed(w, 256);
+        });
+        assert!(matches!(run(&more, true), Err(RestartError::Size { expected: 2, got: 3 })));
+        // whole bytes after it that do not end the stream: not an end, even for a probe's first block
+        let trailing = stream(&|w| w.put(0, 16));
+        assert!(run(&trailing, true).is_err());
+        assert!(run(&trailing, false).is_err());
     }
 
     #[derive(Default)]

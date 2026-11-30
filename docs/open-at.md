@@ -209,7 +209,8 @@ latest first:
 - **Windowless decode.** The candidate is decoded without a window for 8 KiB of output, across the blocks that
   follow. Each byte is either known (a literal, or a copy of one) or a reference `k` bytes before the candidate's
   start. Any error rejects it, and so does a decode that ends the stream before 8 KiB: it would end before the target.
-  The first header's "final" bit is not trusted (it may be borrowed, above): the entry's size ends the output.
+  A fixed-block probe's first header's "final" bit is not trusted (it is borrowed, above): the entry's size ends
+  the output. A stored or dynamic header's is the real one and is trusted.
 - **Alignment.** Every offset `o` in the known plaintext where all 8 KiB agree (known bytes equal the plaintext at
   `o + i`; references equal the plaintext at `o - k`) is found by scanning for its rarest early byte, from the latest
   offset that leaves the overlap before the target back to the first whose 32 KiB window is in the plaintext (or 0),
@@ -227,20 +228,21 @@ latest first:
   candidate may belong to an earlier copy of the same text, so it is ambiguous and skipped.
 - **The rest.** The proven decoder goes on from the target to the entry's end into the sink. The output must come
   out at exactly the entry's size: a stream that ends early, or produces a byte past the size, is `RestartError::Size`.
-  At the size the decoder keeps stepping and the stream must end there with no more output; it may stop short of its
-  end-of-stream only while still inside the restart's own first block, whose final bit may have been borrowed. The
-  CRC32 of the known prefix (`RestartOptions::prefix_crc` covers output
+  At the size the decoder keeps stepping and the stream must end there with no more output. The one exception is a
+  fixed-block probe's first block (its "final" bit borrowed) ending exactly at the size: that ends the stream only
+  when no whole packed byte is left after it; anything left must decode to a real end. The CRC32 of the known prefix (`RestartOptions::prefix_crc` covers output
   before `known_base` when the plaintext does not start at 0) and the decoded rest must equal the entry's; otherwise
   `RestartError::Size` / `Crc`, no restart is accepted, and the sink's bytes must be discarded.
 
 No proven candidate gives `RestartError::NotFound { retry, exhausted, .. }`: `retry` is the plan with a region four
-times as large (`None` once it starts at 0). Nothing is written before a restart is proven.
+times as large, cut to what one search holds (below), so following retries never fetches a byte no search scans.
+It is `None` once the region starts at 0 or has reached that cap. Nothing is written before a restart is proven.
 
 **Bounds.** Work (bits scanned, packed bytes consumed, block headers and dynamic table builds, plaintext compared up
 to the first mismatch, bytes decoded) is counted against `RestartOptions::work` (2^31). Empty blocks are charged too,
 and more than 8 in a row without output reject the candidate (in the windowless decode and in the overlap proof). The
 search region actually held is capped at `work / 8` bytes (at least 4 KiB, at most `MAX_SEARCH`, 256 MiB) below the
-estimate; a capped region is what `NotFound::searched` reports, and it gives no `retry`. Packed bytes held while
+estimate; the region searched is what `NotFound::searched` reports. Packed bytes held while
 searching are bounded by the region plus `ahead` (16 MiB); each candidate decodes at most 8 KiB without a window and
 each overlap proof at most `max_redecode`; output is bounded by the entry's size.
 

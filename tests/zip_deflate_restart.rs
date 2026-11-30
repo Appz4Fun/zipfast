@@ -910,15 +910,11 @@ fn known_plaintext_from_above_zero_needs_the_prefix_crc() {
     let p = plan(&e, 200_000, &opts);
     assert_eq!(p.fetch_from, 0);
     let mut out = Vec::new();
-    let r = restart(&e, &p, &packed[..], 110_000, &small[110_000..200_000], &mut out, &opts);
-    match r {
-        Ok(r) => {
-            assert_eq!(r.crc, CrcProof::Proven);
-            assert!(out == small[200_000..]);
-        }
-        Err(RestartError::NotFound { .. }) => {}
-        Err(e) => panic!("{e:?}"),
-    }
+    // (no offset has both its window in the plaintext and the overlap before the target: only the fallback is left)
+    let r = restart(&e, &p, &packed[..], 110_000, &small[110_000..200_000], &mut out, &opts).unwrap();
+    assert!(r.entry_start);
+    assert_eq!((r.output, r.crc), (0, CrcProof::Proven));
+    assert!(out == small[200_000..]);
 }
 
 /// A search region of nothing but empty fixed blocks (each only an end-of-block code) is charged for the packed
@@ -990,8 +986,42 @@ fn plans_are_checked_and_regions_capped() {
     p.fetch_from = 0; // as a caller might build it
     let mut reader = Counting { inner: &packed[..], count: 0 };
     let r = restart(&e, &p, &mut reader, 0, &plain[..target as usize], &mut Vec::new(), &o);
-    if let Err(RestartError::NotFound { searched, retry, .. }) = r {
-        assert!(searched.end - searched.start <= 8192, "{searched:?}");
-        assert!(retry.is_none());
-    }
+    let Err(RestartError::NotFound { searched, retry, .. }) = r else { panic!("{r:?}") };
+    assert!(searched.end - searched.start <= 8192, "{searched:?}");
+    assert!(retry.is_none());
+}
+
+/// A caller following `retry` until `None` never fetches packed bytes no search scans: each retry starts where its
+/// search does, and the chain stops once the region reaches what one search holds (`work / 8`).
+#[test]
+fn retries_never_fetch_bytes_no_search_scans() {
+    let plain = mixed(0x5EED_000D, 4_000_000);
+    let packed = deflate(&plain, 6);
+    let e = entry(&packed, &plain);
+    let target = 3_500_000u64;
+    // plaintext that fits nowhere: every search ends NotFound
+    let known = mixed(0x5EED_000E, target as usize);
+    let o = RestartOptions { search: 4096, work: 1 << 20, ..Default::default() };
+    let cap = (1u64 << 20) / 8;
+    let mut p = plan(&e, target, &o);
+    let mut attempts = 0;
+    let last = loop {
+        attempts += 1;
+        assert!(attempts < 20);
+        let mut reader = Counting { inner: &packed[p.fetch_from as usize..], count: 0 };
+        let r = restart(&e, &p, &mut reader, 0, &known, &mut Vec::new(), &o);
+        let Err(RestartError::NotFound { searched, retry, .. }) = r else { panic!("{r:?}") };
+        assert_eq!(searched.start, p.fetch_from, "attempt {attempts}: bytes fetched before the search");
+        assert!(searched.end - searched.start <= cap, "{searched:?}");
+        assert!(reader.count <= e.packed_size - searched.start);
+        match retry {
+            Some(wider) => {
+                assert!(wider.fetch_from < p.fetch_from);
+                p = wider;
+            }
+            None => break searched,
+        }
+    };
+    assert!(attempts >= 3, "{attempts}");
+    assert_eq!(last.end - last.start, cap, "{last:?}");
 }
