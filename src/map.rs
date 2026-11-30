@@ -433,7 +433,9 @@ pub enum OutputMapping {
     /// AES-CBC as [`Self::CbcBlocks`], after a `skip`-byte prefix that maps to no output: output byte `o` is stream
     /// byte `o + skip`. Stream byte 0 starts a 16-byte block, so decrypting stream block `k` needs stream block
     /// `k - 1`, or the member IV for stream block 0; the stream is padded to whole blocks past `skip + size`, and
-    /// the padding maps to no output.
+    /// the padding maps to no output. When `skip` is 16 or more, stream block 0 is only the IV of block 1: decrypting
+    /// it with the member IV gives garbage, which lies in the prefix and is dropped, so a reader may still decrypt
+    /// the whole stream from its start with the member IV.
     ///
     /// 7z: a member at folder offset `s > 0` of a 7zAES-over-Copy folder (the folder's first member is
     /// [`Self::CbcBlocks`]). Its output byte `o` is folder plaintext byte `s + o`, in AES block `(s + o) / 16`. Its

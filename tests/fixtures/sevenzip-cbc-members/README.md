@@ -28,3 +28,37 @@ directory holding the six files. Password: `zipfast-cbc`.
 `-mhc=off` keeps the header plain, so the test can change the folder's packed size in it. The split set is
 `members-split.7z.001` to `.003`, 2,500 bytes a volume. `7z l -slt` lists every file with `Method = Copy 7zAES:19` and
 `Block = 0` (`Blocks = 1`, `Solid = +`), and `7z t` passes on both.
+
+## `small.7z`: members at small folder offsets
+
+Seven files in one 7zAES-over-Copy folder (2^19 key rounds), password `pw`, made by 7-Zip 26.06 the same way:
+
+| file | size | folder offset |
+| --- | --- | --- |
+| `a.bin` | 5 | 0 |
+| `b.bin` | 11 | 5 |
+| `c.bin` | 16 | 16 |
+| `d.bin` | 7 | 32 |
+| `e.bin` | 9 | 39 |
+| `f.bin` | 33 | 48 |
+| `g.bin` | 14 | 81 |
+
+File number `i` (0 for `a.bin`) holds the bytes of the formula above. The folder's output is 95 bytes and its packed
+stream 96, so the last member ends in the padded block; members start inside folder blocks 0 and 1 (`skip` < 32),
+and two (`c.bin`, `d.bin`) start exactly on a block. This file was made during review and its exact command was not
+kept; `7z l -slt -ppw small.7z` shows `Method = Copy 7zAES:19`, `Solid = +`, `Blocks = 1`, `Headers Size = 306`
+(a compressed header) and the files dated 2026-11-30, which matches:
+
+    7z a -t7z -m0=Copy -ms=1g -mhe=off -ppw small.7z a.bin b.bin c.bin d.bin e.bin f.bin g.bin
+
+## `media.7z`: a later member named as media
+
+Two files in one 7zAES-over-Copy folder, password `zipfast-cbc`: `a.txt` (21 bytes, `zipfast cbc members\n!`) at
+folder offset 0, then `film.mkv` (600 bytes) at 21. `film.mkv` starts with a Matroska EBML header (DocType
+`matroska`, 40 bytes, hex `1a45dfa3a3 4286810142f7810142f2810442f381084282886d6174726f736b614287810442858102`)
+followed by a Segment ID `18538067`, then byte `(j * 13 + 5) % 251` at offset `j` of the rest. Both are dated
+2026-01-01 00:00. Made as above with:
+
+    7z a -t7z -m0=Copy -ms=1g -mhe=off -mhc=off -pzipfast-cbc media.7z a.txt film.mkv
+
+`7z l -slt` shows both in `Block = 0` with `Method = Copy 7zAES:19`; `7z t` passes.

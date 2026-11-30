@@ -81,7 +81,7 @@ Typed refusals (`ExtractFromError::Unsupported(UnsupportedRead::..)`):
 - `LegacyRar4Cipher`: RAR 4.x encryption other than AES-128 (an older unpack version, or version 29 without a
   salt).
 - `UnmappedCipher`: other encryption the map does not map (ZIP strong encryption, AES without a valid extra
-  field, a 7zAES member that does not start its folder).
+  field, a later member of a damaged 7zAES-over-Copy folder whose packed stream ends inside that member's blocks).
 - `UnknownSize`: no recorded unpacked size.
 
 Other refusals made at construction: `NoSuchMember`, `OffsetPastEnd`, `PasswordRequired`, and `IncompleteMember {
