@@ -174,3 +174,38 @@ pub(crate) fn decode(
         }
     }
 }
+
+/// Restart decoding of a 7z BZip2 coder's packed bytes at the first intact block at or after bit `from_bit`, for a
+/// repair tool holding a packed stream with a hole or damage before that point: [`Bzip2Scanner::resume_streams`] on
+/// a scanner over the packed bytes. Blocks are decoded with the level-9 bound whatever a `BZh?` header says (a
+/// damaged level digit must not lose the blocks); a coder's output may span several concatenated streams, and
+/// decoding reads on into each.
+///
+/// Keep one scanner for the whole coder stream and call this again from the last entry's `rescan_bit` after a stop:
+/// its budget lasts across calls, so crafted data can't make a repair loop cost a fresh budget per call.
+///
+/// ```
+/// use zipfast::bzip2_blocks::{Bzip2BlockError, Bzip2Scanner, ScanOptions};
+/// let mut scanner = Bzip2Scanner::new(b"not bzip2", ScanOptions::default());
+/// assert_eq!(zipfast::codec::bzip2_resume(&mut scanner, 0).unwrap_err(), Bzip2BlockError::NotFound);
+/// ```
+///
+/// [`Bzip2Scanner::resume_streams`]: crate::bzip2_blocks::Bzip2Scanner::resume_streams
+pub fn bzip2_resume(
+    scanner: &mut crate::bzip2_blocks::Bzip2Scanner<'_>,
+    from_bit: u64,
+) -> Result<Vec<crate::bzip2_blocks::Resumed>, crate::bzip2_blocks::Bzip2BlockError> {
+    scanner.resume_streams(from_bit)
+}
+
+/// One call of [`bzip2_resume`] with a scanner of its own (default bounds, `max_output` bytes of output). Not for a
+/// repair loop: each call would start a fresh budget. Use a [`crate::bzip2_blocks::Bzip2Scanner`] and
+/// [`bzip2_resume`] for that.
+pub fn bzip2_resume_once(
+    packed: &[u8],
+    from_bit: u64,
+    max_output: u64,
+) -> Result<Vec<crate::bzip2_blocks::Resumed>, crate::bzip2_blocks::Bzip2BlockError> {
+    let options = crate::bzip2_blocks::ScanOptions { max_output, ..Default::default() };
+    crate::bzip2_blocks::Bzip2Scanner::new(packed, options).resume_streams(from_bit)
+}
