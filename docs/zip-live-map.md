@@ -9,7 +9,7 @@ Written from the PKWARE APPNOTE alone: the local header, data descriptor, ZIP64 
 records and spanning signature.
 
 ```rust,ignore
-use zipfast::map::{ArticleBuffer, FeedDecoder, FeedOptions, SuppliedEnd, ZipLiveMap, ZipLiveOptions, ZipLiveWait};
+use zipfast::map::{ArticleBuffer, FeedDecoder, FeedOptions, ZipLiveError, ZipLiveMap, ZipLiveOptions, ZipLiveWait};
 
 let mut articles = ArticleBuffer::new(256 << 20);              // or VolumeFiles: the FeedDecoder's own sources
 let mut live = ZipLiveMap::new(ZipLiveOptions::new().volume_hints(nzb_sizes));
@@ -17,7 +17,11 @@ let mut last = None;
 loop {
     let (volume, offset, bytes, file_size) = next_article();
     articles.insert(volume, offset, &bytes)?;                  // or articles.mark_lost(volume, range)
-    live.set_volume_len(volume, file_size)?;                   // the yEnc header's size= (idempotent)
+    match live.set_volume_len(volume, file_size) {             // the yEnc header's size= (idempotent)
+        Ok(()) => {}
+        Err(ZipLiveError::Refused(why)) => log_bad_size(volume, why), // not fatal: nothing changed
+        Err(e) => return Err(e.into()),                        // Limit: the lengths add up past source_bytes
+    }
     let status = live.advance(&mut articles)?;                 // never waits
     if let ZipLiveWait::Size { member, .. } = status.wait {
         /* supply_end(member, ...) if the size is known elsewhere */
@@ -55,11 +59,14 @@ The walk uses the [feed decoder's](feed-decoder.md) push model: it pulls from a 
 
 - `set_volume_len(volume, len)`: a volume's exact length (yEnc `=ybegin size=`, or a finished file). The walk crosses
   from a volume into the next only when that volume's length is given; the hints and the bytes held are never used
-  to guess it. Giving a length twice is fine. A length shorter than bytes already read from the volume is `Refused`
-  and changes nothing. A different length replaces the old one only while no later volume has been read from;
-  otherwise it is `Refused`. A length over `limits.source_bytes` fails `Limit`. If a length would put a later
-  volume's start past `u64`, that later volume's length is dropped (and the call that gave it `Refused`), never an
-  earlier one.
+  to guess it. Giving a length twice is fine. These calls are refused and change nothing (the walk goes on):
+  - a length shorter than bytes already read from the volume (`Refused`);
+  - a different length for a volume whose length is in use: anything is mapped past the volume's start (the
+    frontier, a member's data, bytes read from a later volume). Members cut at its end, and decoders reading them,
+    depend on it, so one bad `size=` never overrides a length in use (`Refused`). Before that, a new length replaces
+    the old one;
+  - a length that would make the given lengths add up past `limits.source_bytes` (`Limit`), or past `u64`
+    (`Refused`). No length given before is ever dropped: the call that would break the bound is the one refused.
 - `ZipLiveOptions::volume_hints`: the sizes the NZB lists, exact or not. They are hints only. A wait at or past a
   volume's hinted size sets `past_hint`, which means "give this volume's exact length". When hints are given and a
   declared size or offset reaches a volume past the last hinted one, the walk waits with `PastVolumes { volume,
@@ -115,6 +122,10 @@ else `Refused`. The walk then reads the descriptor after `packed` bytes, checks 
 plain stored member's size must equal its packed size), takes the size and CRC from it, and goes on to the next local
 header. For a member whose sizes are already known, `supply_end` only checks them. A wrong supplied size makes the
 descriptor check fail (`ZipLiveError::Descriptor`).
+
+A supplied `packed` smaller than what the walk had already decoded of the member means the `StreamedSink` has
+already been given output past the member's end: the descriptor check then fails, and the sink's bytes for that
+member should be discarded.
 
 When the walk reaches a central directory record, a ZIP64 end record or an end record, it reads the directory (next
 section). An archive extra data record (`PK\x06\x08`, central directory encryption) is `Unsupported`. Anything else
@@ -188,12 +199,16 @@ its size, and name the volume it is in as its disk. Otherwise the walk fails `Ma
 
 - a ZIP64 end record whose values differ from the end record's where those are not sentinels;
 - a ZIP64 end record whose extensible data is longer than `header_allocation`, or that the ZIP64 end locator does not
-  follow;
+  follow, or a second one;
+- a ZIP64 end locator that does not point at the ZIP64 end record read, or whose total disk count is not the end
+  record's disk number plus one, or a locator with no ZIP64 end record before it;
 - a record (or the directory start) at an offset at or past the end of its disk, when that disk is not the last and
   its length is given.
 
-A byte split (disk 0 throughout) is accepted only when every record says disk 0 and volume 0 has no spanning
-signature: an Info-ZIP split set cannot pass for one. A digital signature record (`PK\x05\x05`) after the last
+The end record's disk numbers may be 0xFFFF sentinels, the ZIP64 end record's standing in (a ZIP64 byte split says
+disk 0 there). A byte split (disk 0 throughout) is accepted only when every record says disk 0 and volume 0 has no
+spanning signature `PK\x07\x08`: an Info-ZIP split set cannot pass for one. The single-segment marker `PK00`
+(APPNOTE 8.5.4) does not rule a byte split out. A digital signature record (`PK\x05\x05`) after the last
 directory record is skipped by its size and counted in the directory's size. The
 map walked so far stays readable after any of these failures.
 
@@ -217,6 +232,9 @@ and later advances return `Stopped`.
 | `Canceled` | through `ZipLiveOptions::control` |
 | `Refused(what)` | a contradicting `set_volume_len` or `supply_end`: the call changed nothing, the walk goes on |
 
+An error from `set_volume_len` (`Refused`, or `Limit` for `parts` or `source_bytes`) changes nothing and does not stop
+the walk.
+
 `ZipLiveWait::Size` (a stored member with deferred sizes, say) is a stop, not an error: it ends when the caller
 supplies the size.
 
@@ -225,6 +243,8 @@ supplies the size.
 - All offset arithmetic is checked. A record or member that would run past `u64` is `Malformed`.
 - One advance does bounded work: `run_budget` counts both the packed bytes a streamed member's decoder reads and its
   output (one budget byte per 32 output bytes), so a 1000:1 stream cannot make one call run long.
+- Every byte read from the source is charged to `source_bytes` (the walk reads each once). Each read asks for at most
+  `min(read_chunk, limits.read_chunk)` bytes (at least 1, at most 64 MiB); a `limits.read_chunk` below 64 is honoured.
 - Budgets, as for the other map builders: `header_bytes` (every header, descriptor and directory byte read, each read
   once), `header_allocation` (checked against each record's full length before it is gathered: at most
   30 + 2 × 64 KiB for a local header, 46 + 3 × 64 KiB for a directory record), `entries`, `name_bytes`,
