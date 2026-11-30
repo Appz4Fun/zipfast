@@ -6,19 +6,31 @@ point are damaged or missing (RustyGet's `failcont_heldlive`), decoding can rest
 `zipfast::bzip2_blocks` is zipfast's own block decoder for that job. Extraction still decodes BZip2 through the
 `bzip2` crate; this module is for restarts and repair.
 
+A repair loop over one member keeps one `Bzip2Scanner`, which owns the options and the budget, so the bounds last
+across every call:
+
 ```rust
-use zipfast::bzip2_blocks::{Found, ScanOptions, StreamCrc, next_block, peek_block_crc, resume};
+use zipfast::bzip2_blocks::{Bzip2BlockError, Bzip2Scanner, ScanOptions};
 
-// One step: the next intact block at or after a bit.
-match next_block(&packed, from_bit, &ScanOptions::default())? {
-    Found::Block(b) => { /* b.data, b.crc, b.start_bit, b.end_bit (= where the next block starts) */ }
-    Found::End(end) => { /* end.stream_crc */ }
+let mut scanner = Bzip2Scanner::new(&packed, ScanOptions { max_output, ..ScanOptions::default() });
+let mut from = 0;
+loop {
+    match scanner.resume(from) {
+        Ok(r) => {
+            // r.data, r.blocks (each with its bits and its output offset), r.crc, r.end, r.stopped
+            if r.end.is_some() {
+                break;
+            }
+            from = r.rescan_bit; // past a block that failed, so it is not decoded again
+        }
+        // the budget is spent (now or by an earlier call), or nothing more is there
+        Err(e) => break,
+    }
 }
-
-// Or the whole rest of the stream, from the first intact block on.
-let r = resume(&packed, from_bit, &ScanOptions { max_output, ..ScanOptions::default() })?;
-// r.data, r.blocks (each with its bits and its output offset), r.crc, r.end, r.stopped, r.next_bit
 ```
+
+`scanner.next_block(from_bit)` does one step: the next intact block (`Found::Block`, with its `data`, `crc`,
+`start_bit` and `end_bit`, where the next block starts) or end marker (`Found::End`).
 
 ## Format facts it relies on
 
@@ -46,29 +58,36 @@ block's bytes in order.
 
 | item | what it does |
 | --- | --- |
+| `Bzip2Scanner::new(data, ScanOptions)` | a scanner over one member, owning its options and budget |
+| `scanner.next_block(from_bit) -> Result<Found, _>` | scans and decodes, passing over false candidates |
+| `scanner.resume(from_bit) -> Result<Resumed, _>` | first intact block, then each following block in turn, to the end marker |
+| `scanner.resume_streams(from_bit) -> Result<Vec<Resumed>, _>` | the same across concatenated streams |
+| `scanner.budget() -> &Budget` (`remaining`, `tried`, `is_spent`) | what the scanner may still spend |
+| `ScanOptions { level, max_candidates, max_work, max_output, max_entries }` | the level and the bounds (see below) |
+| `zipfast::codec::bzip2_resume(&mut scanner, from_bit)` | the 7z hook (below) |
+| `next_block`, `resume` (`data, from_bit, &ScanOptions`), `codec::bzip2_resume_once(packed, from_bit, max_output)` | single-call conveniences, each with a scanner of its own; not for a loop |
 | `find_marker(data, from_bit) -> Option<(MarkerKind, u64)>` | first block or end magic at or after a bit, at any bit offset |
 | `decode_block_at(data, bit, level, max_output) -> Result<Block, _>` | decodes the block whose magic starts at `bit`, with fresh state, and checks its CRC |
-| `next_block(data, from_bit, &ScanOptions) -> Result<Found, _>` | scans and decodes, passing over false candidates |
 | `read_end_at(data, bit) -> Result<StreamEnd, _>` | reads an end marker |
 | `peek_block_crc(data, bit) -> Result<u32, _>` | a block's stored CRC, read without decoding the block |
 | `StreamCrc` (`new`, `push`, `value`, `blocks`, `matches`) | folds block CRCs into the stream CRC |
-| `resume(data, from_bit, &ScanOptions) -> Result<Resumed, _>` | first intact block, then each following block in turn, to the end marker |
 | `decode_stream(data, max_output) -> Result<DecodedStream, _>` | a whole stream, strictly (each block where the last ended, stream CRC checked) |
-| `ScanOptions { level, max_candidates, max_work, max_output }` | the scan's level and its bounds (see below) |
 | `stream_level`, `max_block_len`, `crc` | header level, block bound, CRC-32/BZIP2 |
-| `next_block_with`, `resume_with` (`..., &ScanOptions, &mut Budget`) | the same, spending from a caller-owned `Budget` (below) |
-| `Budget` (`new(&ScanOptions)`, `remaining`, `tried`) | what the scans over one member may still spend |
-| `zipfast::codec::bzip2_resume_with(packed, from_bit, &ScanOptions, &mut Budget)`, `bzip2_resume(packed, from_bit, max_output)` | the 7z hook (below) |
 
 - **`Block::end_bit`** is the bit just past the block: where the next block's magic, or the end marker, starts.
+- **The level.** A scanner takes it from a valid stream header at the start of its data, and from
+  `ScanOptions::level` otherwise.
 - **Checking the stream CRC after a restart.** `Resumed::stream_crc_verified()` gives an answer only when decoding
   began at the stream's first block. After a restart, fold in the CRCs of the blocks before it yourself. A damaged
   block whose header survived still gives its stored CRC through `peek_block_crc`. Fold those CRCs, then
   `Resumed::blocks`, and compare the result with `Resumed::end`'s `stream_crc`. The tests do exactly this.
 - **An end marker before any block.** When `resume`'s scan finds an end marker before any intact block, it returns
-  a `Resumed` with no blocks and `end` set. It errors only when the scan finds neither.
+  a `Resumed` with no blocks and `end` set. It errors only when the scan finds neither, or the budget is spent.
 - **After the first block,** `resume` decodes each block where the last one ended. A later block that doesn't decode
-  stops it: `Resumed::stopped` says why, and the next scan can start at `Resumed::next_bit`.
+  stops it, and `Resumed::stopped` says why. `Resumed::rescan_bit` is where the next call goes on:
+  - past a block that was decoded and failed, which was charged once and is not decoded again;
+  - at `next_bit` when decoding stopped for want of data or room, so that more of either retries it;
+  - past the end marker otherwise.
 - **An end marker carries no check of its own.** In damaged data a false one has a chance of 2^-48 per bit. A caller
   that doubts it scans on from `start_bit + 1`.
 
@@ -77,51 +96,48 @@ block's bytes in order.
 A magic found by the scan is accepted only if the whole block behind it decodes and its output matches the stored
 CRC. A candidate that fails either check is a false positive, and the scan moves on one bit. Every call looks only
 forward, so a caller that rescans from a returned bit plus one always makes progress.
-Three bounds keep one call cheap. Real damage almost never yields a false candidate; the bounds limit what crafted
-data can cost.
+The bounds below limit what crafted data can cost. Real damage almost never yields a false candidate.
 
-- **`max_output`** (default unlimited; `resume` and the 7z hook count everything they decode against it). Output
-  past the room left is never stored or allocated. A candidate that passes the room still has its CRC taken over the
-  rest of its output, as it is produced and charged as work. Only a candidate whose CRC then matches (a real block
-  too big for the room) stops the call with `OutputLimit`. One whose CRC fails is false and is passed over, so a real
-  block after it is still reached.
-- **`max_work`** (default `DEFAULT_MAX_WORK`, four times `MAX_BLOCK_WORK`). A rejected candidate is charged one unit
-  for each bit it read, BWT entry and output byte, plus `CANDIDATE_COST` (256). So a candidate that fails while its
-  selectors or tables are parsed, before any symbol, still pays for what it read.
-  - **Per call, across streams.** The budget covers the whole call, and the 7z hook carries it across streams.
-  - **Running out.** A candidate decodes only as far as the budget left allows. Running out in the middle of one
-    gives `WorkLimit { next_bit }`, the bit of that candidate. Running out by a charge, after a candidate is
-    rejected, gives `next_bit` just past it.
-  - **Retrying.** One block's BWT entries and output cost at most `MAX_BLOCK_WORK`, about 47.5 million units, since
-    a block outputs at most 259 bytes for every 5 entries. A new scan from `next_bit` with a fresh budget therefore
-    decides that candidate, and one from `next_bit + 1` skips it.
-  - **Smaller values** count as `MAX_BLOCK_WORK`, so no budget can pin a scan at one bit.
-  - **Accepted blocks** aren't charged, since `max_output` bounds them.
-- **`max_candidates`** (default 1024). Passing it gives `TooManyCandidates { tried, next_bit }`, with `next_bit` just
-  past the last candidate rejected. A new scan from there goes on where this one stopped, so a run of planted
-  candidates can't hide what follows. The 7z hook keeps one count across streams, and a stream that yields no block
-  counts as a candidate. That bounds the entries a run of empty streams can add: 1M empty 14-byte streams give
-  1,026 entries.
+- **`max_output`** (default unlimited) counts output bytes only. It bounds what one call returns: the block of
+  `next_block`, or everything `resume` or `resume_streams` decodes.
+  - **Past the room.** Output past it is never stored or allocated. A candidate that passes it still has its CRC
+    taken over the rest of its output, as it is produced and charged as work.
+  - **Real or false.** Only a candidate whose CRC then matches (a real block too big for the room) stops the call
+    with `OutputLimit { limit }`, where `limit` is always the caller's `max_output`. One whose CRC fails is false
+    and is passed over, so a real block after it is still reached.
+  - **Exact sizes.** A limit equal to the unpacked size keeps every block.
+- **`max_work`** (default `DEFAULT_MAX_WORK`, four times `MAX_BLOCK_WORK`) is the scanner's budget, and it works as
+  credit, not a fixed pot.
+  - **Charges.** A rejected candidate, or a block that fails after a restart, is charged one unit for each bit it
+    read, BWT entry and output byte, plus `CANDIDATE_COST` (256). So a candidate that fails while its selectors or
+    tables are parsed still pays for what it read.
+  - **Credit.** An accepted block gives its work back. So the work a scanner does is at most `max_work` plus the
+    work of the blocks it accepts, and each intact block pays for a damaged neighbour.
+  - **Measured.** Four damaged blocks among eleven blocks of near-zero data (396 MB unpacked), each costing a full
+    block's expansion to reject, all come back with one scanner: 7 of 7 intact blocks in 0.36 s. A fixed pot
+    returned 2.
+  - **Running out.** A candidate decodes only as far as the budget left allows. Running out spends the budget with
+    `WorkLimit { next_bit }`: the candidate that was cut off, or just past the last one rejected.
+  - **Smaller values.** One block costs at most `MAX_BLOCK_WORK`, about 47.5 million units, since a block outputs at
+    most 259 bytes for every 5 entries. Values below it count as `MAX_BLOCK_WORK`, so a fresh scanner always decides
+    its first candidate.
+- **`max_candidates`** (default 1024) bounds net false candidates: rejected ones, plus streams that yielded nothing,
+  less one for each block accepted. Passing it spends the budget with `TooManyCandidates { tried, next_bit }`. This
+  limit is fixed in the budget when the scanner is made, and so is `max_work`.
+- **`max_entries`** (default 2^18) bounds what one call returns apart from its output. Each `BlockSpan`, and each
+  `Resumed` of `resume_streams`, is one entry. Passing it stops the call with `EntryLimit`. 1M one-block streams
+  (37 MB) give 131,073 entries, about 60 MB; 1M empty streams give 1,026 entries.
 
-**One budget per member.** `next_block`, `resume` and `bzip2_resume` each start a fresh budget, so a repair loop
-that calls one of them again and again (from each `next_bit`) would get a full budget per call. Crafted data can make
-every call cost that much. A loop over one member uses the `_with` variants instead, with one `Budget` for the whole
-member.
+**A spent budget stays spent.** After `WorkLimit` or `TooManyCandidates`, every later call on that scanner returns
+`BudgetSpent` at once, without scanning. A loop ends there. Their `next_bit` is only where a caller that
+deliberately starts a new scanner would go on.
 
-- **What a budget charges.** Rejected candidates, and blocks that fail after a restart (`resume`'s follow-on blocks),
-  are charged to it. Accepted blocks are not.
-- **A spent budget stays spent.** Once a candidate is cut off by the budget, the work left is 0. Every later call
-  with it returns `WorkLimit`, or `TooManyCandidates` once the count is passed, at once and at `from_bit`. A loop
-  stops when a call makes no progress, and doesn't go on except with a new budget by choice.
-- **Measured.** A loop over 1 MB of the false 46 MB block below now ends in 2 calls and 97 ms; with a fresh budget
-  per call it would take about 15 minutes. Alternating a real 1-byte block with a false 46 MB block, resumed in a
-  loop, ends in 87 ms.
-
-**Entries count against the output room.** Each `BlockSpan` counts `BLOCK_SPAN_COST` bytes against `max_output`,
-and each `Resumed` entry of the 7z hook counts `RESUMED_COST`. So many tiny streams can't outgrow the room the
-caller allowed. A stream that would pass it ends the result with an entry stopped with `OutputLimit`. With a 64 MiB
-room, 1M one-block streams (37 MB) give 220,000 entries, about 73 MB of heap including `Vec` slack. A pbzip2 file
-(about 900 KB of output per stream) is barely affected.
+- **Why the plain calls don't loop.** `next_block`, `resume` and `codec::bzip2_resume_once` each make a scanner of
+  their own. A loop over them would get a fresh budget per call, so crafted data could make every call cost a whole
+  budget. A loop uses one `Bzip2Scanner` instead.
+- **Measured.** A scanner loop over 1 MB of copies of the false 46 MB block below ends in 2 calls and 160 ms; a
+  fresh budget per call would take about 15 minutes. Alternating a real 1-byte block with a false 46 MB block ends
+  in 6 calls and 147 ms.
 
 **Empty streams.** An empty stream is counted only when another stream header follows it, so a file holding just
 an empty stream is fine even with `max_candidates: 0`. The entry for a stop that counting causes has `next_bit` at
@@ -133,7 +149,7 @@ The tests keep the constructions these bounds were sized against:
   all), took 40 s and 3 GB before the bounds. The default budget now stops them after four candidates.
 - **Candidates that fail in their selector loop.** 50 streams, each of 1,000 candidates with six tables and 21,845
   selectors over a `111110` filler (1.8 MB in all), took 4.6 s before candidates were charged for the bits they read
-  and before one count covered every stream. They now stop in 96 ms.
+  and before one count covered every stream. A scanner loop over them now ends in 2 calls and 90 ms.
 
 When the scan finds nothing, the error is `Truncated` if the last candidate ran off the end of the data (more data may
 complete it), otherwise `NotFound`.
@@ -155,10 +171,10 @@ Supporting it would need the derandomisation table, which isn't worth adding wit
   `level * 100_000` bytes before the last RLE stage. That cap is also the only up-front allocation (4 bytes per byte,
   for the BWT). A block that would pass it is `Corrupt`.
 - **Output growth.** The last RLE stage can grow the output to 259 bytes for every 5, so the output grows as it is
-  produced. It never allocates past the room `max_output` leaves; `decode_block_at` and `decode_stream` take
-  `max_output` too.
-- **Scan work.** It is bounded by `max_work` and `max_candidates` (above), including the bits read by candidates
-  that fail early.
+  produced. It never allocates past `max_output`; `decode_block_at` and `decode_stream` take `max_output` too.
+- **Scan work.** It is bounded by the scanner's budget (`max_work` plus the credit of accepted blocks, and
+  `max_candidates`), across every call. That includes the bits read by candidates that fail early.
+- **Result size.** It is bounded by `max_output` and `max_entries`.
 - **Field checks.** Table count must be 2..=6 and code lengths 1..=20; at most 64 delta steps are allowed per length.
   At least one byte value must be in use. A selector must be below the table count. The BWT origin must be below the
   block length. Oversubscribed code lengths, and codes that match no symbol, are `Corrupt`.
@@ -171,12 +187,16 @@ Supporting it would need the derandomisation table, which isn't worth adding wit
 
 ## Where it's wired in
 
-- **7z BZip2 coders: `zipfast::codec::bzip2_resume_with(packed, from_bit, &ScanOptions)`.** This sits next to
-  `codec::lzma_decode` for repair tools that hold a coder's packed bytes. `bzip2_resume(packed, from_bit,
-  max_output)` is the same call with default bounds. It takes the block bound from the packed stream's header when
-  the header is intact, and `ScanOptions::level` otherwise. Like 7-Zip's decoder, it goes on into
-  concatenated streams. A later stream whose first block is damaged restarts at its next intact block. It returns
-  one `Resumed` per stream, with bits relative to `packed`.
+- **7z BZip2 coders: `zipfast::codec::bzip2_resume(&mut scanner, from_bit)`.** This sits next to
+  `codec::lzma_decode` for repair tools that hold a coder's packed bytes, and is `Bzip2Scanner::resume_streams` on a
+  scanner over them.
+  - **Level.** It takes the block bound from the packed stream's header when the header is intact, and
+    `ScanOptions::level` otherwise.
+  - **Concatenated streams.** Like 7-Zip's decoder, it goes on into concatenated streams. A later stream whose first
+    block is damaged restarts at its next intact block. It returns one `Resumed` per stream, with bits relative to
+    `packed`.
+  - **A loop.** Keep one scanner for the coder stream, and call again from the last entry's `rescan_bit`.
+    `codec::bzip2_resume_once(packed, from_bit, max_output)` is a single call with a scanner of its own.
   - **When a later stream yields nothing.** Its header is cut short, or no block is found after it, or a bound is
     reached. It still gets a last `Resumed`, with no blocks: `stopped` says why and `next_bit` points at its header.
   - **Data after the end.** The only quiet stop is bytes after an end marker that don't start `BZh1`-`BZh9`.
