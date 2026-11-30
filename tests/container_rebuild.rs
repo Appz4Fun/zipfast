@@ -502,7 +502,7 @@ fn winzip_aes_stored_entries_rebuild_with_prefix_and_authentication_code() {
                 ByteState::Rebuilt(Rebuilt::CounterAuth)
             ]
         );
-        assert!(got.missing().all(|r| r.state == ByteState::Missing(Missing::Header(HeaderGap::NotRar5))));
+        assert!(got.missing().all(|r| r.state == ByteState::Missing(Missing::Header(HeaderGap::NoSource))));
         // a range in the middle, not on a counter block
         let got = rb.rebuild(0, d.start + 1_001..d.start + 5_555, &mut held, &mut RebuildOptions::default()).unwrap();
         assert!(got.complete());
@@ -613,7 +613,7 @@ fn rar4_aes_stored_volumes_rebuild_and_the_final_block_from_a_crc() {
         } else {
             assert_eq!(n, d.end - d.start, "volume {v}");
         }
-        assert!(got.missing().all(|r| matches!(r.state, ByteState::Missing(Missing::Header(HeaderGap::NotRar5)))
+        assert!(got.missing().all(|r| matches!(r.state, ByteState::Missing(Missing::Header(HeaderGap::NoSource)))
             || matches!(r.state, ByteState::Missing(Missing::FinalPaddingAmbiguous { pad: 2, candidates }) if candidates > 1)));
     }
 }

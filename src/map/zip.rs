@@ -237,6 +237,7 @@ impl ZipWalker {
                             volumes: self.volumes.as_ref().map_or(1, |v| v.len() as u32),
                             members: std::mem::take(&mut self.members),
                             folders: Vec::new(),
+                            seven_zip: None,
                         }));
                     };
                     let local_at = entry.local_at;

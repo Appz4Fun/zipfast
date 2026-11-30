@@ -69,8 +69,11 @@ salt in every header costs one derivation.
 
 ## The map
 
-`MemberMap { format, header_encrypted, header_cipher, complete, end, volumes, members, folders }` (`folders` is
-empty except for 7z).
+`MemberMap { format, header_encrypted, header_cipher, complete, end, volumes, members, folders, seven_zip }`
+(`folders` is empty except for 7z). `seven_zip` is a 7z map's `SevenZipLayout { start, volume_lens }`: the signature
+header as read (`sevenzip::header::StartHeader`) and the lengths of the volumes opened; None for other formats and
+for a 7z map read without its signature header. [Container rebuilds](container-rebuild.md#headers-7z) rebuild the
+signature header from it.
 
 `MapMember` carries the ordinal, `raw_name` (bytes as stored; for ZIP, the UTF-8 bytes of the decoded name) and
 `name` (decoded, when it decodes), `is_dir`,

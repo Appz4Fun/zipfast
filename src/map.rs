@@ -62,6 +62,7 @@ mod member_reader;
 mod open_at;
 mod rebuild;
 pub(crate) mod sevenzip;
+mod sibling_headers;
 pub(crate) mod zip;
 mod zip_byte_split;
 mod zip_live;
@@ -97,7 +98,7 @@ pub use open_at::{
 pub use rebuild::{
     ByteState, ContainerRebuilder, Crc32Check, FinalBlock, HeaderDoubt, HeaderGap, HeaderSource, HeldMembers,
     HeldOutput, KeyProblem, KnownBytes, Missing, RebuildError, RebuildOptions, Rebuilt, RebuiltRange, Region,
-    VolumeHeaders, skipped_spans,
+    SiblingDoubt, SiblingHeaders, VolumeHeaders, skipped_spans,
 };
 pub use zip_live::{
     DescriptorForm, SizeSource, StreamedSink, SuppliedEnd, Undelimited, WalkPart, ZipDirectoryMismatch, ZipLiveError,
@@ -229,6 +230,19 @@ pub struct MemberMap {
     pub members: Vec<MapMember>,
     /// 7z: the archive's folders (its coded streams), in archive order. Empty for other formats.
     pub folders: Vec<MapFolder>,
+    /// 7z: the signature header read and the lengths of the volumes opened, when the signature header was read.
+    /// None for other formats.
+    pub seven_zip: Option<SevenZipLayout>,
+}
+
+/// Where a 7z archive's structures lie: its signature (start) header and its volumes' lengths.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct SevenZipLayout {
+    /// The signature header as read (its CRC checked).
+    pub start: crate::sevenzip::header::StartHeader,
+    /// The lengths of the volumes opened, in order: every volume of the set when the map is complete.
+    pub volume_lens: Vec<u64>,
 }
 
 /// A 7z folder: one coded stream, the output of a chain of coders over one or more packed streams, holding the

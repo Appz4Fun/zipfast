@@ -22,8 +22,11 @@
 //! and the ciphertext block before it ([`crate::crypto::rebuild_cbc`]), and WinZip AES ciphertext is the output XOR
 //! its keystream. [`ContainerRebuilder::rebuild`] returns the bytes of a volume range with a report of what was
 //! rebuilt and what was not, and why, so only the rest needs downloading. RAR 5.0 volume heads and tails are rebuilt
-//! from the volume's surviving headers when asked ([`VolumeHeaders`]).
+//! from the volume's surviving headers when asked ([`VolumeHeaders`]); RAR 4.x, ZIP and 7z headers from the map and
+//! bytes held of the set's other volumes ([`SiblingHeaders`]).
 
+pub use super::sibling_headers::SiblingHeaders;
+use super::sibling_headers::{CrcNeed, patch_crc};
 use super::{
     CipherParams, CoderKind, Layer, Lzma2Framing, MapFormat, MemberMap, OpenAt, OutputMapping, PackedSpan, Start,
     member_restart,
@@ -39,6 +42,17 @@ const READ_CHUNK: usize = 1 << 20;
 const CHECKPOINT_EVERY: u64 = 4096;
 /// WinZip AES authentication code length.
 const AUTH_LEN: u64 = 10;
+/// How many volume bytes a CRC32 over rebuilt data ([`CrcNeed`]) rebuilds at a time.
+const CRC_CHUNK: u64 = 4 << 20;
+
+/// What a rebuild pass covers: a caller's range, a volume prefix for a RAR 4.x end block's data CRC (headers but not
+/// that block), or packed data alone for a RAR 4.x part's CRC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Pass {
+    Full,
+    Prefix,
+    Data,
+}
 
 /// Output a downloader already holds, possibly with holes, read by member and output offset.
 ///
@@ -165,6 +179,8 @@ pub struct RebuildOptions<'a> {
     pub accept: Option<&'a mut dyn FnMut(&FinalBlock) -> bool>,
     /// Rebuild RAR 5.0 headers from these bytes of the volume.
     pub headers: Option<VolumeHeaders<'a>>,
+    /// Rebuild RAR 4.x, ZIP and 7z headers from the map and these bytes held of the set's volumes.
+    pub siblings: Option<SiblingHeaders<'a>>,
     /// Handover plans ([`super::open_at`]) of compressed members: their packed bytes before the plan's restart are
     /// [`ByteState::Unneeded`].
     pub plans: &'a [OpenAt],
@@ -204,7 +220,7 @@ pub enum Rebuilt {
     CounterPrefix,
     /// WinZip AES authentication code, from the whole output.
     CounterAuth,
-    /// A RAR 5.0 header, certain.
+    /// A header, certain.
     Header(HeaderSource),
 }
 
@@ -218,6 +234,17 @@ pub enum HeaderSource {
     Head,
     /// A file header copied in the quick open data ([`VolumeHeaders::tail`]).
     Cached,
+    /// RAR 4.x: a header of another volume of the set ([`SiblingHeaders::held`]), with this volume's fields.
+    Sibling,
+    /// ZIP: a local header or data descriptor from the central directory ([`SiblingHeaders::held`]).
+    Directory,
+    /// Bytes the format fixes (a split ZIP's spanning signature).
+    Fixed,
+    /// 7z: the signature header, from the map ([`super::SevenZipLayout`]).
+    Map,
+    /// 7z: next header bytes (or an encoded header's packed stream) that pass the signature header's CRC (or decode
+    /// to the header the encoded header states).
+    Verified,
 }
 
 /// Why bytes were not rebuilt.
@@ -260,12 +287,19 @@ pub enum Missing {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum HeaderGap {
-    /// Only RAR 5.0 headers are rebuilt.
+    /// Headers of a format not rebuilt. Deprecated: RAR 5.0, RAR 4.x, ZIP and 7z (every format a map has) are
+    /// rebuilt, so no rebuild reports it any more; it is kept so existing matches still compile.
     NotRar5,
     /// Encrypted headers (`-hp`) start with random IVs.
     Encrypted,
-    /// No [`RebuildOptions::headers`], or not the bytes this part needs (`head` for the tail, `tail` for the start).
+    /// No [`RebuildOptions::headers`] (RAR 5.0) or [`RebuildOptions::siblings`] (RAR 4.x, ZIP, 7z), or not the bytes
+    /// this part needs (RAR 5.0: `head` for the tail, `tail` for the start; RAR 4.x: the whole file's CRC of a last
+    /// part).
     NoSource,
+    /// RAR 4.x: a CRC32 over volume data (a part's packed bytes, or every byte before the end block) that this call
+    /// cannot compute, because not all of those bytes are rebuilt or [`KnownBytes`]. Only the CRC fields and the
+    /// header CRC are this; the rest of the header is rebuilt.
+    NeedsData,
     /// The rebuild refused; the text says why.
     Refused(String),
     /// Neither rebuild covers these bytes (a header the quick open data does not cache, a service header).
@@ -280,6 +314,40 @@ pub enum HeaderGap {
 pub enum HeaderDoubt {
     Tail(TailDoubt),
     Head(HeadDoubt),
+    /// A RAR 4.x, ZIP or 7z header rebuilt from [`SiblingHeaders`].
+    Sibling(SiblingDoubt),
+}
+
+/// Why a header rebuilt from [`SiblingHeaders`] is not certain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SiblingDoubt {
+    /// RAR 4.x: the main header comes from a volume of the other kind (first or not), and nothing shows the set sets
+    /// the first volume flag (RAR 3.0 and later: an end block with a volume number), or it has the old comment flag.
+    FirstVolumeFlag,
+    /// RAR 4.x: the volume's layout is not the sibling's (something lies between the main header and the first file
+    /// header), or no sibling shows the end block's flags and the layout rar 3.0 and later write is assumed.
+    Layout,
+    /// RAR 4.x: the volume's last member ends in it and nothing says whether volumes follow.
+    MoreVolumes,
+    /// RAR 4.x: the end block does not end at [`SiblingHeaders::volume_len`].
+    VolumeLength,
+    /// ZIP: a local header's fixed fields differ from the directory's in another member's held local header.
+    LocalFields,
+    /// ZIP: a local header's CRC and sizes when the entry has a data descriptor (zeros or the values), not shown by
+    /// another described member's held local header.
+    Descriptor,
+    /// ZIP: ZIP64 sizes in a local header.
+    Zip64,
+    /// ZIP: a local extra field other than those stored alike in the directory, or of another length.
+    LocalExtra,
+    /// ZIP: a data descriptor whose length (signature, ZIP64 sizes) the next structure's offset does not pin.
+    DescriptorLayout,
+    /// 7z: an encrypted header's packed stream, unchecked without the password.
+    Unverified,
+    /// 7z: bytes of an encoded header's packed stream that its decode may not depend on: an LZMA stream's first
+    /// byte and last 8 bytes, or the last 32 bytes under 7zAES. The rest is proved by the decoded header's CRC.
+    UnusedBytes,
 }
 
 /// Why a key is not available.
@@ -435,6 +503,8 @@ pub struct ContainerRebuilder<'m> {
     chain: HashMap<usize, BTreeMap<u64, [u8; 16]>>,
     /// Per stream: the WinZip AES authentication code, once computed.
     auth: HashMap<usize, [u8; 10]>,
+    /// CRC32s over rebuilt volume bytes, once computed.
+    crcs: HashMap<CrcNeed, u32>,
 }
 
 impl std::fmt::Debug for ContainerRebuilder<'_> {
@@ -464,6 +534,7 @@ impl<'m> ContainerRebuilder<'m> {
             keys: HashMap::new(),
             chain: HashMap::new(),
             auth: HashMap::new(),
+            crcs: HashMap::new(),
         }
     }
 
@@ -483,8 +554,8 @@ impl<'m> ContainerRebuilder<'m> {
     /// Rebuilds bytes `range` of volume `volume` from `held`, and reports what each byte is.
     ///
     /// Member data is rebuilt where its layer allows and the output it carries is held; header bytes when
-    /// [`RebuildOptions::headers`] gives what a RAR 5.0 rebuild needs; a RAR final block when a check decides its
-    /// padding. Everything else is reported [`ByteState::Missing`] with the reason, or [`ByteState::Unneeded`].
+    /// [`RebuildOptions::headers`] gives what a RAR 5.0 rebuild needs, or [`RebuildOptions::siblings`] what a RAR
+    /// 4.x, ZIP or 7z rebuild needs; a RAR final block when a check decides its padding. Everything else is reported [`ByteState::Missing`] with the reason, or [`ByteState::Unneeded`].
     pub fn rebuild(
         &mut self,
         volume: u32,
@@ -501,10 +572,31 @@ impl<'m> ContainerRebuilder<'m> {
         if len > options.max_range.unwrap_or(1 << 30) || usize::try_from(len).is_err() {
             return Err(RebuildError::BadRange);
         }
+        let mut out = self.run(volume, range.clone(), held, options, Pass::Full);
+        if let Some(m) = options.member {
+            // a shared 7z folder holds the member and others: their plaintext chains the CBC stream, but their
+            // bytes are not this call's
+            out.mask_other_members(m);
+        }
+        out.compare_known(&options.known);
+        Ok(RebuiltRange { volume, range, bytes: out.bytes, regions: out.regions, conflicts: out.conflicts })
+    }
+
+    /// One pass over a checked, non-empty range: data streams, then headers (unless `pass` is [`Pass::Data`]), then
+    /// RAR final blocks.
+    fn run(
+        &mut self,
+        volume: u32,
+        range: Range<u64>,
+        held: &mut dyn HeldOutput,
+        options: &mut RebuildOptions<'_>,
+        pass: Pass,
+    ) -> Out {
+        let len = (range.end - range.start) as usize;
         let mut out = Out {
             volume,
             range: range.clone(),
-            bytes: vec![0; len as usize],
+            bytes: vec![0; len],
             regions: vec![Region { range: range.clone(), member: None, output: None, state: HEADER_PLACEHOLDER }],
             conflicts: Vec::new(),
         };
@@ -525,20 +617,61 @@ impl<'m> ContainerRebuilder<'m> {
                 self.stream_part(sid, &part, held, options, &mut out, &mut pending);
             }
         }
-        self.headers(&mut out, options);
+        if pass != Pass::Data {
+            self.headers(&mut out, held, options, pass);
+        }
         for p in pending {
-            // another member's final block (a shared 7z folder) is masked below: not worth a search
-            if options.member.is_none_or(|m| m == p.member) {
+            // another member's final block (a shared 7z folder) is masked: not worth a search. A CRC pass needs
+            // every byte.
+            if pass != Pass::Full || options.member.is_none_or(|m| m == p.member) {
                 self.finish_final(p, &mut out, options);
             }
         }
-        if let Some(m) = options.member {
-            // a shared 7z folder holds the member and others: their plaintext chains the CBC stream, but their
-            // bytes are not this call's
-            out.mask_other_members(m);
+        out
+    }
+
+    /// The CRC32 a header needs over volume bytes, when every one of them is rebuilt (by a pass of its own) or
+    /// known. Only a caller's pass computes a volume prefix, so passes never nest more than twice.
+    fn need_crc(
+        &mut self,
+        need: CrcNeed,
+        held: &mut dyn HeldOutput,
+        options: &mut RebuildOptions<'_>,
+        pass: Pass,
+    ) -> Option<u32> {
+        if let Some(&crc) = self.crcs.get(&need) {
+            return Some(crc);
         }
-        out.compare_known(&options.known);
-        Ok(RebuiltRange { volume, range, bytes: out.bytes, regions: out.regions, conflicts: out.conflicts })
+        let (volume, range, inner) = match need {
+            CrcNeed::Data { volume, ref range } => (volume, range.clone(), Pass::Data),
+            CrcNeed::Prefix { .. } if pass != Pass::Full => return None,
+            CrcNeed::Prefix { volume, end } => (volume, 0..end, Pass::Prefix),
+        };
+        if range.start > range.end {
+            return None;
+        }
+        let mut hasher = crate::crc32::Hasher::new();
+        let mut at = range.start;
+        while at < range.end {
+            let to = at.saturating_add(CRC_CHUNK).min(range.end);
+            let out = self.run(volume, at..to, held, options, inner);
+            for r in &out.regions {
+                let slice = &out.bytes[(r.range.start - at) as usize..(r.range.end - at) as usize];
+                if matches!(r.state, ByteState::Rebuilt(_)) {
+                    hasher.update(slice);
+                } else {
+                    let mut buf = Vec::with_capacity(slice.len());
+                    for o in r.range.clone() {
+                        buf.push(known_byte(&options.known, volume, o)?);
+                    }
+                    hasher.update(&buf);
+                }
+            }
+            at = to;
+        }
+        let crc = hasher.finalize();
+        self.crcs.insert(need, crc);
+        Some(crc)
     }
 
     fn stream_part(
@@ -994,12 +1127,15 @@ impl<'m> ContainerRebuilder<'m> {
         Some(tag)
     }
 
-    /// Fills the header regions: RAR 5.0 head and tail rebuilds where asked, a reason everywhere else.
-    fn headers(&self, out: &mut Out, options: &RebuildOptions<'_>) {
+    /// Fills the header regions: RAR 5.0 head and tail rebuilds, or RAR 4.x, ZIP and 7z sibling rebuilds, where
+    /// asked; a reason everywhere else.
+    fn headers(&mut self, out: &mut Out, held: &mut dyn HeldOutput, options: &mut RebuildOptions<'_>, pass: Pass) {
+        if self.map.format != MapFormat::Rar5 {
+            self.sibling_headers(out, held, options, pass);
+            return;
+        }
         let gap = |why: HeaderGap| ByteState::Missing(Missing::Header(why));
-        let base = if self.map.format != MapFormat::Rar5 {
-            HeaderGap::NotRar5
-        } else if self.map.header_encrypted {
+        let base = if self.map.header_encrypted {
             HeaderGap::Encrypted
         } else if options.headers.is_none() {
             HeaderGap::NoSource
@@ -1053,6 +1189,61 @@ impl<'m> ContainerRebuilder<'m> {
         } else {
             HeaderGap::NotCovered
         };
+        out.replace_state(&gap(HeaderGap::NotCovered), gap(rest));
+    }
+
+    /// RAR 4.x, ZIP and 7z headers from [`RebuildOptions::siblings`].
+    fn sibling_headers(
+        &mut self,
+        out: &mut Out,
+        held: &mut dyn HeldOutput,
+        options: &mut RebuildOptions<'_>,
+        pass: Pass,
+    ) {
+        let gap = |why: HeaderGap| ByteState::Missing(Missing::Header(why));
+        // A 7z encrypted header is a packed stream behind plain signature and encoded headers: those are rebuilt
+        let base = if self.map.header_encrypted && self.map.format != MapFormat::SevenZip {
+            HeaderGap::Encrypted
+        } else if options.siblings.is_none() {
+            HeaderGap::NoSource
+        } else {
+            HeaderGap::NotCovered
+        };
+        out.replace_placeholder(gap(base.clone()));
+        let Some(sib) = options.siblings.as_ref().filter(|_| base == HeaderGap::NotCovered) else { return };
+        let plan = super::sibling_headers::plan(self.map, out.volume, sib, self.password.as_deref());
+        for fill in plan.fills {
+            let Some(end) = fill.at.checked_add(fill.bytes.len() as u64) else { continue };
+            if fill.at >= out.range.end || end <= out.range.start {
+                continue;
+            }
+            let mut bytes = fill.bytes;
+            let Some(patch) = fill.crc else {
+                out.fill_headers(fill.at, &bytes, &fill.state);
+                continue;
+            };
+            match patch.need.and_then(|need| self.need_crc(need, held, options, pass)) {
+                Some(crc) => {
+                    patch_crc(&mut bytes, patch.field, crc);
+                    out.fill_headers(fill.at, &bytes, &fill.state);
+                }
+                None => {
+                    // the CRC field and the header CRC are not known; the rest is
+                    for r in [0..2, patch.field..patch.field.saturating_add(4)] {
+                        if let Some(b) = bytes.get_mut(r) {
+                            b.fill(0);
+                        }
+                    }
+                    out.fill_headers(fill.at, &bytes, &fill.state);
+                    let unmet = gap(patch.unmet.clone());
+                    out.restate(fill.at..fill.at + 2, &fill.state, &unmet);
+                    let f = fill.at.saturating_add(patch.field as u64);
+                    out.restate(f..f.saturating_add(4), &fill.state, &unmet);
+                }
+            }
+        }
+        let rest =
+            if plan.refusals.is_empty() { HeaderGap::NotCovered } else { HeaderGap::Refused(plan.refusals.join("; ")) };
         out.replace_state(&gap(HeaderGap::NotCovered), gap(rest));
     }
 
@@ -1190,8 +1381,8 @@ struct Out {
     conflicts: Vec<Range<u64>>,
 }
 
-/// Marks the bytes no data stream covers until [`ContainerRebuilder::headers`] says what they are.
-const HEADER_PLACEHOLDER: ByteState = ByteState::Missing(Missing::Header(HeaderGap::NotRar5));
+/// Marks the bytes no data stream covers until [`ContainerRebuilder::headers`] says what they are. Never returned.
+const HEADER_PLACEHOLDER: ByteState = ByteState::Missing(Missing::Unmapped("header placeholder"));
 
 impl Out {
     fn write(&mut self, at: u64, bytes: &[u8]) {
@@ -1309,6 +1500,22 @@ impl Out {
         for g in self.header_gaps(at..at + bytes.len() as u64) {
             self.write(g.start, &bytes[(g.start - at) as usize..(g.end - at) as usize]);
             self.set(g, None, None, state.clone());
+        }
+    }
+
+    /// Gives header bytes of `range` (clipped to the call's) that have state `from` the state `to`.
+    fn restate(&mut self, range: Range<u64>, from: &ByteState, to: &ByteState) {
+        let hits: Vec<Range<u64>> = self
+            .regions
+            .iter()
+            .filter(|r| r.member.is_none() && r.state == *from)
+            .filter_map(|r| {
+                let (a, b) = (r.range.start.max(range.start), r.range.end.min(range.end));
+                (a < b).then_some(a..b)
+            })
+            .collect();
+        for h in hits {
+            self.set(h, None, None, to.clone());
         }
     }
 
