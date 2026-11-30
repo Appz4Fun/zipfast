@@ -69,10 +69,17 @@ A `DeadVolumePlan` gives:
   bytes instead. Identical means the same length, part start and part length.
 - **Middle volume.** It takes the template's length and its (shifted) part length. The NZB size must lie in
   `[len, len + len/16]`, and a par2 length, when given, must equal `len`.
-- **Last volume (RAR 5.0 only).** Its part is what is left of the member. The par2 length must fit
-  `rar5_last_volume_len(head_len, part_len, template tail)` ([uniform volumes](uniform-volumes.md)). That is either
-  the padded "framed" length or the "bare" length, which ends at the end block. Without that proof, a member stored
-  after the part would be lost without a word. The NZB size gets a further 1024 bytes of slack.
+- **Last volume (RAR 5.0 only).** Its part is what is left of the member, and no more than a middle volume's part
+  (`LastTooLarge`). The par2 length must fit `rar5_last_volume_len(head_len, part_len, template tail)`
+  ([uniform volumes](uniform-volumes.md)). That is either the padded "framed" length or the "bare" length, which
+  ends at the end block. Without that proof, a member stored after the part would be lost without a word. The NZB
+  size gets a further 1024 bytes of slack.
+- **The parts must add up.** When a readable volume closes the member, the parts up to it (dead ones included) must
+  equal the member's size, and they may never exceed it. Otherwise planning stops with `MemberSizeMismatch` and drops
+  every plan made so far. Past an `Unknown` volume the sum cannot be checked, so the plans before it rest on the
+  parts read so far.
+- While the member is open, every readable volume after the first must continue it (split-before), including the
+  one right after a dead volume.
 - RAR 1.5 to 4.x last volumes are refused, because their part must carry the whole file's checksum. A dead volume
   that would close the member while it is not the listed last volume, or that comes after the member ended, is
   refused (`MayBeLast`).
@@ -86,8 +93,8 @@ A `DeadVolumePlan` gives:
 
 A middle part normally goes Virtual without a CRC32. The volume can then be handed to the extractor before every
 borrowed byte has arrived. Ranges still missing read as holes and are patched later, and the head never changes.
-When an exact rebuild is refused, or its layout differs from the plan's, `frame_dead_volume` falls back to Virtual
-and reports `ExactRefused(kind)`.
+When an exact rebuild is refused, its layout differs from the plan's, or it does not read back, `frame_dead_volume`
+falls back to Virtual and reports `ExactRefused(kind)` (`PlanDiffers`, `ReadBack` or the rebuild's own refusal).
 
 ## What is verified, and what the caller vouches for
 
@@ -96,7 +103,7 @@ for the part. The read must:
 
 - pass every header CRC32, and reach the end header;
 - give the dead volume's number and the right "more volumes" flag;
-- list exactly one file, whose base name is the member's;
+- list exactly one file, with the member's full name and unpacked size;
 - show that file stored, not encrypted, not a directory;
 - show it split-before, and split-after exactly when the volume is not the last;
 - show the planned part length, starting right after the head;
@@ -122,9 +129,11 @@ CRC32 (`whole_file_crc32` over every part, in order).
 | `LastNeedsPar2Len`, `LastLenMismatch { par2_len, framed, bare }` | the last volume without a fitting par2 length |
 | `NzbSizeMisfit { listed, expected }`, `ExactLenMisfit { exact, expected }` | the listed size does not fit a volume like its sibling |
 | `PastMemberEnd { end, member_size }` | it would end past the member's end |
-| `MoreThanMember { index }` | the readable volumes up to it hold more than the member |
+| `MoreThanMember { index }` | the readable volumes up to it hold more than the member, before any dead volume was planned |
+| `MemberSizeMismatch { index, parts, member_size }` | the parts, dead ones included, add up to more than the member, or to less when a readable volume closes it. Every plan made before is dropped: their placements rest on those sums |
+| `LastTooLarge { index, part_len, max }` | a dead last volume would hold more than a middle volume's part: rar never writes one larger, so volumes are missing |
 | `Rar4LastVolume`, `MixedVersions` | a RAR 1.5-4.x last volume, or volumes of two formats |
-| `Inconsistent { index, what }` | impossible readable values: a part past its volume's end, a first volume continuing a member, overflowing sums |
+| `Inconsistent { index, what }` | impossible readable values: a part past its volume's end, a first volume continuing a member, a later volume not continuing it while it is open, overflowing sums |
 
 `FrameRefusal`:
 
@@ -132,7 +141,7 @@ CRC32 (`whole_file_crc32` over every part, in order).
 |---|---|
 | `UnsupportedVersion` | not RAR 5.0 |
 | `TemplateChanged` | the template's bytes are not the lengths its plan recorded, or its file header's data size differs: the sibling changed |
-| `Template(TemplateFault)` | `NoSignature`, `Truncated`, `Corrupt`, `EncryptedHeaders`, `NoMainHeader`, `MainHeaderNoVolumeNumber`, `MainHeaderWithData`, `VolumeNumber` (not the template's index), `DataBeforeFile`, `NoFileHeader`, `FileHeaderNotAtPart`, `NotAFile`, `CompressedPart`, `EncryptedPart`, `NotCrc32`, `FileAfterPart`, `NoEndHeader` |
+| `Template(TemplateFault)` | `NoSignature`, `Truncated`, `Corrupt`, `EncryptedHeaders`, `NoMainHeader`, `MainHeaderNoVolumeNumber`, `MainHeaderWithData`, `VolumeNumber` (not the template's index), `DataBeforeFile`, `NoFileHeader`, `FileHeaderNotAtPart`, `NotAFile`, `CompressedPart`, `EncryptedPart`, `NotCrc32`, `Redirection` (a symbolic or hard link record), `FileAfterPart`, `NoEndHeader` |
 | `LastVolumeIncomplete`, `LastVolumeNeedsCrc` | a last volume before every earlier part is complete, or without the whole file's CRC32 |
 | `BorrowedLengthDiffers { planned, given }` | the borrowed data's length is not the plan's |
 | `Overflow` | the frame's length overflows |

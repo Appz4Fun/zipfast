@@ -531,7 +531,8 @@ fn every_plan_stop_is_reported() {
     let mut s = base.clone();
     s[3] = VolumeState::Readable(rv(1000, 60, 900, true, false));
     s[4] = dead();
-    assert_eq!(stop(&s, &member), Some(PlanStop::MayBeLast { index: 4 }));
+    let m_closed = MemberInfo { unpacked_size: 3600, ..member.clone() };
+    assert_eq!(stop(&s, &m_closed), Some(PlanStop::MayBeLast { index: 4 }));
     let m_less = MemberInfo { unpacked_size: 900 * 4 + 10, ..member.clone() };
     let mut s = base.clone();
     s[4] = dead();
@@ -646,6 +647,14 @@ fn hostile_values_never_panic() {
 
 // --- Frame refusals, from synthetic template bytes. ---
 
+/// The synthetic templates' member size: the parts of [`template`]'s set with a 50-byte part.
+const M_SIZE: u64 = 50 * 4 + 1 + 10;
+
+/// The synthetic templates' file: `a/m.mkv`, [`M_SIZE`] bytes.
+fn m_spec(data: &[u8]) -> FileSpec<'_> {
+    FileSpec { size: Some(M_SIZE), ..FileSpec::new("a/m.mkv", data) }
+}
+
 /// A file header block for a `part_len`-byte part, without the part.
 fn file_head(spec: &FileSpec<'_>, part_len: usize, crc: u32) -> Vec<u8> {
     let part = vec![0u8; part_len];
@@ -704,7 +713,7 @@ fn service(kind: u64, data: &[u8]) -> Vec<u8> {
 #[test]
 fn a_synthetic_template_frames_and_keeps_headers_in_front_of_the_file() {
     let data = [0u8; 1];
-    let spec = FileSpec::new("a/m.mkv", &data);
+    let spec = m_spec(&data);
     let frame = frame_of(good_head(&spec), rar_end(true)).unwrap();
     assert_eq!((frame.mode, frame.reason), (FrameMode::Virtual, ModeReason::NoPartCrc));
     // A service header without data in front of the file is copied; behind the part one is dropped.
@@ -724,7 +733,7 @@ fn a_synthetic_template_frames_and_keeps_headers_in_front_of_the_file() {
 #[test]
 fn every_template_fault_is_reported() {
     let data = [0u8; 1];
-    let spec = FileSpec::new("a/m.mkv", &data);
+    let spec = m_spec(&data);
     let t = |f| Err(FrameRefusal::Template(f));
     let good = good_head(&spec);
     let end = rar_end(true);
@@ -774,11 +783,11 @@ fn every_template_fault_is_reported() {
     assert_eq!(frame_of(h, end.clone()), t(TemplateFault::FileHeaderNotAtPart));
     let mut h = SIG.to_vec();
     h.extend(main_block(true, Some(1)));
-    h.extend(file_head(&FileSpec { dir: true, ..FileSpec::new("a/m.mkv", &data) }, 50, 1));
+    h.extend(file_head(&FileSpec { dir: true, ..m_spec(&data) }, 50, 1));
     assert_eq!(frame_of(h, end.clone()), t(TemplateFault::NotAFile));
     let mut h = SIG.to_vec();
     h.extend(main_block(true, Some(1)));
-    h.extend(file_head(&FileSpec { method: 3, ..FileSpec::new("a/m.mkv", &data) }, 50, 1));
+    h.extend(file_head(&FileSpec { method: 3, ..m_spec(&data) }, 50, 1));
     assert_eq!(frame_of(h, end.clone()), t(TemplateFault::CompressedPart));
     let mut crypt = Vec::new();
     vint(1, &mut crypt);
@@ -789,12 +798,12 @@ fn every_template_fault_is_reported() {
     rec.extend(crypt);
     let mut h = SIG.to_vec();
     h.extend(main_block(true, Some(1)));
-    h.extend(file_head(&FileSpec { extra: rec, ..FileSpec::new("a/m.mkv", &data) }, 50, 1));
+    h.extend(file_head(&FileSpec { extra: rec, ..m_spec(&data) }, 50, 1));
     assert_eq!(frame_of(h, end.clone()), t(TemplateFault::EncryptedPart));
     let mut h = SIG.to_vec();
     h.extend(main_block(true, Some(1)));
     let blake = common::blake_record([7; 32]);
-    h.extend(file_head(&FileSpec { extra: blake, no_crc: true, ..FileSpec::new("a/m.mkv", &data) }, 50, 1));
+    h.extend(file_head(&FileSpec { extra: blake, no_crc: true, ..m_spec(&data) }, 50, 1));
     assert_eq!(frame_of(h, end.clone()), t(TemplateFault::NotCrc32));
     let mut tail = file_block(&spec, &[1, 2], 3, true, true);
     tail.extend(rar_end(true));
@@ -807,7 +816,7 @@ fn every_template_fault_is_reported() {
 #[test]
 fn frame_refusals_outside_the_template() {
     let data = [0u8; 1];
-    let spec = FileSpec::new("a/m.mkv", &data);
+    let spec = m_spec(&data);
     let (head, tail, plan, member) = template(good_head(&spec), rar_end(true), 50);
     let input =
         FrameInput { template_head: &head, template_tail: &tail, earlier_parts_complete: true, borrowed_len: None };
@@ -823,8 +832,11 @@ fn frame_refusals_outside_the_template() {
     let other = MemberInfo { name: "other.mkv".into(), ..member.clone() };
     assert_eq!(frame_dead_volume(&plan, &other, &input), Err(FrameRefusal::ReadBack(ReadBack::OtherFile)));
     // The base name is what counts.
-    let moved = MemberInfo { name: "elsewhere\\m.mkv".into(), ..member.clone() };
-    assert!(frame_dead_volume(&plan, &moved, &input).is_ok());
+    // The full name and the unpacked size must be the member's.
+    let moved = MemberInfo { name: "elsewhere/m.mkv".into(), ..member.clone() };
+    assert_eq!(frame_dead_volume(&plan, &moved, &input), Err(FrameRefusal::ReadBack(ReadBack::OtherFile)));
+    let bigger = MemberInfo { unpacked_size: member.unpacked_size + 1, ..member.clone() };
+    assert_eq!(frame_dead_volume(&plan, &bigger, &input), Err(FrameRefusal::ReadBack(ReadBack::OtherFile)));
     // An exact plan whose rebuild refuses falls back to a virtual frame, saying why.
     let exact = DeadVolumePlan {
         mode: FrameMode::Exact,
@@ -890,4 +902,102 @@ fn every_mutation_of_a_real_template_is_refused_or_reads_back() {
     let input =
         FrameInput { template_head: &junk, template_tail: tail, earlier_parts_complete: true, borrowed_len: None };
     assert_eq!(frame_dead_volume(&plan, &member, &input), Err(FrameRefusal::Template(TemplateFault::NoSignature)));
+}
+
+// --- Review findings: wrong placements and untrusted template records. ---
+
+#[test]
+fn parts_that_do_not_add_up_to_the_member_drop_every_plan() {
+    // The member is one byte larger than the parts: the closing volume ends short.
+    let (mut s, mut member) = values(5, 400);
+    s[2] = dead();
+    member.unpacked_size += 1;
+    let plans = plan_dead_volumes(&s, &member, &PlanOptions::default());
+    assert_eq!(plans.stop, Some(PlanStop::MemberSizeMismatch { index: 4, parts: 4000, member_size: 4001 }));
+    assert!(plans.plans.is_empty());
+    // One byte smaller: the parts run past it after a dead volume was planned.
+    let (mut s, mut member) = values(5, 400);
+    s[2] = dead();
+    member.unpacked_size -= 1;
+    let plans = plan_dead_volumes(&s, &member, &PlanOptions::default());
+    assert_eq!(plans.stop, Some(PlanStop::MemberSizeMismatch { index: 4, parts: 4000, member_size: 3999 }));
+    assert!(plans.plans.is_empty());
+    // A readable volume closing the member early, before any dead one.
+    let (mut s, member) = values(5, 400);
+    s[2] = VolumeState::Readable(rv(1000, 60, 900, true, false));
+    assert_eq!(stop(&s, &member), Some(PlanStop::MemberSizeMismatch { index: 2, parts: 2700, member_size: 4000 }));
+    // When they do add up, the plan stands.
+    let (mut s, member) = values(5, 400);
+    s[2] = dead();
+    let plans = plan_dead_volumes(&s, &member, &PlanOptions::default());
+    assert_eq!((plans.stop, plans.plans.len()), (None, 1));
+}
+
+#[test]
+fn a_dead_last_volume_holds_no_more_than_a_middle_one() {
+    let set = vec![
+        VolumeState::Readable(rv(1000, 50, 900, false, true)),
+        VolumeState::Readable(rv(1000, 60, 900, true, true)),
+        VolumeState::Dead(DeadVolume { exact_len: Some(60 + 998_200 + 40), nzb_size: None, part_crc: Some(1) }),
+    ];
+    let member = MemberInfo { name: "m.mkv".into(), unpacked_size: 1_000_000, ..Default::default() };
+    let plans = plan_dead_volumes(&set, &member, &PlanOptions::default());
+    assert_eq!(plans.stop, Some(PlanStop::LastTooLarge { index: 2, part_len: 998_200, max: 900 }));
+    assert!(plans.plans.is_empty());
+    // Exactly a middle volume's part is allowed.
+    let member = MemberInfo { unpacked_size: 2700, ..member };
+    let set = [
+        &set[..2],
+        &[VolumeState::Dead(DeadVolume { exact_len: Some(60 + 900 + 8), nzb_size: None, part_crc: Some(1) })],
+    ]
+    .concat();
+    let plans = plan_dead_volumes(&set, &member, &PlanOptions::default());
+    assert_eq!((plans.stop, plans.plans[0].part_len), (None, 900));
+}
+
+#[test]
+fn a_later_volume_must_continue_the_open_member() {
+    let (mut s, member) = values(5, 400);
+    s[1] = VolumeState::Readable(rv(1000, 60, 900, false, true));
+    s[2] = dead();
+    assert!(matches!(stop(&s, &member), Some(PlanStop::Inconsistent { index: 1, .. })));
+    // Right after a dead volume too, and the plan before it is dropped.
+    let (mut s, member) = values(5, 400);
+    s[2] = dead();
+    s[3] = VolumeState::Readable(rv(1000, 60, 900, false, true));
+    let plans = plan_dead_volumes(&s, &member, &PlanOptions::default());
+    assert!(matches!(plans.stop, Some(PlanStop::Inconsistent { index: 3, .. })), "{:?}", plans.stop);
+    assert!(plans.plans.is_empty());
+}
+
+#[test]
+fn a_template_naming_another_file_or_linking_elsewhere_is_refused() {
+    let data = [0u8; 1];
+    // Another directory, the same base name.
+    let other = FileSpec { size: Some(M_SIZE), ..FileSpec::new("zz/m.mkv", &data) };
+    assert_eq!(frame_of(good_head(&other), rar_end(true)), Err(FrameRefusal::ReadBack(ReadBack::OtherFile)));
+    // Another unpacked size.
+    let other = FileSpec { size: Some(123_456_789), ..FileSpec::new("a/m.mkv", &data) };
+    assert_eq!(frame_of(good_head(&other), rar_end(true)), Err(FrameRefusal::ReadBack(ReadBack::OtherFile)));
+    // A redirection record: a symbolic link (type 1) and a hard link (type 4).
+    for kind in [1u8, 4] {
+        let mut rec = vec![5u8, kind, 0, 6];
+        rec.extend_from_slice(b"target");
+        let mut extra = vec![rec.len() as u8];
+        extra.extend(rec);
+        let spec = FileSpec { extra, ..m_spec(&data) };
+        assert_eq!(
+            frame_of(good_head(&spec), rar_end(true)),
+            Err(FrameRefusal::Template(TemplateFault::Redirection)),
+            "{kind}"
+        );
+    }
+    // A harmless record (high precision times) is kept.
+    let mut rec = vec![3u8, 0x3];
+    rec.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+    let mut extra = vec![rec.len() as u8];
+    extra.extend(rec.iter());
+    let spec = FileSpec { extra, ..m_spec(&data) };
+    let frame = frame_of(good_head(&spec), rar_end(true)).unwrap();
+    assert!(frame.head.windows(rec.len()).any(|w| w == rec));
 }

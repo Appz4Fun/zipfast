@@ -37,8 +37,8 @@ use std::task::{Context, Poll, Waker};
 use super::frame::{MainHeader, end_of_archive, put_vint_min, read_block, read_vint, vint_len};
 use super::volume_headers::{PartHashes, TargetVolume, VolumeHeadersError, rebuild_volume_headers};
 use super::{
-    FHEXTRA_CRYPT, FHEXTRA_HASH, FHFL_CRC32, FHFL_DIRECTORY, FHFL_UTIME, HEAD_CRYPT, HEAD_END, HEAD_FILE, HEAD_MAIN,
-    HEAD_SERVICE, HFL_EXTRA, HFL_SPLIT_AFTER, HFL_SPLIT_BEFORE, RarFormat, SIGNATURE,
+    FHEXTRA_CRYPT, FHEXTRA_HASH, FHEXTRA_REDIR, FHFL_CRC32, FHFL_DIRECTORY, FHFL_UTIME, HEAD_CRYPT, HEAD_END,
+    HEAD_FILE, HEAD_MAIN, HEAD_SERVICE, HFL_EXTRA, HFL_SPLIT_AFTER, HFL_SPLIT_BEFORE, RarFormat, SIGNATURE,
 };
 use crate::map::{LastVolumeFit, MapFormat, MapMethod, MapOptions, VolumeEnd, VolumeMapBuilder, rar5_last_volume_len};
 use crate::progressive::{ProgressiveResult, RangeRead, RangeSource, SourceId, SourceInfo, SourceLength};
@@ -89,7 +89,7 @@ pub struct DeadVolume {
 /// The member the set stores, from the first volume's headers.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MemberInfo {
-    /// The member's name as stored. Only its base name is compared.
+    /// The member's name as stored. The framed file header must carry exactly this name.
     pub name: String,
     /// The member's full unpacked size. Stored, so also the sum of its parts.
     pub unpacked_size: u64,
@@ -182,6 +182,8 @@ pub enum ExactRefusal {
     Io,
     /// The rebuilt frame's head, tail or part length is not the plan's.
     PlanDiffers,
+    /// The rebuilt frame does not read back as planned.
+    ReadBack,
 }
 
 impl From<&VolumeHeadersError> for ExactRefusal {
@@ -259,6 +261,13 @@ pub enum PlanStop {
     PastMemberEnd { index: usize, end: u64, member_size: u64 },
     /// The volumes up to `index` hold more than the member.
     MoreThanMember { index: usize },
+    /// The parts up to readable volume `index` add up to `parts` bytes, which contradicts the member's
+    /// `member_size`: more than it, or less when that volume closes the member. Every plan made before is dropped,
+    /// since its placement rests on those sums.
+    MemberSizeMismatch { index: usize, parts: u64, member_size: u64 },
+    /// Dead last volume `index` would hold `part_len` bytes, more than a middle volume's `max`: rar never writes a
+    /// last volume larger than a middle one, so volumes are missing from the set.
+    LastTooLarge { index: usize, part_len: u64, max: u64 },
     /// Volume `index` is a RAR 1.5 to 4.x last volume: its part must carry the whole file's checksum.
     Rar4LastVolume { index: usize },
     /// Volume `index` is not of the first volume's format.
@@ -301,6 +310,14 @@ impl std::fmt::Display for PlanStop {
                 write!(f, "volume {} would end at {end}, past the member's end at {member_size}", index + 1)
             }
             Self::MoreThanMember { index } => write!(f, "the volumes up to {} hold more than the member", index + 1),
+            Self::MemberSizeMismatch { index, parts, member_size } => write!(
+                f,
+                "the parts up to volume {} add up to {parts} bytes, not the member's {member_size}",
+                index + 1
+            ),
+            Self::LastTooLarge { index, part_len, max } => {
+                write!(f, "volume {} would be the last with {part_len} bytes, more than a middle's {max}", index + 1)
+            }
             Self::Rar4LastVolume { index } => write!(f, "volume {} is a RAR 1.5-4.x last volume", index + 1),
             Self::MixedVersions { index } => write!(f, "volume {} is of another RAR version", index + 1),
             Self::Inconsistent { index, what } => write!(f, "volume {}'s headers are impossible: {what}", index + 1),
@@ -414,13 +431,31 @@ fn plan_into(
                     // Past the member's last part: another member's volume, nothing of this one.
                     continue;
                 }
+                if index > 0 && !v.split_before {
+                    return Err(unproven(
+                        plans,
+                        PlanStop::Inconsistent { index, what: "a later volume's part does not continue the member" },
+                    ));
+                }
+                ended = !v.split_after;
+                if blocked.is_some() {
+                    // An unknown volume's part is missing from the sum: it can no longer be checked. No dead volume
+                    // is planned past it either.
+                    continue;
+                }
                 offset = offset
                     .checked_add(v.part_len)
                     .ok_or(PlanStop::Inconsistent { index, what: "the parts' sum overflows" })?;
-                if offset > size {
+                if offset > size && plans.is_empty() {
                     return Err(PlanStop::MoreThanMember { index });
                 }
-                ended = !v.split_after;
+                if offset > size || (ended && offset != size) {
+                    // The parts do not add up to the member: every dead placement made so far is unproven.
+                    return Err(unproven(
+                        plans,
+                        PlanStop::MemberSizeMismatch { index, parts: offset, member_size: size },
+                    ));
+                }
             }
             VolumeState::Unknown => {
                 blocked.get_or_insert(index);
@@ -451,6 +486,12 @@ fn plan_into(
         }
     }
     Ok(())
+}
+
+/// Drops every plan made so far (their placements rest on sums now shown wrong) and returns `stop`.
+fn unproven(plans: &mut Vec<DeadVolumePlan>, stop: PlanStop) -> PlanStop {
+    plans.clear();
+    stop
 }
 
 fn check_readable(index: usize, v: &ReadableVolume) -> Result<(), PlanStop> {
@@ -668,6 +709,9 @@ fn plan_last(
 ) -> Result<DeadVolumePlan, PlanStop> {
     let l = t.layout;
     let part_len = size - offset; // offset < size: checked by the caller
+    if part_len > l.part_len {
+        return Err(PlanStop::LastTooLarge { index, part_len, max: l.part_len });
+    }
     let par2_len = dead.exact_len.ok_or(PlanStop::LastNeedsPar2Len { index })?;
     let lens = rar5_last_volume_len(l.part_start, part_len, l.tail_len);
     let mismatch = PlanStop::LastLenMismatch { index, par2_len, framed: lens.framed, bare: lens.bare };
@@ -781,6 +825,8 @@ pub enum TemplateFault {
     EncryptedPart,
     /// The part's hash is not CRC32 (a BLAKE2sp record).
     NotCrc32,
+    /// The file header has a redirection record (a symbolic or hard link, a junction): not the member's data.
+    Redirection,
     /// A file header follows the part.
     FileAfterPart,
     /// No end of archive header follows the part.
@@ -795,7 +841,7 @@ pub enum ReadBack {
     DoesNotRead,
     /// It lists no file.
     NoFile,
-    /// It lists another file, or more than one.
+    /// It lists another file (a name or unpacked size other than the member's), or more than one.
     OtherFile,
     /// The file is compressed, encrypted or a directory.
     NotStored,
@@ -962,6 +1008,7 @@ impl<'a> FileHeader<'a> {
             match kind {
                 FHEXTRA_CRYPT => return Err(fault(TemplateFault::EncryptedPart)),
                 FHEXTRA_HASH => return Err(fault(TemplateFault::NotCrc32)),
+                FHEXTRA_REDIR => return Err(fault(TemplateFault::Redirection)),
                 _ => {}
             }
             q = rec_end;
@@ -1083,7 +1130,7 @@ fn parse_template<'a>(head: &'a [u8], tail: &[u8], plan: &DeadVolumePlan) -> Res
 ///
 /// An [`FrameMode::Exact`] plan is rebuilt with [`super::rebuild_volume_headers`]; when that refuses, or its
 /// result is not the plan's layout, the frame is built [`FrameMode::Virtual`] instead and says why
-/// ([`ModeReason::ExactRefused`]). The part bytes are never seen: the caller vouches for them.
+/// ([`ModeReason::ExactRefused`]), also when the exact frame does not read back. The part bytes are never seen: the caller vouches for them.
 pub fn frame_dead_volume(
     plan: &DeadVolumePlan,
     member: &MemberInfo,
@@ -1115,10 +1162,10 @@ pub fn frame_dead_volume(
     let mut reason = plan.reason;
     if plan.mode == FrameMode::Exact {
         match exact(plan, input) {
-            Ok(frame) => {
-                verify(&frame, plan, member)?;
-                return Ok(frame);
-            }
+            Ok(frame) => match verify(&frame, plan, member) {
+                Ok(()) => return Ok(frame),
+                Err(_) => reason = ModeReason::ExactRefused(ExactRefusal::ReadBack),
+            },
             Err(why) => reason = ModeReason::ExactRefused(why),
         }
     }
@@ -1228,10 +1275,6 @@ impl RangeSource for ZeroPart {
     }
 }
 
-fn base_name(name: &str) -> &str {
-    name.rsplit(['/', '\\']).next().unwrap_or(name)
-}
-
 /// Reads `frame` back through the RAR 5.0 header reader and checks what the spec requires of it.
 fn verify(frame: &DeadVolumeFrame, plan: &DeadVolumePlan, member: &MemberInfo) -> Result<(), FrameRefusal> {
     let read_back = FrameRefusal::ReadBack;
@@ -1257,7 +1300,7 @@ fn verify(frame: &DeadVolumeFrame, plan: &DeadVolumePlan, member: &MemberInfo) -
         [file] => file,
         _ => return Err(read_back(ReadBack::OtherFile)),
     };
-    if file.name.as_deref().map(base_name) != Some(base_name(&member.name)) {
+    if file.name.as_deref() != Some(member.name.as_str()) || file.unpacked_size != Some(member.unpacked_size) {
         return Err(read_back(ReadBack::OtherFile));
     }
     if file.is_dir || file.encrypted || file.method != MapMethod::Stored {
