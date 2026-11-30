@@ -447,15 +447,16 @@ fn planted_block_streams_are_rejected_by_the_overlap_proof() {
     }
     let start = text.len() as u64;
     let end = start + region.len() as u64;
-    let mut trials = 0;
+    let mut rejected = 0;
     for target in [start + 80_000, start + 120_000, end, end + 30_000, end + 100_000] {
         let options = RestartOptions { search: 256 * 1024, ..Default::default() };
         let r = exact(&packed, &plain, target, &options, "plants");
-        trials += r.trials;
+        rejected += r.rejected;
         assert!(!headers.contains(&r.restart_bit), "target {target}: restarted at a plant's header");
         assert!(r.candidates > 0);
     }
-    assert!(trials > 5, "plants were never tried ({trials} trials)");
+    // the plants decode to text found earlier, so they reach the overlap proof, and fail it there
+    assert!(rejected >= 5, "plants never reached the overlap proof ({rejected} proofs rejected)");
 }
 
 /// Known plaintext that is not the entry's: no restart is ever accepted, wherever the difference lies.
@@ -530,6 +531,8 @@ fn a_counting_reader_sees_only_the_search_region_and_the_rest() {
             let options = RestartOptions { search, ..Default::default() };
             let e = entry(&packed, &plain);
             let mut p = plan(&e, target, &options);
+            let first_region = p.estimate - p.fetch_from;
+            let mut retries = 0u32;
             // a region holding no block start is widened, as a caller would
             let (run, r) = loop {
                 let run = run_plan(&packed, &e, &plain, &p, &options);
@@ -538,14 +541,19 @@ fn a_counting_reader_sees_only_the_search_region_and_the_rest() {
                         let r = r.clone();
                         break (run, r);
                     }
-                    Err(RestartError::NotFound { retry: Some(wider), .. }) => p = *wider,
+                    Err(RestartError::NotFound { retry: Some(wider), .. }) => {
+                        p = *wider;
+                        retries += 1;
+                    }
                     Err(e) => panic!("search {search}, target {target}: {e:?}"),
                 }
             };
             assert!(run.out == plain[target as usize..]);
             let region = run.plan.estimate - run.plan.fetch_from;
             let rest = packed.len() as u64 - run.plan.estimate;
-            assert!(region <= search.max(p.estimate - p.fetch_from));
+            // each widening multiplies the region by four (from at least 4 KiB)
+            assert!(first_region <= search);
+            assert!(region <= first_region.max(4096) * 4u64.pow(retries), "search {search}, {retries} retries");
             assert_eq!(run.read, region + rest, "search {search}, target {target}");
             assert_eq!(r.fetched.end - r.fetched.start, run.read);
         }
@@ -765,4 +773,225 @@ fn a_zip_deflate_member_hands_over_through_open_at() {
     let junk = vec![0u8; packed.len() - plan.fetch_from as usize];
     let r = complete_deflate(&map, &plan, &junk[..], 0, &plain[..1_000_000], &mut Vec::new(), &Default::default());
     assert!(matches!(r, Err(OpenAtError::Deflate(RestartError::NotFound { .. }))), "{r:?}");
+}
+
+// ---- review findings: misaligned repeats, known_base above 0, unbudgeted work ----
+
+/// Plaintext R repeated 400 KB later (beyond any window, so compressed afresh): a block start inside the first copy
+/// fits the second copy too. With the plaintext known only from inside the second copy (or the offsets limited to
+/// it), the second copy's offset passes the overlap proof. No such restart may be accepted: the stream must end at
+/// the entry's size, a fit below the offsets tried makes the candidate ambiguous, and an unprovable CRC32 is refused.
+#[test]
+fn a_block_that_fits_a_later_repeat_is_never_accepted() {
+    let mut rng = Rng(1);
+    let w1 = words(&mut rng, 200_000);
+    let rr = words(&mut Rng(2), 300_000);
+    let n = noise(&mut rng, 100_000);
+    let t = words(&mut rng, 150_000);
+    let plain = [&w1[..], &rr, &n, &rr, &t].concat();
+    let packed = deflate(&plain, 6);
+    // where each output offset lies in the packed stream, roughly (flate2's progress in 4 KiB steps)
+    let mut d = flate2::Decompress::new(false);
+    let mut pos_of = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    let mut inp = 0usize;
+    loop {
+        let before = d.total_in();
+        let st = d.decompress(&packed[inp..], &mut buf, flate2::FlushDecompress::None).unwrap();
+        inp += (d.total_in() - before) as usize;
+        pos_of.push((d.total_out(), d.total_in()));
+        if st == flate2::Status::StreamEnd {
+            break;
+        }
+    }
+    let packed_at = |o: u64| pos_of.iter().find(|&&(out, _)| out >= o).unwrap().1;
+    let (s1, s2, size) = (200_000u64, 600_000u64, plain.len() as u64);
+    let e = entry(&packed, &plain);
+    let mut accepted = 0;
+    let mut below = 0;
+    for (kb, target, crc_known, allow) in [
+        (s2, size - 3 * 65_536, true, false),
+        (s2, size - 4 * 65_536, true, true),
+        (s2, size - 3 * 65_536, false, true),
+        (0, size - 3 * 65_536, false, true),
+        (0, size - 3 * 65_536, true, false),
+    ] {
+        for est_out in (s1 + 100_000..s1 + 300_000).step_by(20_000) {
+            let mut opts = RestartOptions {
+                estimate: Some(packed_at(est_out)),
+                search: 60_000,
+                allow_unproven: allow,
+                ..Default::default()
+            };
+            if kb == 0 {
+                // offsets limited to inside the second copy, as a known_base there does
+                opts.max_redecode = target - (s2 + 32_768);
+            }
+            let p = plan(&e, target, &opts);
+            let e2 = DeflateEntry { crc32: if crc_known { e.crc32 } else { None }, ..e };
+            let mut out = Vec::new();
+            let r = restart(
+                &e2,
+                &p,
+                &packed[p.fetch_from as usize..],
+                kb,
+                &plain[kb as usize..target as usize],
+                &mut out,
+                &opts,
+            );
+            if kb > 0 && !allow {
+                assert!(matches!(r, Err(RestartError::Unproven)), "{r:?}");
+                assert!(out.is_empty());
+                continue;
+            }
+            if kb == 0 {
+                // the first copy's fit lies below the offsets tried: the candidate is ambiguous, refused while
+                // searching (without that check it was accepted, then failed the size at the end)
+                match &r {
+                    Err(RestartError::NotFound { ambiguous, .. }) => below += ambiguous,
+                    other => panic!("kb 0 est_out {est_out}: {other:?}"),
+                }
+            }
+            if let Ok(r) = r {
+                assert!(out == plain[target as usize..], "kb {kb} est_out {est_out}: wrong restart at {}", r.output);
+                accepted += 1;
+            }
+        }
+    }
+    // (every candidate here lies in the first copy: none is a usable restart for these targets)
+    assert_eq!(accepted, 0);
+    assert!(below > 0, "no candidate was found ambiguous below the offsets tried");
+}
+
+/// Known plaintext from above 0: with the prefix's CRC32 the entry is proven; without it the restart is refused
+/// unless explicitly allowed, and then reported unproven. A fallback to the entry's first block compares only the
+/// output inside the known plaintext (it once underflowed there).
+#[test]
+fn known_plaintext_from_above_zero_needs_the_prefix_crc() {
+    let plain = mixed(0x5EED_000A, 1_200_000);
+    let packed = deflate(&plain, 6);
+    let e = entry(&packed, &plain);
+    let (kb, target) = (300_000u64, 900_000u64);
+    let known = &plain[kb as usize..target as usize];
+    let widen = |opts: &RestartOptions, out: &mut Vec<u8>| {
+        let mut p = plan(&e, target, opts);
+        loop {
+            out.clear();
+            match restart(&e, &p, &packed[p.fetch_from as usize..], kb, known, out, opts) {
+                Err(RestartError::NotFound { retry: Some(wider), .. }) => p = wider,
+                other => return other,
+            }
+        }
+    };
+    let mut out = Vec::new();
+    let with = RestartOptions { prefix_crc: Some(crc32fast::hash(&plain[..kb as usize])), ..small_search() };
+    let r = widen(&with, &mut out).unwrap();
+    assert_eq!(r.crc, CrcProof::Proven);
+    assert!(out == plain[target as usize..]);
+    assert!(r.output >= kb + 32_768);
+    // a wrong prefix CRC32: refused
+    let wrong = RestartOptions { prefix_crc: Some(1), ..small_search() };
+    assert!(matches!(widen(&wrong, &mut out), Err(RestartError::Crc { .. })));
+    // without it: refused before reading anything, unless allowed
+    let mut reader = Counting { inner: &packed[..], count: 0 };
+    let p = plan(&e, target, &small_search());
+    let r = restart(&e, &p, &mut reader, kb, known, &mut out, &small_search());
+    assert!(matches!(r, Err(RestartError::Unproven)), "{r:?}");
+    assert_eq!(reader.count, 0);
+    let allowed = RestartOptions { allow_unproven: true, ..small_search() };
+    let r = widen(&allowed, &mut out).unwrap();
+    assert_eq!(r.crc, CrcProof::Unproven);
+    assert!(out == plain[target as usize..]);
+    // the entry's first block as the fallback, with the known plaintext from above 0 (a 300 KB stream)
+    let small = mixed(0x5EED_000B, 300_000);
+    let packed = deflate(&small, 6);
+    let e = entry(&packed, &small);
+    let opts = RestartOptions { prefix_crc: Some(crc32fast::hash(&small[..110_000])), ..RestartOptions::default() };
+    let p = plan(&e, 200_000, &opts);
+    assert_eq!(p.fetch_from, 0);
+    let mut out = Vec::new();
+    let r = restart(&e, &p, &packed[..], 110_000, &small[110_000..200_000], &mut out, &opts);
+    match r {
+        Ok(r) => {
+            assert_eq!(r.crc, CrcProof::Proven);
+            assert!(out == small[200_000..]);
+        }
+        Err(RestartError::NotFound { .. }) => {}
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+/// A search region of nothing but empty fixed blocks (each only an end-of-block code) is charged for the packed
+/// bytes and blocks it decodes: it ends within its budget instead of decoding the region again from every bit.
+#[test]
+fn empty_blocks_are_charged_and_capped() {
+    let region = 64 * 1024;
+    let mut w = BitWriter::default();
+    while w.bytes.len() < region + 300_000 {
+        w.put(0, 1);
+        w.put(1, 2);
+        w.put(0, 7);
+    }
+    let packed = w.finish();
+    let size = 100_000_000u64;
+    let e = DeflateEntry { packed_size: packed.len() as u64, size, crc32: Some(0) };
+    let known = vec![0u8; 1_000_000];
+    for work in [RestartOptions::default().work, 20_000_000] {
+        let o = RestartOptions { estimate: Some(region as u64), search: region as u64, work, ..Default::default() };
+        let p = plan(&e, 1_000_000, &o);
+        let started = std::time::Instant::now();
+        let r = restart(&e, &p, &packed[p.fetch_from as usize..], 0, &known, &mut Vec::new(), &o);
+        assert!(matches!(r, Err(RestartError::NotFound { .. })), "{r:?}");
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+}
+
+/// Plaintext of zeros with sparse ones, and a stored block that nearly fits it everywhere: every near fit is charged
+/// for the bytes compared, so a small budget runs out instead of comparing for seconds.
+#[test]
+fn failed_fits_are_charged() {
+    let n = 9usize << 20;
+    let mut plain = vec![0u8; n];
+    for i in (0..n).step_by(4096) {
+        plain[i] = 1;
+    }
+    for i in (n - 70_000..n).step_by(32) {
+        plain[i] = 1;
+    }
+    // one stored block: 8191 zeros then a 1 (not final), then zero filler
+    let mut packed = vec![0u8];
+    packed.extend_from_slice(&8192u16.to_le_bytes());
+    packed.extend_from_slice(&(!8192u16).to_le_bytes());
+    packed.extend(std::iter::repeat_n(0u8, 8191));
+    packed.push(1);
+    packed.extend(std::iter::repeat_n(0u8, 20_000));
+    let e = DeflateEntry { packed_size: packed.len() as u64, size: n as u64 + 100, crc32: Some(0) };
+    let o = RestartOptions { estimate: Some(4096), search: 4096, work: 20_000_000, ..Default::default() };
+    let p = plan(&e, n as u64, &o);
+    let started = std::time::Instant::now();
+    let r = restart(&e, &p, &packed[p.fetch_from as usize..], 0, &plain, &mut Vec::new(), &o);
+    assert!(matches!(r, Err(RestartError::NotFound { exhausted: true, .. })), "{r:?}");
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}
+
+/// A caller-built plan whose fetch_from lies past its estimate widens without underflow, and a region larger than
+/// one search holds is cut (and reported as cut, with no wider retry).
+#[test]
+fn plans_are_checked_and_regions_capped() {
+    let odd = DeflatePlan { target: 10, estimate: 5, fetch_from: 9 };
+    assert!(odd.widened().is_some());
+    let plain = mixed(0x5EED_000C, 1_000_000);
+    let packed = deflate(&plain, 6);
+    let e = entry(&packed, &plain);
+    let target = 900_000;
+    // a work budget of 64 Ki units scans at most 8 KiB of packed bytes
+    let o = RestartOptions { search: 1 << 30, work: 1 << 16, ..Default::default() };
+    let mut p = plan(&e, target, &o);
+    p.fetch_from = 0; // as a caller might build it
+    let mut reader = Counting { inner: &packed[..], count: 0 };
+    let r = restart(&e, &p, &mut reader, 0, &plain[..target as usize], &mut Vec::new(), &o);
+    if let Err(RestartError::NotFound { searched, retry, .. }) = r {
+        assert!(searched.end - searched.start <= 8192, "{searched:?}");
+        assert!(retry.is_none());
+    }
 }

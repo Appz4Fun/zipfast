@@ -177,6 +177,10 @@ let r = loop {
 // r.restart_bit, r.output (r.redecode = target - r.output), r.fetched, r.crc == CrcProof::Proven
 ```
 
+The entry's CRC32 is required by default: without it (or, for plaintext from above 0, without `prefix_crc`) the call
+returns `RestartError::Unproven` before reading anything. `RestartOptions::allow_unproven = true` accepts such a
+restart on the overlap and size alone and reports it as `CrcProof::Unproven`.
+
 Through the map, `open_at` gives `Start::Deflate { plan, donor }` for an unencrypted method-8 entry, with `fetch_from`
 and `spans` covering the packed bytes from the search region to the entry's end, and
 `complete_deflate(&map, &plan, reader, known_base, &known, &mut sink, &RestartOptions)` runs the restart with the
@@ -211,32 +215,43 @@ latest first:
   offset that leaves the overlap before the target back to the first whose 32 KiB window is in the plaintext (or 0),
   at most `max_redecode` (8 MiB) before the target. An offset after that, found in a short scan of the last
   plaintext, makes the candidate **late**: its restart would leave too little overlap. More than `max_alignments` (16)
-  offsets: ambiguous, skipped.
+  offsets: ambiguous, skipped. Each comparison is charged as work up to its first mismatch, failed ones too.
 - **Overlap.** For each offset, a decoder seeded with the 32 KiB before it (`Inflater::seeded`, which refuses a match
   reaching past its seeded window as `Error::Distance`; `Inflater::skip_bits` starts it inside a byte) decodes from
   the candidate and must reproduce the plaintext byte for byte up to the target: at least `min_overlap` (default
   64 KiB, never less than a window plus one byte), so the decoder's whole window is proven output before the target.
-  Exactly one offset must pass; two passing (content that repeats) makes the candidate ambiguous, skipped.
+  Exactly one offset must pass; two passing (content that repeats) makes the candidate ambiguous, skipped. A failed
+  proof counts in `DeflateRestart::rejected`.
+- **Below the offsets tried.** For a winner, the known plaintext below the first offset tried (`[0, lo)`) is scanned
+  for a fit as well (a reference reaching before the plaintext's start counts as agreeing). A fit there means the
+  candidate may belong to an earlier copy of the same text, so it is ambiguous and skipped.
 - **The rest.** The proven decoder goes on from the target to the entry's end into the sink. The output must come
-  out at exactly the entry's size, and the CRC32 of the known prefix (`RestartOptions::prefix_crc` covers output
+  out at exactly the entry's size: a stream that ends early, or produces a byte past the size, is `RestartError::Size`.
+  At the size the decoder keeps stepping and the stream must end there with no more output; it may stop short of its
+  end-of-stream only while still inside the restart's own first block, whose final bit may have been borrowed. The
+  CRC32 of the known prefix (`RestartOptions::prefix_crc` covers output
   before `known_base` when the plaintext does not start at 0) and the decoded rest must equal the entry's; otherwise
   `RestartError::Size` / `Crc`, no restart is accepted, and the sink's bytes must be discarded.
 
 No proven candidate gives `RestartError::NotFound { retry, exhausted, .. }`: `retry` is the plan with a region four
 times as large (`None` once it starts at 0). Nothing is written before a restart is proven.
 
-**Bounds.** Work (bits scanned, plaintext compared, bytes decoded) is counted against `RestartOptions::work` (2^31);
-packed bytes held while searching are bounded by the region plus `ahead` (16 MiB); each candidate decodes at most
-8 KiB without a window and each overlap proof at most `max_redecode`; output is bounded by the entry's size.
+**Bounds.** Work (bits scanned, packed bytes consumed, block headers and dynamic table builds, plaintext compared up
+to the first mismatch, bytes decoded) is counted against `RestartOptions::work` (2^31). Empty blocks are charged too,
+and more than 8 in a row without output reject the candidate (in the windowless decode and in the overlap proof). The
+search region actually held is capped at `work / 8` bytes (at least 4 KiB, at most `MAX_SEARCH`, 256 MiB) below the
+estimate; a capped region is what `NotFound::searched` reports, and it gives no `retry`. Packed bytes held while
+searching are bounded by the region plus `ahead` (16 MiB); each candidate decodes at most 8 KiB without a window and
+each overlap proof at most `max_redecode`; output is bounded by the entry's size.
 
 Measured with `examples/deflate_restart_bench.rs` (release, M4, one thread; 32 MiB of generated text with
 incompressible runs, targets at 10% to 90%, 1 MiB region, the average ratio as estimate):
 
 | level | packed | full inflate | search per target (10/30/50/70/90%) | candidates | proofs | redecoded |
 |---|---|---|---|---|---|---|
-| 1 (one long fixed-code block) | 13.5 MB | 59 ms | 69 / 79 / 84 / 82 / 77 ms | 6-19 | 1 | 66-158 KB |
-| 6 | 8.3 MB | 31 ms | 4 / 26 / 34 / 37 / 16 ms | 1-22 | 1 | 146-512 KB |
-| 9 | 8.0 MB | 29 ms | 2 / 29 / 41 / 38 / 12 ms | 1-25 | 1 | 68-378 KB |
+| 1 (one long fixed-code block) | 13.5 MB | 57 ms | 69 / 79 / 86 / 85 / 82 ms | 6-19 | 1 | 66-158 KB |
+| 6 | 8.3 MB | 31 ms | 4 / 27 / 36 / 42 / 33 ms | 1-22 | 1 | 146-512 KB |
+| 9 | 8.0 MB | 30 ms | 2 / 30 / 43 / 42 / 19 ms | 1-25 | 1 | 68-378 KB |
 
 Packed bytes read were the region plus the rest each time (the whole entry at 10%, where the region reaches its
 start). The search costs about as much CPU as inflating the entry from its start; what it saves is fetching: a
@@ -244,10 +259,13 @@ handover reads the region and the rest, not every packed byte before the target.
 
 **Limits.**
 
-- The overlap and the CRC32 are the proof. The overlap shows the restart reproduces the plaintext over more than a
-  window before the target, so the decoder's state then is the true one, unless the packed bytes carry a second valid
-  stream that decodes to that plaintext (planted on purpose: a stored block holding a Deflate stream of later text
-  ending exactly at the target). Then only the size and the CRC32 at the end catch it, after the sink was written.
+- The overlap proof is necessary, not sufficient. It shows the restart reproduces the plaintext over more than a
+  window before the target, but a block start can also fit text that repeats beyond any window (a later copy of the
+  same text), and the packed bytes can carry a second valid stream that decodes to the plaintext (planted: a stored
+  block holding a Deflate stream of later text). The below-`lo` scan refuses fits it can see in the known plaintext;
+  the end-of-stream rule refuses a restart whose stream does not end exactly at the entry's size; the CRC32 refuses
+  the rest. These last two run at the end, after the sink was written, which is why the CRC32 is required unless
+  `allow_unproven` is set; an unproven restart is only as good as the overlap and the size.
 - An offset before the first one whose window lies in the plaintext is never considered: give the plaintext from 0.
 - Content that repeats beyond 8 KiB (or over the whole overlap) makes candidates ambiguous; long runs of one byte or
   of a short period give none. The restart then lands earlier, or the search reports `NotFound`.

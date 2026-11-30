@@ -55,6 +55,10 @@ pub const SEARCH: u64 = 1 << 20;
 pub const ALIGN_CELLS: usize = 8 * 1024;
 /// Packed bytes past the search region read before the search, so a candidate near its end decodes far enough.
 const LOOKAHEAD: u64 = 256 * 1024;
+/// The largest search region held, whatever the plan or the budget says.
+pub const MAX_SEARCH: u64 = 256 << 20;
+/// Blocks in a row with no output that a candidate may decode: encoders write one or two (a flush), never a run.
+const MAX_EMPTY_BLOCKS: u64 = 8;
 /// Packed bytes read at a time.
 const CHUNK: usize = 64 * 1024;
 /// Output bytes a fixed-block probe decodes before it takes a symbol boundary as settled on the true code stream.
@@ -94,8 +98,13 @@ pub struct RestartOptions {
     /// needs more fails.
     pub ahead: u64,
     /// The CRC32 of the entry's output before `known_base`, when `known_base` is not 0: with it the whole entry is
-    /// proven. Without it (and `known_base` above 0) the result is [`CrcProof::Unproven`].
+    /// proven by its CRC32.
     pub prefix_crc: Option<u32>,
+    /// Accept a restart the entry's CRC32 cannot prove (the entry's CRC32 unknown, or `known_base` above 0 without
+    /// `prefix_crc`): the result is then [`CrcProof::Unproven`], proven only by the overlap and the stream ending at
+    /// the entry's size. Off by default: such a request is refused as [`RestartError::Unproven`] before anything is
+    /// read.
+    pub allow_unproven: bool,
 }
 
 impl Default for RestartOptions {
@@ -109,6 +118,7 @@ impl Default for RestartOptions {
             work: 1 << 31,
             ahead: 16 << 20,
             prefix_crc: None,
+            allow_unproven: false,
         }
     }
 }
@@ -136,7 +146,7 @@ impl DeflatePlan {
         if self.fetch_from == 0 {
             return None;
         }
-        let len = (self.estimate - self.fetch_from).max(4096);
+        let len = self.estimate.saturating_sub(self.fetch_from).max(4096);
         Some(DeflatePlan { fetch_from: self.estimate.saturating_sub(len.saturating_mul(4)), ..*self })
     }
 }
@@ -149,8 +159,18 @@ pub fn plan(entry: &DeflateEntry, target: u64, options: &RestartOptions) -> Defl
         .estimate
         .unwrap_or_else(|| (u128::from(target) * u128::from(packed) / u128::from(entry.size.max(1))) as u64)
         .min(packed);
-    let fetch_from = if target <= min_overlap(options) { 0 } else { estimate.saturating_sub(options.search) };
+    let fetch_from = if target <= min_overlap(options) {
+        0
+    } else {
+        estimate.saturating_sub(options.search.min(search_cap(options)))
+    };
     DeflatePlan { target, estimate, fetch_from }
+}
+
+/// The most packed bytes one search holds and scans: what the work budget can scan (one unit per bit offset), and
+/// at most [`MAX_SEARCH`].
+fn search_cap(options: &RestartOptions) -> u64 {
+    (options.work / 8).clamp(4096, MAX_SEARCH)
 }
 
 fn min_overlap(options: &RestartOptions) -> u64 {
@@ -201,6 +221,8 @@ pub struct DeflateRestart {
     pub ambiguous: u64,
     /// Overlap proofs run.
     pub trials: u64,
+    /// Overlap proofs that failed (the candidate's output stopped matching the plaintext, or it decoded badly).
+    pub rejected: u64,
     /// Work units spent.
     pub work: u64,
     /// Time spent finding and proving the restart (everything before the rest is decoded).
@@ -215,8 +237,13 @@ pub enum RestartError {
     Target { target: u64, size: u64 },
     /// The known plaintext does not cover what the restart needs: plaintext over `needed`.
     NeedMore { needed: Range<u64> },
+    /// The entry's CRC32 could not prove the restart (it is unknown, or the known plaintext starts after 0 without
+    /// [`RestartOptions::prefix_crc`]) and [`RestartOptions::allow_unproven`] is off. Nothing was read.
+    Unproven,
     /// No candidate in the searched packed bytes was proven. `exhausted`: the work budget ran out first. `retry` is
-    /// the plan widened ([`DeflatePlan::widened`]), `None` when the search already started at the entry's start.
+    /// the plan widened ([`DeflatePlan::widened`]), `None` when the search already started at the entry's start or
+    /// the region was cut to what one search holds ([`MAX_SEARCH`], or a work budget's worth). `searched` is the
+    /// region actually searched.
     NotFound { searched: Range<u64>, candidates: u64, ambiguous: u64, exhausted: bool, retry: Option<DeflatePlan> },
     /// Decoding after the accepted restart failed at output offset `output`.
     Decode { output: u64, error: super::Error },
@@ -236,6 +263,7 @@ impl std::fmt::Display for RestartError {
         match self {
             Self::Target { target, size } => write!(f, "target {target} is not inside the entry ({size} bytes)"),
             Self::NeedMore { needed } => write!(f, "known plaintext over {}..{} is needed", needed.start, needed.end),
+            Self::Unproven => write!(f, "the entry's CRC32 cannot prove a restart (no CRC32, or no prefix CRC32)"),
             Self::NotFound { searched, exhausted, .. } => write!(
                 f,
                 "no proven Deflate restart in packed bytes {}..{}{}",
@@ -286,9 +314,16 @@ pub fn restart<R: Read, W: Write>(
     if known_base > target || known_end < target {
         return Err(RestartError::NeedMore { needed: known_base.min(target)..target });
     }
+    let provable = entry.crc32.is_some() && (known_base == 0 || options.prefix_crc.is_some());
+    if !provable && !options.allow_unproven {
+        return Err(RestartError::Unproven);
+    }
     let known = &known[..(target - known_base) as usize];
     let started = std::time::Instant::now();
-    let search_len = plan.estimate - plan.fetch_from;
+    // the region searched: the plan's, cut to what one search holds (the bytes before it are read and dropped)
+    let search_from = plan.fetch_from.max(plan.estimate.saturating_sub(search_cap(options)));
+    let searched = DeflatePlan { fetch_from: search_from, ..*plan };
+    let search_len = plan.estimate - search_from;
     let cap = search_len.saturating_add(LOOKAHEAD.max(options.ahead));
     let mut s = Search {
         held: Held {
@@ -312,16 +347,17 @@ pub fn restart<R: Read, W: Write>(
         hist: [0; 256],
         stats: Stats::default(),
     };
+    s.held.skip(search_from - plan.fetch_from)?;
     s.held.fill(usize::try_from(search_len.saturating_add(LOOKAHEAD)).unwrap_or(usize::MAX))?;
-    let found = match s.find(plan) {
+    let found = match s.find(&searched) {
         Ok(Some(found)) => found,
         Ok(None) | Err(Halt::Budget) => {
             return Err(RestartError::NotFound {
-                searched: plan.search(),
+                searched: searched.search(),
                 candidates: s.stats.candidates,
                 ambiguous: s.stats.ambiguous,
                 exhausted: s.work > options.work,
-                retry: plan.widened(),
+                retry: if search_from == plan.fetch_from { plan.widened() } else { None },
             });
         }
         Err(Halt::Io(e)) => return Err(e.into()),
@@ -342,17 +378,18 @@ pub fn restart<R: Read, W: Write>(
         }
         sink.write_all(produced)?;
         crc.update(produced);
-        // The entry's size ends the output: the restart's header bit for "final" may be a guess (a fixed block
-        // restarted at a symbol boundary borrows its header from the bits before), so it is not trusted.
         if step.done || pos == entry.size {
+            if pos != entry.size {
+                return Err(RestartError::Size { expected: entry.size, got: pos });
+            }
+            if !step.done {
+                end_of_stream(&mut inf, &mut s.held, &mut at, pos)?;
+            }
             break;
         }
         if step.produced == 0 && step.consumed == 0 && !s.held.stream(&mut at)? {
             return Err(RestartError::Truncated { output: pos });
         }
-    }
-    if pos != entry.size {
-        return Err(RestartError::Size { expected: entry.size, got: pos });
     }
     let written = pos - target;
     let prefix = match (known_base, options.prefix_crc) {
@@ -371,7 +408,7 @@ pub fn restart<R: Read, W: Write>(
         _ => CrcProof::Unproven,
     };
     Ok(DeflateRestart {
-        restart_bit: plan.fetch_from.saturating_mul(8).saturating_add(bit),
+        restart_bit: search_from.saturating_mul(8).saturating_add(bit),
         output,
         redecode: target - output,
         block,
@@ -382,9 +419,38 @@ pub fn restart<R: Read, W: Write>(
         candidates: s.stats.candidates,
         ambiguous: s.stats.ambiguous,
         trials: s.stats.trials,
+        rejected: s.stats.rejected,
         work: s.work,
         search_time,
     })
+}
+
+/// At the entry's size the stream must end: nothing more decodes, and the block holding the size is the final one.
+/// The restart's own first block is the exception while it lasts: its "final" bit is not trusted (a fixed block
+/// restarted at a symbol boundary borrows it from the bits before), so it may end the stream at the size by just
+/// ending there.
+fn end_of_stream<R: Read>(
+    inf: &mut Inflater,
+    held: &mut Held<R>,
+    at: &mut usize,
+    pos: u64,
+) -> Result<(), RestartError> {
+    let first_open = inf.blocks() == 0;
+    inf.set_block_stops(true);
+    let mut one = [0u8; 1];
+    loop {
+        let step = inf.step(&held.buf[*at..], &mut one).map_err(|error| RestartError::Decode { output: pos, error })?;
+        *at += step.consumed;
+        if step.produced != 0 {
+            return Err(RestartError::Size { expected: pos, got: pos + 1 });
+        }
+        if step.done || first_open && inf.blocks() >= 1 {
+            return Ok(());
+        }
+        if step.consumed == 0 && !held.stream(at)? {
+            return Err(RestartError::Truncated { output: pos });
+        }
+    }
 }
 
 /// The packed bytes read so far, from the plan's `fetch_from`.
@@ -404,6 +470,27 @@ impl<R: Read> Held<R> {
     fn fill(&mut self, len: usize) -> io::Result<()> {
         let len = len.min(self.cap);
         while self.buf.len() < len && self.read_chunk(len - self.buf.len())? {}
+        Ok(())
+    }
+
+    /// Reads and drops `n` bytes (a region cut to what one search holds).
+    fn skip(&mut self, mut n: u64) -> io::Result<()> {
+        while n > 0 {
+            let want = usize::try_from(n).unwrap_or(usize::MAX).min(self.scratch.len());
+            match self.reader.read(&mut self.scratch[..want]) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(());
+                }
+                Ok(got) => {
+                    let got = got.min(want);
+                    self.read += got as u64;
+                    n -= got as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
         Ok(())
     }
 
@@ -465,6 +552,7 @@ struct Stats {
     candidates: u64,
     ambiguous: u64,
     trials: u64,
+    rejected: u64,
 }
 
 /// A proven restart, with its decoder stopped at the target.
@@ -552,7 +640,8 @@ impl Bits<'_> {
 
 /// Reads a dynamic block's code descriptions (after its 3-bit header) into `t.lit` and `t.dist`, accepting what
 /// [`Inflater`] accepts for raw Deflate. The code-length code must be complete (checked before any table is built).
-fn read_dynamic(r: &mut Bits, t: &mut Tables) -> Option<()> {
+/// `cost` grows with the work done: the code-length table, each length decoded, and the two code tables.
+fn read_dynamic(r: &mut Bits, t: &mut Tables, cost: &mut u64) -> Option<()> {
     let hlit = 257 + r.take(5)? as usize;
     let hdist = 1 + r.take(5)? as usize;
     let hclen = 4 + r.take(4)? as usize;
@@ -571,7 +660,9 @@ fn read_dynamic(r: &mut Bits, t: &mut Tables) -> Option<()> {
     if kraft != 128 {
         return None;
     }
+    *cost += 1024;
     t.codes.build(&cl, Kind::CodeLengths).ok()?;
+    *cost += (hlit + hdist) as u64;
     let mut lengths = [0u8; 316];
     let end = hlit + hdist;
     let mut i = 0;
@@ -593,6 +684,7 @@ fn read_dynamic(r: &mut Bits, t: &mut Tables) -> Option<()> {
     if lengths[256] == 0 {
         return None;
     }
+    *cost += 2048;
     t.lit.build(&lengths[..hlit], Kind::Symbols).ok()?;
     t.dist.build(&lengths[hlit..end], Kind::Symbols).ok()?;
     Some(())
@@ -601,7 +693,7 @@ fn read_dynamic(r: &mut Bits, t: &mut Tables) -> Option<()> {
 /// The block type at bit `pos` when its header passes the cheap checks (a stored block's LEN and NLEN agree and it
 /// fits in `room` bytes; a dynamic block's codes are valid). With `fixed`, only fixed blocks (which have no header
 /// to check); without, only stored and dynamic ones.
-fn header(data: &[u8], pos: u64, room: u64, fixed: bool, t: &mut Tables) -> Option<BlockKind> {
+fn header(data: &[u8], pos: u64, room: u64, fixed: bool, t: &mut Tables, cost: &mut u64) -> Option<BlockKind> {
     let (bits, avail) = peek(data, pos);
     if avail < 3 {
         return None;
@@ -622,7 +714,7 @@ fn header(data: &[u8], pos: u64, room: u64, fixed: bool, t: &mut Tables) -> Opti
                 return None;
             }
             let mut r = Bits { data, pos: pos + 3 };
-            read_dynamic(&mut r, t).map(|()| BlockKind::Dynamic)
+            read_dynamic(&mut r, t, cost).map(|()| BlockKind::Dynamic)
         }
         _ => None,
     }
@@ -630,8 +722,9 @@ fn header(data: &[u8], pos: u64, room: u64, fixed: bool, t: &mut Tables) -> Opti
 
 /// Decodes from bit `pos` without a window into `cells`, up to `max` output bytes or the final block's end: a cell
 /// `>= 0` is a known byte, `-k` is the byte `k` (1 to 32768) before the start. `marks` gets the bit offset and cell
-/// count at each symbol of the first block. The bit offset reached; `None` on anything invalid or input that ends
-/// first.
+/// count at each symbol of the first block. The bit offset reached; `None` on anything invalid, input that ends
+/// first, or more than [`MAX_EMPTY_BLOCKS`] blocks in a row with no output. `work` grows by the packed bytes read,
+/// the blocks begun, the code tables built and the cells written, whatever the outcome.
 fn windowless(
     data: &[u8],
     pos: u64,
@@ -639,12 +732,31 @@ fn windowless(
     cells: &mut Vec<i32>,
     max: usize,
     marks: &mut Vec<(u64, usize)>,
+    work: &mut u64,
 ) -> Option<u64> {
     cells.clear();
     marks.clear();
     let mut r = Bits { data, pos };
+    let mut cost = 0u64;
+    let got = windowless_blocks(&mut r, t, cells, max, marks, &mut cost);
+    *work = work.saturating_add((r.pos - pos) / 8 + cost + cells.len() as u64);
+    got
+}
+
+fn windowless_blocks(
+    r: &mut Bits,
+    t: &mut Tables,
+    cells: &mut Vec<i32>,
+    max: usize,
+    marks: &mut Vec<(u64, usize)>,
+    cost: &mut u64,
+) -> Option<u64> {
+    let data = r.data;
     let mut first = true;
+    let mut empty = 0u64;
     loop {
+        *cost += 32;
+        let before = cells.len();
         let head = r.take(3)?;
         // the first header's "final" bit is not trusted (see `Inflater::ignore_final`)
         let last = head & 1 != 0 && !first;
@@ -671,7 +783,7 @@ fn windowless(
                 let (lit, dist) = if kind == 1 {
                     (&t.fixed_lit, &t.fixed_dist)
                 } else {
-                    read_dynamic(&mut r, t)?;
+                    read_dynamic(r, t, cost)?;
                     (&t.lit, &t.dist)
                 };
                 loop {
@@ -713,6 +825,10 @@ fn windowless(
         }
         if last {
             return Some(r.pos);
+        }
+        empty = if cells.len() == before { empty + 1 } else { 0 };
+        if empty > MAX_EMPTY_BLOCKS {
+            return None;
         }
     }
 }
@@ -800,12 +916,14 @@ impl<R: Read> Search<'_, R> {
             // pass 1: stored and dynamic block headers at every bit
             let mut last_stored = None;
             for bit in (first..=end_bit).rev() {
-                self.spend(1)?;
+                let mut cost = 1;
                 let data = &self.held.buf[..];
-                let Some(kind) = header(data, bit, room, false, &mut self.tables) else { continue };
+                let kind = header(data, bit, room, false, &mut self.tables, &mut cost);
+                self.spend(cost)?;
+                let Some(kind) = kind else { continue };
                 if kind == BlockKind::Stored {
                     // every bit offset that aligns to the same LEN decodes the same way
-                    let key = ((bit + 3).div_ceil(8), (peek(data, bit).0 & 1) as u8);
+                    let key = ((bit + 3).div_ceil(8), (peek(&self.held.buf, bit).0 & 1) as u8);
                     if last_stored == Some(key) {
                         continue;
                     }
@@ -858,6 +976,7 @@ impl<R: Read> Search<'_, R> {
             if (peek(&self.held.buf, bit).0 >> 1) & 3 != 1 {
                 continue;
             }
+            let mut cost = 16;
             let end = windowless(
                 &self.held.buf,
                 bit,
@@ -865,8 +984,9 @@ impl<R: Read> Search<'_, R> {
                 &mut self.cells,
                 ALIGN_CELLS + PROBE_SETTLE,
                 &mut self.marks,
+                &mut cost,
             );
-            self.spend(self.cells.len() as u64 + 16)?;
+            self.spend(cost)?;
             let Some(end) = end.filter(|_| self.cells.len() >= ALIGN_CELLS + PROBE_SETTLE) else { continue };
             // bits per output byte along the probe
             let ratio = (end - bit) as f64 / self.cells.len() as f64;
@@ -901,8 +1021,9 @@ impl<R: Read> Search<'_, R> {
 
     fn try_candidate(&mut self, bit: u64, block: BlockKind, lo: u64, hi: u64) -> Result<Outcome, Halt> {
         let max = ALIGN_CELLS.min(usize::try_from(self.overlap).unwrap_or(usize::MAX));
-        let ok = windowless(&self.held.buf, bit, &mut self.tables, &mut self.cells, max, &mut self.marks);
-        self.spend(self.cells.len() as u64 + 64)?;
+        let mut cost = 64;
+        let ok = windowless(&self.held.buf, bit, &mut self.tables, &mut self.cells, max, &mut self.marks, &mut cost);
+        self.spend(cost)?;
         // A decode that ends the stream before `max` bytes ends it before the target (the restart lies at least the
         // overlap, more than `max`, before it): no restart. Such short decodes would also fit many offsets.
         if ok.is_none() || self.cells.len() < max {
@@ -928,7 +1049,16 @@ impl<R: Read> Search<'_, R> {
                     return Ok(Outcome::Miss);
                 }
                 winner = Some((o, proven));
+            } else {
+                self.stats.rejected += 1;
             }
+        }
+        // The plaintext before `lo` is outside the offsets tried (no window there, or past `max_redecode`), but the
+        // true offset may lie there: a fit there makes the winner ambiguous.
+        if winner.is_some() && self.fits_below(lo)? {
+            self.stats.ambiguous += 1;
+            self.cells.clear();
+            return Ok(Outcome::Miss);
         }
         Ok(match winner {
             Some((output, (inf, at))) => Outcome::Proven(Found { bit, output, block, entry_start: false, inf, at }),
@@ -945,65 +1075,68 @@ impl<R: Read> Search<'_, R> {
         r
     }
 
-    fn align_cells(&mut self, cells: &[i32], lo: u64, hi: u64) -> Result<Align, Halt> {
-        let known = self.known;
-        let (lo, hi) = ((lo - self.known_base) as usize, (hi - self.known_base) as usize);
-        let base = self.known_base;
-        let fits = |o: usize| -> bool {
-            cells.iter().enumerate().all(|(i, &c)| {
-                let Some(&got) = known.get(o + i) else { return false };
-                if c >= 0 {
-                    return i32::from(got) == c;
-                }
-                let k = c.unsigned_abs() as usize;
-                // a byte before the entry's start, or before the known plaintext, cannot be referenced
-                o >= k && known.get(o - k) == Some(&got)
-            })
-        };
-        let max = self.options.max_alignments.saturating_add(1);
-        let mut found = Vec::new();
-        // the rarest known byte among the first few, as the one to scan for
-        let anchor = cells
+    /// The rarest known byte among the first few cells and its index: the one to scan the plaintext for.
+    fn anchor(&self, cells: &[i32]) -> Option<(usize, u8)> {
+        cells
             .iter()
             .enumerate()
             .filter(|&(_, &c)| c >= 0)
             .take(64)
             .min_by_key(|&(_, &c)| self.hist[c as usize])
-            .map(|(i, &c)| (i, c as u8));
-        match anchor {
-            Some((a, byte)) => {
-                // Late: a candidate whose output starts after `hi`, up to where its first 64 bytes still lie in the
-                // plaintext, is found in a short scan; then it lies too close to (or past) the target. Checked with
-                // the cells that lie inside the plaintext only.
-                let reach = a.max(63) + 1;
-                if let Some(top) = known.len().checked_sub(reach).filter(|&t| t > hi) {
-                    let late = |o: usize| -> bool {
-                        cells.iter().enumerate().take(known.len() - o).all(|(i, &c)| {
-                            let got = known[o + i];
-                            if c >= 0 {
-                                i32::from(got) == c
-                            } else {
-                                let k = c.unsigned_abs() as usize;
-                                o >= k && known.get(o - k) == Some(&got)
-                            }
-                        })
-                    };
-                    let (floor, mut upper) = (hi + 1 + a, top + a + 1);
-                    while upper > floor {
-                        let Some(i) = rfind_byte(&known[floor..upper], byte) else { break };
-                        let p = floor + i;
-                        self.spend(((upper - p) / 8) as u64 + 1)?;
-                        upper = p;
-                        if late(p - a) {
-                            return Ok(Align::Late(base + (p - a) as u64));
-                        }
-                    }
-                    self.spend(((upper - floor) / 8) as u64 + 1)?;
+            .map(|(i, &c)| (i, c as u8))
+    }
+
+    /// Whether the first `limit` cells agree with the plaintext at offset `o` (relative to it), charging each cell
+    /// compared, up to the first that disagrees. With `lenient`, a reference before the plaintext's start agrees (it
+    /// cannot be checked).
+    fn agree(&mut self, cells: &[i32], o: usize, limit: usize, lenient: bool) -> Result<bool, Halt> {
+        let known = self.known;
+        let mut compared = 0u64;
+        let mut ok = true;
+        for (i, &c) in cells.iter().take(limit).enumerate() {
+            compared += 1;
+            let Some(&got) = known.get(o + i) else {
+                ok = false;
+                break;
+            };
+            let same = if c >= 0 {
+                i32::from(got) == c
+            } else {
+                match o.checked_sub(c.unsigned_abs() as usize) {
+                    Some(src) => known.get(src) == Some(&got),
+                    None => lenient,
                 }
-                // positions `p = o + a` for `o` in lo..=hi, scanned down
-                let (floor, mut upper) = (lo + a, hi + a + 1);
+            };
+            if !same {
+                ok = false;
+                break;
+            }
+        }
+        self.spend(compared)?;
+        Ok(ok)
+    }
+
+    /// Offsets `o` in `floor_o..=top_o` (relative to the plaintext), latest first, where the first `limit(o)` cells
+    /// agree; at most `max` of them.
+    fn scan(
+        &mut self,
+        cells: &[i32],
+        floor_o: usize,
+        top_o: usize,
+        max: usize,
+        lenient: bool,
+        limit: impl Fn(usize) -> usize,
+    ) -> Result<Vec<usize>, Halt> {
+        let mut found = Vec::new();
+        if floor_o > top_o {
+            return Ok(found);
+        }
+        match self.anchor(cells) {
+            Some((a, byte)) => {
+                // positions `p = o + a`, scanned down
+                let (floor, mut upper) = (floor_o + a, top_o + a + 1);
                 while upper > floor {
-                    let Some(i) = rfind_byte(&known[floor..upper], byte) else {
+                    let Some(i) = rfind_byte(&self.known[floor..upper], byte) else {
                         self.spend(((upper - floor) / 8) as u64 + 1)?;
                         break;
                     };
@@ -1011,9 +1144,8 @@ impl<R: Read> Search<'_, R> {
                     self.spend(((upper - p) / 8) as u64 + 1)?;
                     upper = p;
                     let o = p - a;
-                    if fits(o) {
-                        self.spend(cells.len() as u64)?;
-                        found.push(base + o as u64);
+                    if self.agree(cells, o, limit(o), lenient)? {
+                        found.push(o);
                         if found.len() >= max {
                             break;
                         }
@@ -1022,11 +1154,9 @@ impl<R: Read> Search<'_, R> {
             }
             None => {
                 // nothing but references: check every offset
-                for o in (lo..=hi).rev() {
-                    self.spend(1)?;
-                    if fits(o) {
-                        self.spend(cells.len() as u64)?;
-                        found.push(base + o as u64);
+                for o in (floor_o..=top_o).rev() {
+                    if self.agree(cells, o, limit(o), lenient)? {
+                        found.push(o);
                         if found.len() >= max {
                             break;
                         }
@@ -1034,12 +1164,46 @@ impl<R: Read> Search<'_, R> {
                 }
             }
         }
-        Ok(Align::Offsets(found))
+        Ok(found)
+    }
+
+    fn align_cells(&mut self, cells: &[i32], lo: u64, hi: u64) -> Result<Align, Halt> {
+        let len = self.known.len();
+        let base = self.known_base;
+        let (lo, hi) = ((lo - base) as usize, (hi - base) as usize);
+        // Late: a candidate whose output starts after `hi`, up to where its first 64 bytes still lie in the
+        // plaintext, is found in a short scan; then it lies too close to (or past) the target. Checked with the cells
+        // that lie inside the plaintext only.
+        let reach = self.anchor(cells).map_or(0, |(a, _)| a).max(63) + 1;
+        if let Some(top) = len.checked_sub(reach).filter(|&t| t > hi) {
+            let late = self.scan(cells, hi + 1, top, 1, false, |o| len - o)?;
+            if let Some(&o) = late.first() {
+                return Ok(Align::Late(base + o as u64));
+            }
+        }
+        let max = self.options.max_alignments.saturating_add(1);
+        let found = self.scan(cells, lo, hi, max, false, |_| usize::MAX)?;
+        Ok(Align::Offsets(found.into_iter().map(|o| base + o as u64).collect()))
+    }
+
+    /// Whether the cells (the winner's) also fit somewhere in the plaintext before `lo`, where no offset was tried.
+    /// References before the plaintext's start count as fitting when it does not start at the entry's start.
+    fn fits_below(&mut self, lo: u64) -> Result<bool, Halt> {
+        let rel = lo.saturating_sub(self.known_base) as usize;
+        if rel == 0 {
+            return Ok(false);
+        }
+        let cells = std::mem::take(&mut self.cells);
+        let lenient = self.known_base > 0;
+        let r = self.scan(&cells, 0, rel - 1, 1, lenient, |_| usize::MAX);
+        self.cells = cells;
+        Ok(!r?.is_empty())
     }
 
     /// The overlap proof: decodes from `bit` with the window seeded from the plaintext before output offset `o`, and
     /// checks every byte against the known plaintext up to the target. The decoder, stopped at the target, and where
-    /// its input goes on, when it holds.
+    /// its input goes on, when it holds. Each step is charged for the bytes it read and wrote; more than
+    /// [`MAX_EMPTY_BLOCKS`] blocks in a row without output fail it.
     fn prove(&mut self, bit: u64, o: u64) -> Result<Option<(Box<Inflater>, usize)>, Halt> {
         let base = self.known_base;
         let history: &[u8] = if o == 0 || o < base {
@@ -1059,6 +1223,7 @@ impl<R: Read> Search<'_, R> {
             at += 1;
         }
         let mut pos = o;
+        let mut blocks_at_output = 0;
         while pos < self.target {
             let room = (self.target - pos).min(self.out.len() as u64) as usize;
             let step = match inf.step(&self.held.buf[at..], &mut self.out[..room]) {
@@ -1066,15 +1231,22 @@ impl<R: Read> Search<'_, R> {
                 Err(_) => return Ok(None),
             };
             at += step.consumed;
+            self.spend(step.produced as u64 + step.consumed as u64 + 1)?;
             let produced = &self.out[..step.produced];
             // only output inside the known plaintext is compared (the entry's start may lie before it)
             let skip = base.saturating_sub(pos).min(produced.len() as u64) as usize;
-            let from = (pos + skip as u64 - base) as usize;
-            if self.known.get(from..from + produced.len() - skip) != Some(&produced[skip..]) {
-                return Ok(None);
+            if skip < produced.len() {
+                let from = (pos + skip as u64 - base) as usize;
+                if self.known.get(from..from + produced.len() - skip) != Some(&produced[skip..]) {
+                    return Ok(None);
+                }
             }
             pos += produced.len() as u64;
-            self.spend(produced.len() as u64)?;
+            if !produced.is_empty() {
+                blocks_at_output = inf.blocks();
+            } else if inf.blocks() - blocks_at_output > MAX_EMPTY_BLOCKS {
+                return Ok(None);
+            }
             if step.done {
                 return Ok(None);
             }
@@ -1133,11 +1305,11 @@ mod tests {
         let mut t = Tables::new();
         let mut cells = Vec::new();
         let mut marks = Vec::new();
-        windowless(&data, 0, &mut t, &mut cells, 100, &mut marks).unwrap();
+        windowless(&data, 0, &mut t, &mut cells, 100, &mut marks, &mut 0).unwrap();
         assert_eq!(cells, vec![i32::from(b'a'), -4, -3, -2]);
         assert_eq!(marks, vec![(3, 0), (11, 1), (24, 4)]);
         // over-long input never panics and stops at `max`
-        windowless(&data, 0, &mut t, &mut cells, 2, &mut marks).unwrap();
+        windowless(&data, 0, &mut t, &mut cells, 2, &mut marks, &mut 0).unwrap();
         assert_eq!(cells.len(), 2);
     }
 
