@@ -86,7 +86,7 @@ pub struct SevenZipLimits {
     /// holds back.
     pub spool_dir: Option<std::path::PathBuf>,
     /// Memory an LZMA2 coder decoding its blocks on several threads may add: by default an eighth of the machine's
-    /// memory, at least 256 MiB and at most 2 GiB (1 GiB where the machine's memory can't be read); at least 4 MiB
+    /// memory (or of a Linux cgroup's memory limit, when that is lower), at least 256 MiB and at most 2 GiB (1 GiB where the machine's memory can't be read); at least 4 MiB
     /// is used. A stream 7-Zip wrote with `-mmt` is a run of independent blocks; with more than one thread they are
     /// decoded side by side. Each worker thread costs its dictionary and a 1 MiB output buffer; the workers take at
     /// most a third of this (fewer start when they would take more; their dictionaries count against
@@ -122,9 +122,58 @@ impl Default for SevenZipLimits {
     }
 }
 
-/// [`SevenZipLimits::lzma2_parallel_bytes`] by default: an eighth of the machine's memory, from 256 MiB to 2 GiB.
+/// [`SevenZipLimits::lzma2_parallel_bytes`] by default: an eighth of the memory the process may use (the machine's,
+/// or a container's limit under it), from 256 MiB to 2 GiB.
 fn default_lzma2_parallel_bytes() -> u64 {
-    physical_memory().map_or(1 << 30, |bytes| (bytes / 8).clamp(256 << 20, 2 << 30))
+    usable_memory().map_or(1 << 30, |bytes| (bytes / 8).clamp(256 << 20, 2 << 30))
+}
+
+/// The memory the process may use: the machine's physical memory, or a cgroup's memory limit under it (a container
+/// on a larger host). Read once.
+fn usable_memory() -> Option<u64> {
+    static USABLE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *USABLE.get_or_init(|| {
+        let physical = physical_memory();
+        match (physical, cgroup_memory_limit()) {
+            (Some(physical), Some(limit)) => Some(physical.min(limit)),
+            (physical, limit) => physical.or(limit),
+        }
+    })
+}
+
+/// The cgroup memory limit of the process, where one is set: v2's `memory.max`, else v1's `memory.limit_in_bytes`.
+#[cfg(target_os = "linux")]
+fn cgroup_memory_limit() -> Option<u64> {
+    // both files are a line of a few bytes; a longer read is no limit file
+    fn read(path: &str) -> Option<String> {
+        use std::io::Read;
+        let mut text = String::new();
+        std::fs::File::open(path).ok()?.take(64).read_to_string(&mut text).ok()?;
+        Some(text)
+    }
+    if let Some(text) = read("/sys/fs/cgroup/memory.max") {
+        return parse_cgroup_memory_limit(&text);
+    }
+    parse_cgroup_memory_limit(&read("/sys/fs/cgroup/memory/memory.limit_in_bytes")?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_memory_limit() -> Option<u64> {
+    None
+}
+
+/// A cgroup memory limit file's contents (v2 `memory.max` or v1 `memory.limit_in_bytes`) as a limit in bytes: none
+/// for "max" (v2's no limit), for v1's no limit (a value near 2^63, the largest page multiple under it), for 0 and
+/// for anything not a decimal number.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_cgroup_memory_limit(text: &str) -> Option<u64> {
+    // no machine has an exbibyte of memory: a value this large is v1's way of saying no limit
+    const NO_LIMIT: u64 = 1 << 60;
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok().filter(|&bytes| bytes > 0 && bytes < NO_LIMIT)
 }
 
 /// The machine's physical memory, where it can be read.
@@ -743,6 +792,43 @@ fn check_header_bounds(map: &MemberMap, limits: &SevenZipLimits) -> std::result:
     }
     Ok(())
 }
+#[cfg(test)]
+mod cgroup_memory_tests {
+    use super::parse_cgroup_memory_limit;
+
+    #[test]
+    fn cgroup_limits_parse_as_bytes_or_none() {
+        // v2 memory.max
+        assert_eq!(parse_cgroup_memory_limit("536870912\n"), Some(512 << 20));
+        assert_eq!(parse_cgroup_memory_limit("max\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("max"), None);
+        // v1 memory.limit_in_bytes: a real limit, then "no limit" (2^63 rounded down to a 4 KiB page) and others
+        assert_eq!(parse_cgroup_memory_limit("1073741824\n"), Some(1 << 30));
+        assert_eq!(parse_cgroup_memory_limit("9223372036854771712\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("9223372036854775807"), None);
+        assert_eq!(parse_cgroup_memory_limit("18446744073709551615"), None);
+        // past u64, garbage, empty, zero, signs and spaces inside
+        assert_eq!(parse_cgroup_memory_limit("99999999999999999999999"), None);
+        assert_eq!(parse_cgroup_memory_limit("garbage"), None);
+        assert_eq!(parse_cgroup_memory_limit("12k"), None);
+        assert_eq!(parse_cgroup_memory_limit("-1"), None);
+        assert_eq!(parse_cgroup_memory_limit("+4096"), None);
+        assert_eq!(parse_cgroup_memory_limit("1 2"), None);
+        assert_eq!(parse_cgroup_memory_limit(""), None);
+        assert_eq!(parse_cgroup_memory_limit("\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("0\n"), None);
+    }
+
+    #[test]
+    fn usable_memory_is_no_more_than_physical_memory() {
+        if let (Some(usable), Some(physical)) = (super::usable_memory(), super::physical_memory()) {
+            assert!(usable <= physical);
+        }
+        let default = super::default_lzma2_parallel_bytes();
+        assert!((256 << 20..=2 << 30).contains(&default));
+    }
+}
+
 #[cfg(test)]
 mod method_name_tests {
     use super::size_value;
