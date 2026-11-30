@@ -303,16 +303,17 @@ The mapping depends on the folder:
 |---|---|---|---|
 | Copy coders only, one packed stream | `Stored` | `Direct` | the member's own bytes: packed stream start + `offset`, `unpacked_size` long, stream offsets from 0 |
 | 7zAES and Copy coders only, one packed stream; the member at `offset` 0 | `Stored` | `CbcBlocks` | the folder's ciphertext from its start, `unpacked_size` rounded up to 16 bytes; block 0 decrypts with `CipherParams::SevenZipAes::iv` |
-| 7zAES and Copy, a later member | `Stored` | `None` | none: use `map.folders[slot.index].packed` |
+| 7zAES and Copy, a later member (`offset` > 0) | `Stored` | `CbcSkip { skip }` | the folder's ciphertext from `from` to the end of the block holding the member's last byte, where `from` is the start of the block before the one holding `offset` (0 when `offset` < 32) and `skip` = `offset - from` (1 to 31); folder block 0 decrypts with the folder IV, any other with the block before it, which the pieces begin with |
 | anything else (LZMA, LZMA2, BCJ, PPMd, 7zAES over LZMA, ...) | `Coders` | `None` | none: use `map.folders[slot.index].packed` (stream offsets over the folder's packed streams); `solid` when `offset` is not 0 |
 
 Members mapped `None` carry no pieces and `packed_size: 0`, so a solid folder of many thousand members split over
 hundreds of volumes lists its spans once, in its `MapFolder`, rather than once per member.
 
 So an LZMA2 member gives its folder's packed range (`map.folders[slot.index].packed`) and the folder's
-`unpacked_size`; [LZMA2 chunk indexes](#lzma2-chunk-indexes) list the chunks in that range. A later member of a 7zAES folder can still be
-read from its `FolderSlot::offset` with the folder's spans: CBC decryption starts at any block given the block
-before it.
+`unpacked_size`; [LZMA2 chunk indexes](#lzma2-chunk-indexes) list the chunks in that range. Every member of a
+7zAES-over-Copy folder maps (`CbcBlocks` for the first, `CbcSkip` for the rest): CBC decryption starts at any
+folder block given the block before it, so a later member's pieces are its own blocks and the one before them. Its
+`packed_size` counts those bytes, so the members' pieces overlap by up to two blocks where they meet.
 
 `CipherParams::SevenZipAes { num_cycles_power, salt, iv }`: AES-256-CBC, key from SHA-256 over
 `2^num_cycles_power` rounds of the salt, the UTF-16LE password and an 8-byte little-endian round counter (0x3F: no
@@ -563,6 +564,7 @@ exact:
 |---|---|---|---|
 | `Direct` | plain stored RAR and ZIP, 7z Copy folders | stream byte `o` | exact |
 | `CbcBlocks` | encrypted stored RAR (5.0 and 4.x), the first member of a 7z 7zAES-over-Copy folder | stream byte `o`; block `k` needs block `k - 1` (the IV for block 0); padding maps to no output | exact when the size is known |
+| `CbcSkip { skip }` | a later member of a 7z 7zAES-over-Copy folder | stream byte `o + skip` (folder byte `offset + o`, in folder block `(offset + o) / 16`); stream block `k` needs block `k - 1` (the folder IV for stream block 0); the prefix and the bytes past the member's end map to no output | exact when the size is known |
 | `Counter { skip }` | WinZip AES stored | stream byte `o + skip` (after salt and verifier); the 10-byte authentication code maps to no output | exact |
 | `Sequential { skip }` | ZipCrypto stored | stream byte `o + skip`, but decrypting needs every earlier byte | None |
 | `None` | compressed | no mapping | None |
@@ -581,6 +583,10 @@ list to fetch, in stream order and cut at piece boundaries. `out` is clipped to 
   the first block. When the first block is block 0, its IV is `CipherParams::Rar5::iv` (RAR 5.0) or derived from the
   password (RAR 4.x) and no earlier block is included. The end may reach into the padding. Decrypt the spans' bytes
   with the first 16 as the IV (or the member IV when the first span starts at stream offset 0).
+- `CbcSkip { skip }`: as `CbcBlocks` over `out` shifted past the prefix (`out.start + skip..out.end + skip`). The
+  first block may begin before the member (in the folder's output of the member before it); decrypt as for
+  `CbcBlocks` and drop the plaintext before stream offset `out.start + skip`. A 7z member's blocks are its folder's,
+  so a range needs the folder blocks it touches and the one before them, nothing else.
 - `Counter`: exactly the bytes of `out`, shifted past the salt and verifier.
 - `Sequential`: everything from stream offset 0 to the end of `out`.
 - `None`: `packed_spans` returns None. Encrypted members of unknown size also return None.

@@ -2807,6 +2807,8 @@ fn streams_of(map: &MemberMap) -> Vec<Stream> {
         let kind = match (m.mapping, &m.cipher) {
             (OutputMapping::Direct, _) => Kind::Plain,
             (OutputMapping::CbcBlocks, Some(c)) => Kind::Cbc { cipher: c.clone(), zero_pad: false },
+            // only 7z members map so, and 7z streams are folders (above)
+            (OutputMapping::CbcSkip { .. }, _) => Kind::Unmapped("a CBC stream inside a folder"),
             (OutputMapping::Counter { skip }, Some(c)) => Kind::Counter { skip, cipher: c.clone() },
             (OutputMapping::Sequential { .. }, _) => Kind::Sequential,
             (OutputMapping::None, _) if m.encrypted && matches!(m.cipher, Some(CipherParams::Rar4Legacy { .. })) => {

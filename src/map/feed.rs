@@ -313,6 +313,10 @@ pub enum FeedUnsupported {
     Solid,
     /// The member's dictionary is larger than [`FeedOptions::max_window`].
     Window { size: u64 },
+    /// A later member of a 7zAES-over-Copy folder ([`OutputMapping::CbcSkip`]), whose blocks are the folder's: the
+    /// feed decoder does not decode it yet. Read it with [`super::MemberReader`] or plan it with
+    /// [`super::open_at`] and [`MapMember::packed_spans`].
+    CbcSkip,
 }
 
 /// A typed failure of a [`FeedDecoder`]. Missing bytes are never an error: they are [`FeedStatus::needs`].
@@ -1078,6 +1082,7 @@ impl FeedDecoder {
         let tag = match mapping {
             OutputMapping::Direct => LayerTag::Plain,
             OutputMapping::CbcBlocks => LayerTag::Cbc,
+            OutputMapping::CbcSkip { .. } => return Err(FeedError::Unsupported(FeedUnsupported::CbcSkip)),
             OutputMapping::Counter { .. } => LayerTag::Ctr,
             OutputMapping::Sequential { .. } => {
                 return Err(FeedError::Unsupported(FeedUnsupported::SequentialCipher));

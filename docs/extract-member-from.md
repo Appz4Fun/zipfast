@@ -66,6 +66,7 @@ inside a checked part or short of the member's size.
 | ZipCrypto stored | `Sequential { skip }` | only at offset 0 (or at the end) |
 | 7z Copy folder (any member) | `Direct` | at stream byte `out_offset`; the pieces cover the member's own bytes |
 | 7z 7zAES over Copy, the folder's first member | `CbcBlocks` | as RAR 5.0, with the key from the 7zAES KDF and `CipherParams::SevenZipAes::iv` for block 0 |
+| 7z 7zAES over Copy, a later member (folder offset `s` > 0) | `CbcSkip { skip }` | at the folder block holding byte `s + out_offset`, read with the ciphertext block before it as the IV (the folder IV for folder block 0). The plaintext before the member's byte `out_offset` (the folder's earlier output, when the block begins before the member) and past its end is trimmed |
 
 A CBC stream does not reset at volume boundaries, so an output offset is a stream offset, and pieces may be cut
 anywhere.

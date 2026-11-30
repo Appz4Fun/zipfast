@@ -41,7 +41,10 @@ const RAR5_FILTER_REACH: u64 = 0x40_0000;
 pub enum Layer {
     /// Stored as is: output byte `o` is packed byte `o` (RAR, ZIP, a 7z Copy folder).
     Stored,
-    /// Stored and AES-CBC encrypted (RAR 5.0, RAR 4.x, a 7zAES-over-Copy folder's first member).
+    /// Stored and AES-CBC encrypted (RAR 5.0, RAR 4.x, every member of a 7zAES-over-Copy folder). A 7z member's
+    /// 16-byte blocks are its folder's: [`MemberRestart::stream_start`] is its offset in the folder, and its restart
+    /// points are the member output offsets where a folder block starts (plus its start, inside the folder block
+    /// holding it), each decrypting with the ciphertext block before it, or the folder IV for folder block 0.
     StoredCbc,
     /// Stored and WinZip AES (counter mode) encrypted.
     StoredCounter,
@@ -65,6 +68,8 @@ pub enum RestartGrain {
     /// Any output byte, from the map alone.
     AnyByte,
     /// Any 16-byte block, from the map alone; the ciphertext block before it is the IV (the member's IV for block 0).
+    /// Blocks are counted in the decoder's stream: from [`MemberRestart::stream_start`] before the member's output
+    /// (a 7z member's folder offset; 0 otherwise).
     Block16,
     /// Only the member's start.
     StartOnly,
@@ -176,6 +181,11 @@ pub fn member_restart(map: &MemberMap, member: usize) -> Result<MemberRestart, O
     let r = match (m.method, m.mapping) {
         (_, OutputMapping::Direct) => stored(Layer::Stored, RestartGrain::AnyByte),
         (_, OutputMapping::CbcBlocks) => stored(Layer::StoredCbc, RestartGrain::Block16),
+        // a later member of a 7zAES-over-Copy folder: blocks are the folder's
+        (_, OutputMapping::CbcSkip { skip }) => MemberRestart {
+            stream_start: m.folder.map_or(skip, |s| s.offset),
+            ..stored(Layer::StoredCbc, RestartGrain::Block16)
+        },
         (_, OutputMapping::Counter { .. }) => stored(Layer::StoredCounter, RestartGrain::AnyByte),
         (_, OutputMapping::Sequential { .. }) => stored(Layer::StoredSequential, RestartGrain::StartOnly),
         (MapMethod::Compressed { .. }, _) if map.format == MapFormat::Rar5 => MemberRestart {
@@ -332,7 +342,10 @@ pub struct OpenAt {
 pub enum Start {
     /// Decoding starts at member output offset `output` (at or before the target; `target - output` bytes are
     /// decoded again). The spans begin with what that needs: for [`Layer::StoredCbc`] the ciphertext block before it,
-    /// the IV, unless `output` is 0 (the member's IV).
+    /// the IV, unless that block is the stream's first (the member's IV). A member with
+    /// [`super::OutputMapping::CbcSkip`] (a later member of a 7zAES-over-Copy folder) restarts where a folder block
+    /// starts; when `output` is 0 that block may begin before the member, and its leading bytes (the folder's output
+    /// before the member, up to 15 bytes) are decrypted and dropped.
     At { output: u64 },
     /// RAR 5.0 compressed: fetch `first` (packed stream offsets) and run [`complete_rar5`] with known plaintext
     /// covering `donor` (output offsets in the solid stream, ending at the target). The restart lands at a block
@@ -413,7 +426,13 @@ pub fn open_at(map: &MemberMap, member: usize, offset: u64, options: &OpenAtOpti
     };
     match restart.grain {
         RestartGrain::AnyByte | RestartGrain::Block16 => {
-            let output = if restart.grain == RestartGrain::Block16 { offset & !15 } else { offset };
+            let output = if restart.grain == RestartGrain::Block16 {
+                // the block start at or before the target, in the decoder stream's blocks; not before the member
+                let phase = restart.stream_start & 15;
+                (offset.saturating_add(phase) & !15).saturating_sub(phase)
+            } else {
+                offset
+            };
             let spans = m.packed_spans(output..size).ok_or(OpenAtError::Incomplete("an output mapping"))?;
             let fetch_from = spans.first().map_or(0, |s| s.stream.start);
             plan(Start::At { output }, fetch_from, spans)

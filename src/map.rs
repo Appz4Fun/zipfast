@@ -425,10 +425,23 @@ pub enum MapMethod {
 pub enum OutputMapping {
     /// Output byte `o` is stream byte `o` (plain stored data).
     Direct,
-    /// AES-CBC with 16-byte blocks and no prefix (encrypted RAR stored data). Output byte `o` is stream byte `o`;
+    /// AES-CBC with 16-byte blocks and no prefix (encrypted RAR stored data, the first member of a 7zAES-over-Copy
+    /// folder). Output byte `o` is stream byte `o`;
     /// the stream is padded to whole blocks and the padding maps to no output. Decrypting block `k` needs
     /// ciphertext block `k - 1`, or the member IV for block 0.
     CbcBlocks,
+    /// AES-CBC as [`Self::CbcBlocks`], after a `skip`-byte prefix that maps to no output: output byte `o` is stream
+    /// byte `o + skip`. Stream byte 0 starts a 16-byte block, so decrypting stream block `k` needs stream block
+    /// `k - 1`, or the member IV for stream block 0; the stream is padded to whole blocks past `skip + size`, and
+    /// the padding maps to no output.
+    ///
+    /// 7z: a member at folder offset `s > 0` of a 7zAES-over-Copy folder (the folder's first member is
+    /// [`Self::CbcBlocks`]). Its output byte `o` is folder plaintext byte `s + o`, in AES block `(s + o) / 16`. Its
+    /// stream starts one block before the block holding `s`, that block's IV (or at the folder's start when `s` lies
+    /// in block 0 or 1), so `skip` is `s` minus that start, 1 to 31, and the member IV is the folder IV. The stream
+    /// ends at the end of the block holding the member's last byte; the bytes past it there belong to the next
+    /// member or are padding. See [`FolderSlot`].
+    CbcSkip { skip: u64 },
     /// A counter-mode cipher after a `skip`-byte prefix (WinZip AES: salt and verifier). Output byte `o` is stream
     /// byte `o + skip` and decrypts on its own. Trailing authentication bytes map to no output.
     Counter { skip: u64 },
@@ -495,8 +508,8 @@ pub struct MapPiece {
     pub header: Range<u64>,
     /// Offset of `packed.start` within the member's packed stream (all pieces' packed bytes in order).
     pub stream_offset: u64,
-    /// Output bytes these packed bytes carry: exact for [`OutputMapping::Direct`], [`OutputMapping::CbcBlocks`]
-    /// with a known size and [`OutputMapping::Counter`]; None otherwise.
+    /// Output bytes these packed bytes carry: exact for [`OutputMapping::Direct`], [`OutputMapping::CbcBlocks`] and
+    /// [`OutputMapping::CbcSkip`] with a known size and [`OutputMapping::Counter`]; None otherwise.
     pub out: Option<Range<u64>>,
     /// Checks declared by this part's header.
     pub checks: MapChecks,
@@ -655,8 +668,7 @@ pub struct MapMember {
     pub unix_mode: Option<u32>,
     /// Whether the final piece was seen.
     pub complete: bool,
-    /// 7z members with [`OutputMapping::None`] (coded folders, and later members of a 7zAES folder) have no
-    /// pieces: their bytes are the folder's, listed once in `map.folders[slot.index].packed` (see
+    /// 7z members with [`OutputMapping::None`] (coded folders) have no pieces: their bytes are the folder's, listed once in `map.folders[slot.index].packed` (see
     /// [`Self::folder`]), and their `packed_size` is 0.
     pub pieces: Vec<MapPiece>,
     /// 7z: the folder holding the member's data and its offset there. None for members without data (directories
@@ -717,6 +729,16 @@ fn ceil_block(offset: u64) -> u64 {
 }
 
 impl OutputMapping {
+    /// The stream prefix of an AES-CBC mapping: 0 for [`Self::CbcBlocks`], `skip` for [`Self::CbcSkip`]; None for
+    /// the other mappings.
+    pub(crate) fn cbc_skip(self) -> Option<u64> {
+        match self {
+            Self::CbcBlocks => Some(0),
+            Self::CbcSkip { skip } => Some(skip),
+            _ => None,
+        }
+    }
+
     /// Output offsets carried by the stream range `stream` of a member of size `size`.
     pub(crate) fn out_of(self, stream: Range<u64>, size: Option<u64>) -> Option<Range<u64>> {
         let clip = |r: Range<u64>| match size {
@@ -726,7 +748,7 @@ impl OutputMapping {
         match self {
             Self::Direct => Some(clip(stream)),
             Self::CbcBlocks => size.map(|_| clip(stream)),
-            Self::Counter { skip } => {
+            Self::Counter { skip } | Self::CbcSkip { skip } => {
                 size.map(|_| clip(stream.start.saturating_sub(skip)..stream.end.saturating_sub(skip)))
             }
             Self::Sequential { .. } | Self::None => None,
@@ -761,6 +783,10 @@ impl MapMember {
     ///   ([`CipherParams::Rar5`]) or derived from the password (RAR 4.x), and no earlier block is included. The
     ///   end may include padding bytes past the unpacked size. Restart points of stored members are exactly these
     ///   spans: decryption can start at any block boundary.
+    /// - [`OutputMapping::CbcSkip`]: as [`OutputMapping::CbcBlocks`] over stream offsets `out` shifted past the
+    ///   prefix (`out.start + skip..out.end + skip`): whole blocks, plus the block before the first one unless that
+    ///   is stream block 0, which decrypts with the member IV. The first block may begin inside the prefix (for a
+    ///   7z member, in the folder output before the member's), and its leading bytes are dropped.
     /// - [`OutputMapping::Counter`]: exactly the bytes of `out`, shifted past the prefix. The salt and verifier
     ///   at stream offset 0 are part of the cipher parameters.
     /// - [`OutputMapping::Sequential`]: everything from stream offset 0 to the end of `out`.
@@ -781,10 +807,11 @@ impl MapMember {
         }
         let stream = match self.mapping {
             OutputMapping::Direct => start..end,
-            OutputMapping::CbcBlocks => {
+            OutputMapping::CbcBlocks | OutputMapping::CbcSkip { .. } => {
                 size?;
-                let first = floor_block(start);
-                first.saturating_sub(16)..ceil_block(end)
+                let skip = self.mapping.cbc_skip().unwrap_or(0);
+                let first = floor_block(start.checked_add(skip)?);
+                first.saturating_sub(16)..ceil_block(end.checked_add(skip)?)
             }
             OutputMapping::Counter { skip } => {
                 size?;

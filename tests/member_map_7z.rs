@@ -712,15 +712,16 @@ fn aes_copy_folder_maps_cbc_blocks_that_decrypt_from_the_spans() {
         Err(ExtractFromError::PasswordRequired)
     ));
 
-    // The second member of the folder starts mid-stream: listed with the folder's bytes, not mapped.
+    // The second member of the folder starts mid-stream, in folder block 62: its stream starts at block 61, the IV.
     let mb = &map.members[1];
-    assert_eq!(mb.mapping, OutputMapping::None);
+    assert_eq!(mb.mapping, OutputMapping::CbcSkip { skip: 1000 - 976 });
     assert_eq!(mb.method, MapMethod::Stored);
     assert_eq!(mb.folder, Some(FolderSlot { index: 0, offset: 1000 }));
     assert_eq!(mb.cipher, Some(params.clone()));
-    assert!(mb.pieces.is_empty());
-    let error = extract_member_from(&refs(&volumes), &map, 1, 0, Some("secret"), &mut Vec::new()).unwrap_err();
-    assert!(matches!(error, ExtractFromError::Unsupported(UnsupportedRead::UnmappedCipher)), "{error:?}");
+    assert_eq!(mb.packed_size, 1088 - 976);
+    let mut out = Vec::new();
+    extract_member_from(&refs(&volumes), &map, 1, 0, Some("secret"), &mut out).unwrap();
+    assert_eq!(out, b);
     // A lone 7zAES coder maps too.
     let mc = &map.members[2];
     assert_eq!(mc.mapping, OutputMapping::CbcBlocks);
