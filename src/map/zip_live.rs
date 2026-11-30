@@ -619,7 +619,7 @@ fn find_extra(extra: &[u8], id: u16) -> Option<&[u8]> {
 }
 
 /// The WinZip AES extra field's (strength, vendor version, real method), when valid.
-fn aes_info(extra: &[u8]) -> Option<(u8, u16, u16)> {
+pub(super) fn aes_info(extra: &[u8]) -> Option<(u8, u16, u16)> {
     let body = find_extra(extra, EXTRA_AES)?;
     if body.len() < 7 || &body[2..4] != b"AE" || !(1..=3).contains(&body[4]) {
         return None;
@@ -964,7 +964,8 @@ impl ZipLiveMap {
         };
         let prefix = (!m.aes_prefix.is_empty()).then_some(m.aes_prefix.as_slice());
         let complete = known && placed && aes_ready;
-        let mut member = build_zip_member(index as u64, &entry, Some(&m.local), prefix, pieces, complete);
+        let local_aes = Some(m.aes_info);
+        let mut member = build_zip_member(index as u64, &entry, Some(&m.local), local_aes, prefix, pieces, complete);
         if m.name.is_none() {
             member.name = None;
             member.raw_name = m.raw_name.clone();

@@ -87,8 +87,9 @@ test that passes a call's range rebuilds its inferred and doubtful bytes (`Heade
   and one whose bytes `known` bytes contradict is withdrawn for the call (`Missing::KnownDisagree`). A stored member
   whose stored data is not its declared output (it fails its own declared CRC32, while held output that passes it
   is not what the volume holds) is outside the guarantee: its bytes are rebuilt from the output, not read. A ZIP
-  member whose walked local header names another method or other encryption flags than its directory record maps
-  to no output, so its data is never rebuilt.
+  member whose walked local header names another method, other encryption flags or another WinZip AES field
+  (strength, real method, or one on one side only) than its directory record maps to no output, so its data is
+  never rebuilt.
 - **The checks and the accept test.** An article CRC32 (`checks`) picks a guess or a final block's padding only as
   surely as it is right and a poster cannot fit it, so its picks are `Inferred(Crc)`. The caller's own tests
   (`confirm`, `accept`) are taken as right: what they pass is `Rebuilt`.

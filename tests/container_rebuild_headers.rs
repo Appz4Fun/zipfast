@@ -2199,3 +2199,126 @@ fn a_live_map_mid_walk_rebuilds_headers_only_once_its_layout_is_known() {
     assert_eq!(state_at(&got, 0), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Fixed)));
     assert_eq!(state_at(&got, 8), ByteState::Rebuilt(Rebuilt::Header(HeaderSource::Map)));
 }
+
+/// A WinZip AES-256 AE-2 stored member over `data`, with the salt bytes 0x42.
+fn aes_zip(data: &[u8], password: &str) -> Vec<u8> {
+    use std::io::Cursor;
+    use zipfast::zip::write::{
+        AesStrength, AesVariant, DosDateTime, EntryName, EntryOptions, InputLength, Method, Permissions,
+        WinZipAesRequest, WriterOptions, ZipStreamWriter,
+    };
+    let mut writer = ZipStreamWriter::new(Vec::new(), WriterOptions::default()).unwrap();
+    let options = EntryOptions {
+        name: EntryName::Utf8("v.bin"),
+        method: Method::Stored,
+        modified: DosDateTime::default(),
+        extended_mtime: None,
+        permissions: Permissions::new(0o644).unwrap(),
+        comment: b"",
+    };
+    let req = WinZipAesRequest::new(password, AesStrength::Aes256, AesVariant::Ae2).unwrap();
+    let len = InputLength::Exact(data.len() as u64);
+    writer
+        .add_winzip_aes_file(options, &mut Cursor::new(data), len, req, |s| {
+            s.fill(0x42);
+            Ok(())
+        })
+        .unwrap();
+    writer.finish().unwrap().sink
+}
+
+/// Where the WinZip AES field's body starts in the extra field of the header at `header` (local: 30 fixed bytes,
+/// directory: 46).
+fn aes_field(zip: &[u8], header: usize, fixed: usize) -> usize {
+    let (name_at, extra_at) = if fixed == 30 { (26, 28) } else { (28, 30) };
+    let name_len = u16::from_le_bytes([zip[header + name_at], zip[header + name_at + 1]]) as usize;
+    let extra_len = u16::from_le_bytes([zip[header + extra_at], zip[header + extra_at + 1]]) as usize;
+    let extra = header + fixed + name_len..header + fixed + name_len + extra_len;
+    let mut p = extra.start;
+    while p + 4 <= extra.end {
+        let id = u16::from_le_bytes([zip[p], zip[p + 1]]);
+        let len = u16::from_le_bytes([zip[p + 2], zip[p + 3]]) as usize;
+        if id == 0x9901 {
+            return p;
+        }
+        p += 4 + len;
+    }
+    panic!("no AES field");
+}
+
+#[test]
+fn stored_aes_data_under_a_disagreeing_local_aes_field_is_never_rebuilt() {
+    use zipfast::map::{ArticleBuffer, OutputMapping, ZipLiveMap, ZipLiveOptions};
+    const PW: &str = "pw";
+    let n = 4000usize;
+    // the output the local header's real method (Deflate) would give: y; the stored bytes: a deflate stream of y
+    let y: Vec<u8> = (0..n).map(|i| (i % 7) as u8).collect();
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    std::io::Write::write_all(&mut enc, &y).unwrap();
+    let mut d = enc.finish().unwrap();
+    d.resize(n, 0x5a);
+    let honest = aes_zip(&d, PW);
+    let cd = (0..honest.len() - 4).rev().find(|&i| honest[i..].starts_with(b"PK\x01\x02")).unwrap();
+    let local_field = aes_field(&honest, 0, 30);
+    let cd_field = aes_field(&honest, cd, 46);
+    // (what, a byte to set: offset and value)
+    let cases: [(&str, Option<(usize, u8)>); 5] = [
+        ("agrees", None),
+        // the local field's real method Deflate, the directory's Stored (the reviewer's repro)
+        ("local real method", Some((local_field + 9, 8))),
+        // the local field's strength AES-128, the directory's AES-256
+        ("local strength", Some((local_field + 8, 1))),
+        // an AES field in the directory only (the local one renamed)
+        ("directory only", Some((local_field, 0x02))),
+        // an AES field in the local header only
+        ("local only", Some((cd_field, 0x02))),
+    ];
+    // every rebuilt byte right, whatever output is held; and how many are AES ciphertext
+    let check = |map: &MemberMap, zip: &[u8], what: &str, outs: &[&Vec<u8>]| -> u64 {
+        let mut counter = 0;
+        let mut rb = ContainerRebuilder::new(map, Some(PW));
+        for &out in outs {
+            let mut held = HeldMembers::new().with(0, out, None);
+            let got = rb.rebuild(0, 0..zip.len() as u64, &mut held, &mut RebuildOptions::default()).unwrap();
+            for r in &got.regions {
+                if let ByteState::Rebuilt(how) = &r.state {
+                    let bytes = &got.bytes[r.range.start as usize..r.range.end as usize];
+                    assert_eq!(bytes, &zip[r.range.start as usize..r.range.end as usize], "{what}: {how:?}");
+                    if *how == Rebuilt::Counter {
+                        counter += r.range.end - r.range.start;
+                    }
+                }
+            }
+        }
+        counter
+    };
+    for (what, patch) in cases {
+        let mut zip = honest.clone();
+        if let Some((at, value)) = patch {
+            zip[at] = value;
+        }
+        let map = MemberMap::from_memory(&[&zip], "a.zip", None).unwrap();
+        // held: the output the directory says (d itself, stored), or, where the headers disagree, what a reader of
+        // the local header gets
+        let outs: &[&Vec<u8>] = if what == "agrees" { &[&d] } else { &[&d, &y] };
+        let counter = check(&map, &zip, what, outs);
+        // the live walk of the same bytes (it stops at the encrypted member whose sizes a descriptor holds, or
+        // refuses the set): never more
+        let mut articles = ArticleBuffer::new(1 << 20);
+        articles.insert(0, 0, &zip).unwrap();
+        let mut live = ZipLiveMap::new(ZipLiveOptions::new());
+        live.set_volume_len(0, zip.len() as u64).unwrap();
+        let live_counter = match live.advance(&mut articles) {
+            Ok(_) => check(&live.map(), &zip, what, outs),
+            Err(_) => 0,
+        };
+        if what == "agrees" {
+            assert!(matches!(map.members[0].mapping, OutputMapping::Counter { .. }), "{what}");
+            assert_eq!(counter, n as u64, "{what}");
+        } else {
+            // the directory walk's map takes the data as nothing's ciphertext
+            assert_eq!(map.members[0].mapping, OutputMapping::None, "{what}");
+            assert_eq!((counter, live_counter), (0, 0), "{what}");
+        }
+    }
+}
