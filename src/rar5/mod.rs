@@ -17,6 +17,7 @@
 //! RAR 5.0 archive blocks, read from the published archive layout: the signature, the main header, file and service
 //! headers with their extra records, and the end of archive header.
 
+pub mod dead_volume;
 pub mod frame;
 pub(crate) mod framing;
 pub mod head;
@@ -34,6 +35,11 @@ pub mod unpack;
 mod unrar_name;
 pub mod volume_headers;
 
+pub use dead_volume::{
+    DeadVolume, DeadVolumeFrame, DeadVolumePlan, DeadVolumePlans, ExactRefusal, FrameInput, FrameMode, FrameRefusal,
+    MemberInfo, ModeReason, NoTemplate, PlanOptions, PlanStop, ReadBack, ReadableVolume, TemplateFault, Unusable,
+    VolumeState, frame_dead_volume, plan_dead_volumes, whole_file_crc32,
+};
 pub use head::{CachedHeader, HeadDoubt, HeadOptions, RebuiltHead, rebuild_volume_head};
 pub use tail::{QuickOpenMode, RebuiltTail, TailDoubt, quick_open_mode, rebuild_volume_tail, rebuild_volume_tail_with};
 pub use tail4::{Rar4TailOptions, rebuild_rar4_volume_tail};
