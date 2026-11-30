@@ -264,6 +264,8 @@ pub struct Inflater {
     blocks: u64,
     /// A block stop is pending: the step ends once the block's output is handed out.
     stopped: bool,
+    /// The next header's "final" bit is ignored ([`Inflater::ignore_final`]).
+    ignore_final: bool,
     len_base: [u16; 29],
     len_extra: [u8; 29],
     /// Distance codes this variant has.
@@ -300,6 +302,7 @@ impl Inflater {
             block_stops: false,
             blocks: 0,
             stopped: false,
+            ignore_final: false,
             len_base,
             len_extra,
             dist_codes: if variant == Variant::Deflate64 { 32 } else { 30 },
@@ -329,6 +332,34 @@ impl Inflater {
         d.window[..len].copy_from_slice(&history[history.len() - len..]);
         (d.pos, d.flushed, d.total) = (len, len, total);
         d
+    }
+
+    /// A decoder starting inside a stream at a block header, with its history seeded from `history`: the output
+    /// just before that block (its last 32 KiB for Deflate, 64 KiB for Deflate64, are kept). A match reaching back
+    /// past the start of the history kept is [`Error::Distance`], however far into the stream the block lies; give
+    /// the whole window to decode any match. For a block that starts inside a byte, see [`Inflater::skip_bits`].
+    /// [`restart`] finds such blocks.
+    pub fn seeded(variant: Variant, history: &[u8]) -> Box<Self> {
+        let window = if variant == Variant::Deflate64 { HIST } else { HIST / 2 };
+        let kept = &history[history.len() - history.len().min(window)..];
+        Self::resume(variant, kept, kept.len() as u64)
+    }
+
+    /// The next block header's "final" bit is ignored: that block is taken as not the last, and the stream goes on
+    /// after it. For a restart whose header is a guess (a fixed block restarted at a symbol boundary takes the bits
+    /// before it as its header); the caller then ends decoding by the output's known size.
+    pub fn ignore_final(&mut self) {
+        self.ignore_final = true;
+    }
+
+    /// Before the first step: the stream starts `used` bits (1 to 7) into `byte`, which is not fed; input is fed from
+    /// the byte after it. False, and nothing changes, when `used` is not 1 to 7 or input was already taken in.
+    pub fn skip_bits(&mut self, byte: u8, used: u32) -> bool {
+        if self.count != 0 || !(1..8).contains(&used) || self.blocks != 0 || self.state != State::Header {
+            return false;
+        }
+        self.preload(byte, used);
+        true
     }
 
     /// Before the first step of a resumed decoder whose boundary falls inside a byte: the bits of `byte` after its
@@ -445,7 +476,8 @@ impl Inflater {
                     if self.count < 3 {
                         return Ok(Stop::Input);
                     }
-                    self.last = self.bits & 1 != 0;
+                    self.last = self.bits & 1 != 0 && !self.ignore_final;
+                    self.ignore_final = false;
                     let kind = (self.bits >> 1) & 3;
                     #[cfg(test)]
                     if kind < 3 {
@@ -890,6 +922,8 @@ impl<R: BufRead> Read for Inflate64Reader<R> {
         }
     }
 }
+
+pub mod restart;
 
 #[cfg(test)]
 mod tests;

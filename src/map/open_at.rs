@@ -19,13 +19,15 @@
 //!
 //! [`member_restart`] says how a member restarts (its layer and the grain of its restart points). [`open_at`] plans
 //! opening a member at an output offset from the map alone: for stored and encrypted-stored members it is the whole
-//! answer; for RAR 5.0 compressed members and 7z LZMA2 folders it names the packed bytes to fetch and the known
-//! plaintext to supply, and [`complete_rar5`] / [`complete_lzma2`] finish the job once those bytes are held.
+//! answer; for RAR 5.0 compressed members, 7z LZMA2 folders and ZIP Deflate entries it names the packed bytes to fetch
+//! and the known plaintext to supply, and [`complete_rar5`] / [`complete_lzma2`] / [`complete_deflate`] finish the job
+//! once those bytes are held.
 
 use super::{
     CoderKind, Lzma2ChunkKind, Lzma2DecodeError, Lzma2DecodeOptions, Lzma2End, Lzma2Index, Lzma2IndexOptions,
     Lzma2Position, Lzma2Reset, Lzma2Start, MapFormat, MapMember, MapMethod, MemberMap, OutputMapping, PackedSpan,
 };
+use crate::inflate64::restart::{self, DeflateEntry, DeflatePlan, DeflateRestart, RestartError, RestartOptions};
 use crate::rar5::unpack::{NearError, NearOptions, ResyncNear, Unpacker, Window, resync_near, window_for};
 use std::ops::Range;
 
@@ -49,7 +51,10 @@ pub enum Layer {
     Rar5Compressed,
     /// A 7z folder with an LZMA2 coder, possibly 7zAES encrypted under it, and no other coder.
     SevenZipLzma2,
-    /// Anything else: RAR 4.x compressed, ZIP compressed, other 7z coder chains. No restart but the start.
+    /// A ZIP entry compressed with Deflate (method 8), not encrypted.
+    ZipDeflate,
+    /// Anything else: RAR 4.x compressed, other ZIP methods and encrypted ZIP compressed entries, other 7z coder
+    /// chains. No restart but the start.
     Other,
 }
 
@@ -69,6 +74,9 @@ pub enum RestartGrain {
     /// LZMA2 chunks that reset the state (or store their bytes), found by walking the folder's packed bytes back from
     /// its end marker; the map cannot list them.
     Lzma2Chunks,
+    /// Deflate block starts, found by [`crate::inflate64::restart::restart`] over the packed bytes from the plan's
+    /// `fetch_from` and the known plaintext; the map cannot list them.
+    DeflateBlocks,
 }
 
 /// How a member restarts.
@@ -121,6 +129,9 @@ pub enum OpenAtError {
     Decode(String),
     /// The resumed output would exceed [`Lzma2DecodeOptions::max_output`].
     OutputLimit { limit: u64 },
+    /// A ZIP Deflate restart was not accepted: no candidate proven (with a widened plan to retry), or the rest did
+    /// not decode to the entry's size and CRC32.
+    Deflate(RestartError),
 }
 
 impl std::fmt::Display for OpenAtError {
@@ -143,6 +154,7 @@ impl std::fmt::Display for OpenAtError {
             }
             Self::Decode(e) => write!(f, "decoding failed: {e}"),
             Self::OutputLimit { limit } => write!(f, "the resumed output would exceed {limit} bytes"),
+            Self::Deflate(e) => write!(f, "{e}"),
         }
     }
 }
@@ -174,6 +186,16 @@ pub fn member_restart(map: &MemberMap, member: usize) -> Result<MemberRestart, O
             stream_start: rar_stream_start(map, member)?,
             size: m.unpacked_size,
         },
+        (MapMethod::Compressed { id: 8 }, OutputMapping::None) if map.format == MapFormat::Zip && !m.encrypted => {
+            MemberRestart {
+                layer: Layer::ZipDeflate,
+                grain: RestartGrain::DeflateBlocks,
+                encrypted: false,
+                dictionary: Some(restart::WINDOW),
+                stream_start: 0,
+                size: m.unpacked_size,
+            }
+        }
         (MapMethod::Coders, _) => match lzma2_folder(map, m) {
             Some((dict_prop, encrypted)) => MemberRestart {
                 layer: Layer::SevenZipLzma2,
@@ -338,6 +360,16 @@ pub enum Start {
         /// How the chunk starts before the target become known.
         framing: Lzma2Framing,
     },
+    /// ZIP Deflate: fetch the entry's packed bytes from `fetch_from` (`plan.fetch_from`) to its end and run
+    /// [`complete_deflate`] with known plaintext covering `donor`. The restart lands at a block start at least
+    /// [`RestartOptions::min_overlap`] before the target, proven by overlap, and the rest is proven by the entry's
+    /// size and CRC32.
+    Deflate {
+        plan: DeflatePlan,
+        /// The known plaintext to supply: everything before the target, from the entry's start (the window lies
+        /// somewhere before the restart, which only the search finds, and the CRC32 proof covers the whole entry).
+        donor: Range<u64>,
+    },
 }
 
 /// How a [`Start::Lzma2`] plan learns where the folder's LZMA2 chunks start. Only a walk of chunk headers from the
@@ -463,8 +495,52 @@ pub fn open_at(map: &MemberMap, member: usize, offset: u64, options: &OpenAtOpti
                 stream_spans(folder.packed.iter().map(|s| (s.volume, s.packed.clone(), s.stream.start)), fetch_from),
             )
         }
+        RestartGrain::DeflateBlocks => {
+            let entry = deflate_entry(m, size);
+            let options = RestartOptions {
+                estimate: options.estimate,
+                search: options.search.unwrap_or(restart::SEARCH),
+                ..RestartOptions::default()
+            };
+            let p = restart::plan(&entry, offset, &options);
+            plan(
+                Start::Deflate { plan: p, donor: 0..offset },
+                p.fetch_from,
+                stream_spans(m.pieces.iter().map(|q| (q.volume, q.packed.clone(), q.stream_offset)), p.fetch_from),
+            )
+        }
         RestartGrain::StartOnly => Err(OpenAtError::StartOnly(restart.layer)),
     }
+}
+
+fn deflate_entry(m: &MapMember, size: u64) -> DeflateEntry {
+    DeflateEntry { packed_size: m.packed_size, size, crc32: m.checks.and_then(|c| c.crc32) }
+}
+
+/// Finishes a [`Start::Deflate`] plan: searches the packed bytes `reader` gives (the entry's packed stream from the
+/// plan's `fetch_from` to its end, read once, in order) for a Deflate block start before the target, proves it by
+/// overlap with `known` (the entry's output from `known_base`, covering at least the plan's `donor` for the CRC32
+/// proof; at least the window and overlap before the restart in any case), and writes the entry's output from the
+/// target to its end into `sink`. `options` bounds the search; its `estimate` and `search` are taken from the plan.
+///
+/// On [`OpenAtError::Deflate`] with [`RestartError::NotFound`], retry with its `retry` plan (a larger search region)
+/// or from the entry's start; after output was written, an error means the sink's bytes must be discarded.
+#[allow(clippy::too_many_arguments)]
+pub fn complete_deflate<R: std::io::Read, W: std::io::Write>(
+    map: &MemberMap,
+    plan: &OpenAt,
+    reader: R,
+    known_base: u64,
+    known: &[u8],
+    sink: &mut W,
+    options: &RestartOptions,
+) -> Result<DeflateRestart, OpenAtError> {
+    let Start::Deflate { plan: p, .. } = plan.start else { return Err(OpenAtError::WrongPlan) };
+    let m = map.members.get(plan.member).ok_or(OpenAtError::NoMember(plan.member))?;
+    let size = m.unpacked_size.ok_or(OpenAtError::SizeUnknown)?;
+    let options = RestartOptions { estimate: Some(p.estimate), ..options.clone() };
+    restart::restart(&deflate_entry(m, size), &p, reader, known_base, known, sink, &options)
+        .map_err(OpenAtError::Deflate)
 }
 
 /// The spans of a packed stream from stream offset `from` to its end.
