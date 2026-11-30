@@ -92,7 +92,8 @@ impl EncodedHeader {
     /// Checks a packed stream's bytes (for example borrowed from another copy) against its length and, when stated,
     /// its CRC-32 ([`Self::packed_crc`]; without one only the length is checked).
     pub fn check_packed(&self, bytes: &[u8]) -> Result<(), HeaderError> {
-        let expected = self.packed.end - self.packed.start;
+        // The fields are public, so a caller can build a reversed range: refuse it rather than underflow.
+        let expected = self.packed.end.checked_sub(self.packed.start).ok_or(HeaderError::PackedOutOfRange)?;
         if bytes.len() as u64 != expected {
             return Err(HeaderError::PackedLength { expected, actual: bytes.len() as u64 });
         }
@@ -238,6 +239,20 @@ impl StartHeader {
         })
     }
 
+    /// Checks StartHeaderCRC against the other fields again (the 20 bytes it covers, rebuilt from them), for a header
+    /// that may not have come from [`Self::parse`].
+    pub fn check_seal(&self) -> Result<(), HeaderError> {
+        let mut covered = [0u8; 20];
+        covered[..8].copy_from_slice(&self.next_header_offset.to_le_bytes());
+        covered[8..16].copy_from_slice(&self.next_header_size.to_le_bytes());
+        covered[16..].copy_from_slice(&self.next_header_crc.to_le_bytes());
+        let actual = crate::crc32::hash(&covered);
+        if actual != self.start_header_crc {
+            return Err(HeaderError::StartHeaderCrc { stored: self.start_header_crc, actual });
+        }
+        Ok(())
+    }
+
     /// The archive has no next header (`NextHeaderSize` is 0).
     pub fn is_empty(&self) -> bool {
         self.next_header_size == 0
@@ -330,6 +345,9 @@ pub fn borrow_next_header(
     donor: &StartHeader,
     donor_bytes: &[u8],
 ) -> Result<NextHeaderKind, HeaderError> {
+    // StartHeader's fields are public, so either header may not have come from `parse`: check both seals again.
+    target.check_seal()?;
+    donor.check_seal()?;
     if !target.same_next_header(donor) {
         return Err(HeaderError::StartHeadersDiffer);
     }

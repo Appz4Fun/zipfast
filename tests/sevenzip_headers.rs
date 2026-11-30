@@ -100,6 +100,11 @@ fn an_encoded_header_reports_its_packed_stream() {
         bad[0] ^= 1;
         assert!(matches!(with_crc.check_packed(&bad), Err(HeaderError::PackedCrc { .. })), "{name}");
         assert!(matches!(encoded.check_packed(&packed[1..]), Err(HeaderError::PackedLength { .. })), "{name}");
+        // A hand-built reversed range (the fields are public) is refused, not underflowed.
+        let reversed = EncodedHeader { packed: encoded.packed.end..encoded.packed.start, ..encoded.clone() };
+        if reversed.packed.start > reversed.packed.end {
+            assert_eq!(reversed.check_packed(packed), Err(HeaderError::PackedOutOfRange), "{name}");
+        }
     }
 }
 
@@ -288,6 +293,13 @@ fn a_next_header_is_not_borrowed_from_a_different_archive() {
     let mut bad = a_next.clone();
     bad[3] ^= 0x80;
     assert!(matches!(borrow_next_header(&a, &a, &bad), Err(HeaderError::NextHeaderCrc { .. })));
+    // A hand-built start header (the fields are public) that vouches for the damaged bytes is not trusted: its
+    // StartHeaderCRC no longer covers its fields, whether it is the donor or the target.
+    let forged = StartHeader { next_header_crc: zipfast::crc32::hash(&bad), ..a };
+    assert!(forged.check_seal().is_err());
+    assert!(a.check_seal().is_ok());
+    assert!(matches!(borrow_next_header(&forged, &forged, &bad), Err(HeaderError::StartHeaderCrc { .. })));
+    assert!(matches!(borrow_next_header(&a, &forged, &bad), Err(HeaderError::StartHeaderCrc { .. })));
     // A start header differing in any one of offset, size or CRC does not match.
     let base = start_bytes(100, 50, 7);
     let base = StartHeader::parse(&base).unwrap();
