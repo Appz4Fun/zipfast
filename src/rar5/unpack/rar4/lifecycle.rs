@@ -151,6 +151,10 @@ impl Rar4Decoder {
                 // which must be complete and checked now; no archiver writes such a block.
                 return Err(Rar4DecodeError::Malformed("RAR4 filter block runs past the member"));
             }
+            if self.in_tail && self.strict_end && self.phase.ppm() {
+                // Options::seven_zip_strict: the data ends before the PPM end-of-file marker
+                return Err(Rar4DecodeError::Malformed("PPM data ends before the end-of-file marker"));
+            }
             if self.in_tail && self.produced == self.expected {
                 // The member's data ends inside its end-of-file marker.
                 self.end_tail();

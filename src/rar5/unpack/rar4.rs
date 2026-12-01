@@ -561,6 +561,8 @@ pub(crate) struct Rar4Decoder {
     out_start: u64,
     filled: usize,
     table_builds: u64,
+    /// [`Self::set_strict_end`]: past a PPM member's output, decode on to its end-of-file marker
+    strict_end: bool,
     /// Solid chaining: past a member's last byte, read its end-of-file marker for the next member's start.
     track_boundary: bool,
     /// Reading the end-of-file marker after the member's output is complete.
@@ -705,6 +707,7 @@ impl Rar4Decoder {
             filled: 0,
             table_builds: 0,
             track_boundary: false,
+            strict_end: false,
             in_tail: false,
             boundary: None,
             ppm: None,
@@ -809,7 +812,7 @@ impl Rar4Decoder {
             match self.step_counted(input, sink) {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
-                Err(error) if self.in_tail && Self::tail_tolerates(&error) => self.end_tail(),
+                Err(error) if self.in_tail && !self.strict_end && Self::tail_tolerates(&error) => self.end_tail(),
                 Err(error) => return Err(error),
             }
         }
@@ -1128,6 +1131,13 @@ impl Rar4Decoder {
     pub(crate) fn take_zero_filled(&mut self) -> bool {
         std::mem::take(&mut self.zero_filled)
     }
+    /// `Options::seven_zip_strict`: a member whose output ends in a PPM block is decoded on, as 7-Zip 26.06 decodes
+    /// it, to its end-of-file marker (an escape then 2). Whatever lies between is decoded and dropped. A code that
+    /// fails to decode there, or data ending before the marker, fails the member, and the output held since the
+    /// last flush is never written. Off, only a marker right after the output is read, and nothing there fails.
+    pub(crate) fn set_strict_end(&mut self, on: bool) {
+        self.strict_end = on;
+    }
     /// Bounds what the decoder takes beyond its window: a PPM model and the block a filter holds back. At most
     /// the 256 MiB a PPM block may ask for.
     pub(crate) fn set_memory_limit(&mut self, limit: u64) {
@@ -1151,8 +1161,11 @@ impl Rar4Decoder {
     /// Past the member's last output byte in a PPM block.
     fn ppm_output_done(&mut self, sink: &mut dyn Sink) -> DecodeResult<()> {
         if self.produced == self.expected && !self.in_tail && self.lifecycle == Lifecycle::Active {
-            self.flush(sink)?;
-            if self.track_boundary {
+            // in strict mode the output waits for the marker, and is dropped if it isn't reached
+            if !self.strict_end {
+                self.flush(sink)?;
+            }
+            if self.track_boundary || self.strict_end {
                 self.in_tail = true;
             } else {
                 self.saved_phase = Phase::Align;
@@ -1245,6 +1258,9 @@ impl Rar4Decoder {
             return Err(Rar4DecodeError::Malformed("PPM data ends early"));
         }
         if available == 0 && self.in_tail {
+            if self.strict_end {
+                return Err(Rar4DecodeError::Malformed("PPM data ends before the end-of-file marker"));
+            }
             self.end_tail();
             return Ok(true);
         }
@@ -1310,9 +1326,40 @@ impl Rar4Decoder {
             Phase::PpmVmCode { .. } => Then::VmByte(next()?),
             _ => return Err(Rar4DecodeError::State),
         };
+        if self.strict_end && self.finishing && bits.addr > self.ppm_in.len() {
+            // Options::seven_zip_strict: 7-Zip reads no byte past the member's data
+            return Err(Rar4DecodeError::Malformed("PPM data ends before the end-of-file marker"));
+        }
         self.ppm_pos = bits.addr;
         self.esc = esc;
         self.work.tick(1)?;
+        if self.in_tail && self.strict_end {
+            // Options::seven_zip_strict: decoded on to the end-of-file marker; nothing is written
+            match then {
+                Then::Escape => self.phase = Phase::PpmEscape,
+                Then::Tables => self.leave_ppm(),
+                Then::FileEnd => self.finish_tail(Phase::Align),
+                Then::Nothing | Then::Byte(_) => self.phase = Phase::PpmChar,
+                Then::Copy(distance, _) => {
+                    let history = self.chain_base.checked_add(self.produced).ok_or(Rar4DecodeError::CounterOverflow)?;
+                    if distance == 0 || distance > self.dictionary.len() as u64 || distance > history {
+                        return Err(Rar4DecodeError::Malformed("match distance outside initialized history"));
+                    }
+                    self.phase = Phase::PpmChar;
+                }
+                Then::Vm(first, len) => {
+                    if len == 0 {
+                        return Err(Rar4DecodeError::Malformed("empty RAR4 filter record"));
+                    }
+                    self.phase = Phase::PpmVmCode { first, left: len };
+                }
+                Then::VmByte(_) => {
+                    let Phase::PpmVmCode { first, left } = self.phase else { return Err(Rar4DecodeError::State) };
+                    self.phase = if left == 1 { Phase::PpmChar } else { Phase::PpmVmCode { first, left: left - 1 } };
+                }
+            }
+            return Ok(true);
+        }
         if self.in_tail {
             // past the output only the end-of-file escape belongs to the member
             match then {

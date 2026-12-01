@@ -3946,6 +3946,9 @@ pub(crate) struct Pending {
     /// [`UnverifiedOutput::Emit`]: an LZ match reached outside the history and wrote zeros, as UnRAR decodes it
     /// (the decoder's reason): it fails whatever its checksums say
     zero_filled: Option<&'static str>,
+    /// [`Options::seven_zip_strict`]: a part with a later continuation failed its packed-data check. The member is
+    /// still written whole and kept, then fails, as 7-Zip 26.06 writes it ("CRC Failed")
+    bad_part: Option<Box<RarFailure>>,
     /// its declared size, None when unknown: nothing past it is written (a member carrying more fails its size
     /// check; kept with [`Options::keep_broken`], or handed over under [`UnverifiedOutput::Emit`], it stops there,
     /// as UnRAR 7.30 and 7-Zip 26.06 write it)
@@ -3999,6 +4002,7 @@ impl Pending {
             orphan: false,
             unfiltered: false,
             zero_filled: None,
+            bad_part: None,
             declared: (!h.size_unknown()).then_some(h.unpacked_size),
             touch_folder: false,
         }
@@ -4557,6 +4561,7 @@ impl Books<'_, '_> {
 
 /// What a member written unfiltered ([`UnsupportedFilters::WriteUnfiltered`]) is reported with.
 const UNFILTERED_MESSAGE: &str = "unsupported method: VM filter, written unfiltered";
+const BAD_PART_MESSAGE: &str = "checksum error in a volume's part";
 /// The [`UnverifiedWritten::cause`] of a RAR member a [`SelectedEntry`] read wrote unfiltered: `Error::Unsupported`
 /// with this text.
 pub const UNFILTERED_SELECTED: &str = "VM filter, written unfiltered";
@@ -4617,6 +4622,18 @@ fn check_and_finish(books: &mut Books<'_, '_>, c: &Checks, mut p: Pending) -> Ru
         p.discard();
         let failure = p.context.integrity(RarIntegrityReason::Decoder(reason), false);
         return books.fail(&p.context, failure, reason);
+    }
+    // Options::seven_zip_strict: a part failed its packed-data check, but the member was written whole; it is kept
+    // with its times and fails, whatever its own checks say, as 7-Zip writes it
+    if let Some(failure) = p.bad_part.take() {
+        if p.link.take().is_some() {
+            p.discard();
+        } else if let Some(out) = p.out.take()
+            && let Err(e) = out.finish_detailed(|file| finish_file(file, &c.meta))
+        {
+            return Err(books.terminal(&p.context, e.detailed(false)));
+        }
+        return books.fail(&p.context, *failure, BAD_PART_MESSAGE);
     }
     if let Err(failure) = p.verify_checks(c.size, c.crc32, c.blake2sp, c.keyed) {
         let reason = match &failure {
@@ -6526,6 +6543,7 @@ impl Run<'_, '_, '_> {
             match rar4_part_decoder(&mut self.rar4, h, vol.main.is_solid(), limit, cancel) {
                 Ok(mut decoder) => {
                     decoder.set_write_unfiltered(self.opts.unsupported_filters == UnsupportedFilters::WriteUnfiltered);
+                    decoder.set_strict_end(self.opts.seven_zip_strict);
                     let emit = self.opts.unverified_output == UnverifiedOutput::Emit;
                     if cut_short || emit {
                         decoder.track_starts();
@@ -6718,12 +6736,18 @@ impl Run<'_, '_, '_> {
         if split_after {
             // The hash mode belongs to this part, even though CBC and its derived key span the member.
             let hash_key = p.hash_key(h.crypt.as_ref().is_some_and(|crypt| crypt.tweaked_crc));
-            let checks =
-                crate::rar5::session::RarChecks { crc32: h.crc32, blake2sp: h.blake2sp, keyed: hash_key.is_some() };
+            let crc32 = h.crc32.or_else(|| self.legacy_part_crc(h));
+            let checks = crate::rar5::session::RarChecks { crc32, blake2sp: h.blake2sp, keyed: hash_key.is_some() };
             if let Err(failure) = crate::rar5::member::verify_packed(&p.context, checks, part, part_blake, hash_key) {
+                if self.opts.seven_zip_strict {
+                    // written on whole, failed once it is in
+                    p.bad_part.get_or_insert_with(|| Box::new(failure));
+                    self.pending = Some(p);
+                    return Ok(());
+                }
                 let failure = Arc::new(failure);
                 if !p.passive {
-                    self.reports.failed(&p.context, Arc::clone(&failure), "checksum error in a volume's part")?;
+                    self.reports.failed(&p.context, Arc::clone(&failure), BAD_PART_MESSAGE)?;
                 }
                 p.discard();
                 if p.compressed {
@@ -6754,6 +6778,12 @@ impl Run<'_, '_, '_> {
             self.fail_in_order(&p.context, failure, "archive is truncated")?;
         }
         Ok(())
+    }
+
+    /// [`Options::seven_zip_strict`]: the packed-data CRC-32 a RAR 1.5 part with a later continuation stores, which
+    /// 7-Zip 26.06 checks as it checks a later version's (UnRAR checks it only from unpack version 20 on).
+    fn legacy_part_crc(&self, h: &FileHeader) -> Option<u32> {
+        h.rar4.filter(|raw| self.opts.seven_zip_strict && raw.unpack_version < 20).map(|raw| raw.stored_crc)
     }
 
     /// A file's last part is in: checks it whole and finishes it.
@@ -6829,13 +6859,15 @@ impl Run<'_, '_, '_> {
         }
         if split_after {
             if h.crc32.is_some_and(|want| part.finalize() != want) {
+                let reason = RarIntegrityReason::PackedPiece { crc32: true, blake2sp: false, keyed: false };
+                if self.opts.seven_zip_strict {
+                    // written on whole, failed once it is in
+                    p.bad_part.get_or_insert_with(|| Box::new(p.context.integrity(reason, false)));
+                    self.pending = Some(p);
+                    return Ok(());
+                }
                 if !p.passive {
-                    let reason = RarIntegrityReason::PackedPiece { crc32: true, blake2sp: false, keyed: false };
-                    self.reports.failed(
-                        &p.context,
-                        Arc::new(p.context.integrity(reason, false)),
-                        "checksum error in a volume's part",
-                    )?;
+                    self.reports.failed(&p.context, Arc::new(p.context.integrity(reason, false)), BAD_PART_MESSAGE)?;
                 }
                 p.discard();
             }
