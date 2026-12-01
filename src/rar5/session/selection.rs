@@ -741,6 +741,12 @@ impl SelectedRun {
             if cut.is_some() {
                 decoder.track_starts();
             }
+            if self.emit_unverified {
+                // UnverifiedOutput::Emit: a match reaching outside the history writes zeros, as UnRAR decodes it
+                decoder
+                    .zero_fill_history(self.limits.window_bytes.min(WINDOW_MAX))
+                    .map_err(|error| *error.detailed(pending.context().scope()).failure)?;
+            }
             Some(decoder)
         } else {
             None
@@ -750,6 +756,7 @@ impl SelectedRun {
             if let Some(decoder) = self.decoder.as_mut() {
                 // a decoder kept from the member before gets this one's rule
                 decoder.set_cut_short(cut_short || seven_zip_cut);
+                decoder.set_zero_fill(self.emit_unverified);
             }
             if cut.is_some()
                 && let Some(decoder) = self.decoder.as_mut()
@@ -935,10 +942,15 @@ impl SelectedRun {
             // the archive cut short: what UnRAR decodes of the member is checked as UnRAR checks it (`decode_bound`
             // fails it as the cut when that fails); no history goes on from what was decoded past the end, so a solid
             // member after it fails as one whose history is lost, whatever these checks say
+            let filled = zero_filled(rar4.as_mut(), self.decoder.as_mut().filter(|_| compressed));
             if compressed {
                 self.decoder = None;
                 self.rar4 = None;
                 self.failed = Some((index, Arc::new(copy_catalogue_issue(issue))));
+            }
+            if let Some(reason) = filled {
+                // UnverifiedOutput::Emit: decoded on as UnRAR decodes it, it fails as it did before
+                return Err(pending.context().integrity(RarIntegrityReason::Decoder(reason), false));
             }
             let final_checks = parts.last().expect("catalogue members have a part").checks;
             let checks = pending.verify_selected(
@@ -984,6 +996,8 @@ impl SelectedRun {
             }
         }
         let unfiltered = rar4.as_mut().is_some_and(Rar4Decoder::take_unfiltered);
+        let rar5 = self.decoder.as_mut().filter(|_| compressed && header.format == RarFormat::Rar5);
+        let zero_filled = zero_filled(rar4.as_mut(), rar5);
         if let Some(decoder) = rar4.filter(Rar4Decoder::has_boundary) {
             // the next member of the solid stream goes on from here
             self.rar4 = Some(decoder);
@@ -991,6 +1005,10 @@ impl SelectedRun {
         if unfiltered {
             // written in full, unchecked: its checksum can't match data a filter was meant to change
             return Err(RarFailure::Unsupported(RarUnsupported::FilterWrittenUnfiltered));
+        }
+        if let Some(reason) = zero_filled {
+            // UnverifiedOutput::Emit: decoded on as UnRAR decodes it, it fails as it did before
+            return Err(pending.context().integrity(RarIntegrityReason::Decoder(reason), false));
         }
         let final_checks = parts.last().expect("catalogue members have a part").checks;
         let checks = pending.verify_selected(
@@ -1066,7 +1084,13 @@ impl SelectedRun {
         }
         let first = &session.model.parts[member.parts.start];
         let solid = member.has_successor || session.volumes[first.volume].metadata.main.is_solid();
-        let window = window_for_detailed(header.dictionary, member.unpacked_size, solid)
+        // UnverifiedOutput::Emit: UnRAR reaches at least 256 KiB back before a match writes zeros
+        let dictionary = if self.emit_unverified {
+            crate::rar5::unpack::zero_fill_dictionary(header.dictionary)
+        } else {
+            header.dictionary
+        };
+        let window = window_for_detailed(dictionary, member.unpacked_size, solid)
             .map_err(|error| *error.detailed(context.scope()).failure)?;
         let allowed = self.limits.window_bytes.min(WINDOW_MAX);
         if window.size > allowed {
@@ -1090,6 +1114,18 @@ impl SelectedRun {
             self.decoder = Some(decoder);
         }
         Ok(())
+    }
+}
+
+/// The reason a member fails whose decoder zero-filled a match reaching outside the history
+/// ([`crate::extract::UnverifiedOutput::Emit`]), clearing the decoder's note of it.
+fn zero_filled(rar4: Option<&mut Rar4Decoder>, rar5: Option<&mut Unpacker>) -> Option<&'static str> {
+    if rar4.is_some_and(Rar4Decoder::take_zero_filled) {
+        Some(crate::rar5::unpack::rar4::ZERO_FILLED)
+    } else if rar5.is_some_and(Unpacker::take_zero_filled) {
+        Some(crate::rar5::unpack::ZERO_FILLED)
+    } else {
+        None
     }
 }
 

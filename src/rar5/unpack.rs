@@ -778,6 +778,10 @@ pub struct Unpacker {
     /// the current file's declared size, None when unknown
     size: Option<u64>,
     size_failure: Option<(u64, u64)>,
+    /// [`Self::set_zero_fill`]: a match reaching past the history writes zeros instead of failing
+    zero_fill: bool,
+    /// a match of the current file was zero-filled ([`Self::take_zero_filled`])
+    zero_filled: bool,
     /// [`Self::write_to_size`]: a file found running past its declared size first has its output up to that size
     /// emitted
     write_to_size: bool,
@@ -995,6 +999,8 @@ impl Unpacker {
             emitted: 0,
             size: None,
             size_failure: None,
+            zero_fill: false,
+            zero_filled: false,
             write_to_size: false,
             tables_ready: false,
             slot: Slot::filled(None),
@@ -1139,6 +1145,7 @@ impl Unpacker {
         self.emitted = 0;
         self.size = size;
         self.size_failure = None;
+        self.zero_filled = false;
         self.filters.clear();
         self.input.clear();
         // a resumed member ended at its last block; the next file of the solid stream has its own blocks, and the
@@ -1436,6 +1443,19 @@ impl Unpacker {
         self.size_failure.take()
     }
 
+    /// [`crate::extract::UnverifiedOutput::Emit`]: a match whose distance reaches past the stream's start (the
+    /// history decoded so far) or past the window's reach writes as many zeros as it is long and decoding goes on, as
+    /// UnRAR 7.30 decodes it, instead of failing; the file is then never good ([`Self::take_zero_filled`]). UnRAR
+    /// reaches [`zero_fill_dictionary`] back: give the decoder a window for that ([`window_for`]).
+    pub(crate) fn set_zero_fill(&mut self, on: bool) {
+        self.zero_fill = on;
+    }
+
+    /// Whether a match of the current file was zero-filled ([`Self::set_zero_fill`]), clearing it.
+    pub(crate) fn take_zero_filled(&mut self) -> bool {
+        std::mem::take(&mut self.zero_filled)
+    }
+
     /// Emits the rest of the current file and checks it ended where it should, then hands the sink the file's
     /// CRC32 if it wants it.
     fn check_end(&mut self, sink: &mut dyn Sink) -> Result<()> {
@@ -1564,6 +1584,18 @@ impl Unpacker {
                     _ => {
                         if let Some((len, d)) = resolve(tok, &mut history, &mut last_len) {
                             let mut copied = copy::<SPILLS>(win, sp, len, d, size_end);
+                            if matches!(copied, Err(MatchCopyError::Distance)) && self.zero_fill {
+                                self.zero_filled = true;
+                                let end = fill_zeros(win, sp, len, size_end);
+                                if end == sp + u64::from(len) {
+                                    sp = end;
+                                    continue;
+                                }
+                                self.size_failure =
+                                    self.size.map(|size| (size, (sp - self.file_base).saturating_add(u64::from(len))));
+                                sp = end;
+                                break 'apply Err(MatchCopyError::Size.into_legacy());
+                            }
                             if matches!(copied, Err(MatchCopyError::Floor))
                                 && let Some(seed) = self.seed.as_deref_mut().filter(|s| !s.strict)
                             {
@@ -1849,6 +1881,8 @@ impl Unpacker {
             floor,
             floor_from,
             seed,
+            zero_fill,
+            zero_filled,
             ..
         } = self;
         let mask = *mask;
@@ -1946,6 +1980,17 @@ impl Unpacker {
             }
             let Some((len, d)) = resolve(tok, &mut hist, &mut last) else { continue };
             let mut copied = copy::<SPILLS>(window, sp, len, d, size_end);
+            if matches!(copied, Err(MatchCopyError::Distance)) && *zero_fill {
+                *zero_filled = true;
+                let end = fill_zeros(window, sp, len, size_end);
+                if end == sp + u64::from(len) {
+                    sp = end;
+                    continue;
+                }
+                *size_failure = size.map(|size| (size, (sp - file_base).saturating_add(u64::from(len))));
+                sp = end;
+                break Err(MatchCopyError::Size.into_legacy());
+            }
             if matches!(copied, Err(MatchCopyError::Floor))
                 && let Some(s) = seed.as_deref_mut().filter(|s| !s.strict)
             {
@@ -2633,7 +2678,7 @@ enum MatchCopyError {
 impl MatchCopyError {
     fn into_legacy(self) -> Error {
         match self {
-            Self::Distance => corrupt("match reaches before the start of the data"),
+            Self::Distance => corrupt(ZERO_FILLED),
             Self::Size => corrupt("more data than the header says"),
             Self::Floor => Error::BadChecksum(
                 "resumed RAR 5.0 output copies from output before the window checked from the restart's anchor \
@@ -2642,6 +2687,27 @@ impl MatchCopyError {
             ),
         }
     }
+}
+
+/// [`Unpacker::set_zero_fill`]: the zeros a match [`copy`] refused for its distance writes, no further than
+/// `size_end`. Returns the stream position after them.
+#[cold]
+fn fill_zeros(window: Win<'_>, sp: u64, len: u32, size_end: u64) -> u64 {
+    let end = sp.saturating_add(u64::from(len)).min(size_end).max(sp);
+    for at in sp..end {
+        window.set(at, 0);
+    }
+    end
+}
+
+/// The reason a match reaching outside the history fails a file, also when it was zero-filled
+/// ([`Unpacker::set_zero_fill`]).
+pub(crate) const ZERO_FILLED: &str = "match reaches before the start of the data";
+
+/// The dictionary UnRAR 7.30 decodes a stream with under [`Unpacker::set_zero_fill`]: the declared one, but at least
+/// 256 KiB, how far back a match then reaches before it writes zeros.
+pub(crate) fn zero_fill_dictionary(dictionary: u64) -> u64 {
+    dictionary.max(crate::rar5::unpack::rar4::ZERO_FILL_WINDOW)
 }
 
 /// A match running past the file's declared end: the part before it goes into the window (UnRAR 7.30 and 7-Zip

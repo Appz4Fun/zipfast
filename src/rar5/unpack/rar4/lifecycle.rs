@@ -393,6 +393,7 @@ impl Rar4Decoder {
         self.hold.clear();
         self.hold_plain = 0;
         self.unfiltered = false;
+        self.zero_filled = false;
         self.filters.next_member();
         if self.track_boundary && frame.unpacked == 0 && frame.packed != 0 {
             self.in_tail = true;

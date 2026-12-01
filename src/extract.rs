@@ -3943,6 +3943,9 @@ pub(crate) struct Pending {
     orphan: bool,
     /// [`UnsupportedFilters::WriteUnfiltered`]: a block was written unfiltered, so it is kept unchecked and fails
     unfiltered: bool,
+    /// [`UnverifiedOutput::Emit`]: an LZ match reached outside the history and wrote zeros, as UnRAR decodes it
+    /// (the decoder's reason): it fails whatever its checksums say
+    zero_filled: Option<&'static str>,
     /// its declared size, None when unknown: nothing past it is written (a member carrying more fails its size
     /// check; kept with [`Options::keep_broken`], or handed over under [`UnverifiedOutput::Emit`], it stops there,
     /// as UnRAR 7.30 and 7-Zip 26.06 write it)
@@ -3995,6 +3998,7 @@ impl Pending {
             keep: None,
             orphan: false,
             unfiltered: false,
+            zero_filled: None,
             declared: (!h.size_unknown()).then_some(h.unpacked_size),
             touch_folder: false,
         }
@@ -4574,6 +4578,7 @@ fn check_and_finish(books: &mut Books<'_, '_>, c: &Checks, mut p: Pending) -> Ru
                 packed,
                 method: 0,
                 dictionary: 0,
+                zero_fill: false,
                 size: c.size.unwrap_or(p.checks.bytes),
                 size_checked: c.size.is_some(),
                 crc32: c.crc32,
@@ -4605,6 +4610,13 @@ fn check_and_finish(books: &mut Books<'_, '_>, c: &Checks, mut p: Pending) -> Ru
             return Err(books.terminal(&p.context, e.detailed(false)));
         }
         return books.fail(&p.context, failure, UNFILTERED_MESSAGE);
+    }
+    // UnverifiedOutput::Emit: written as UnRAR decodes it, with zeros for a match reaching outside the history; it
+    // fails as it did before it was decoded on
+    if let Some(reason) = p.zero_filled {
+        p.discard();
+        let failure = p.context.integrity(RarIntegrityReason::Decoder(reason), false);
+        return books.fail(&p.context, failure, reason);
     }
     if let Err(failure) = p.verify_checks(c.size, c.crc32, c.blake2sp, c.keyed) {
         let reason = match &failure {
@@ -5406,6 +5418,7 @@ impl Run<'_, '_, '_> {
                 packed,
                 method: h.method,
                 dictionary: h.dictionary,
+                zero_fill: self.opts.unverified_output == UnverifiedOutput::Emit,
                 size: h.unpacked_size,
                 size_checked: true,
                 crc32: h.crc32,
@@ -6148,8 +6161,14 @@ impl Run<'_, '_, '_> {
         }
         if h.format == RarFormat::Rar5 && h.method != 0 {
             let solid_archive = vol.main.is_solid();
+            // UnverifiedOutput::Emit: UnRAR reaches at least 256 KiB back before a match writes zeros
+            let dictionary = if self.opts.unverified_output == UnverifiedOutput::Emit {
+                crate::rar5::unpack::zero_fill_dictionary(h.dictionary)
+            } else {
+                h.dictionary
+            };
             let ready = if h.solid {
-                if crate::rar5::member::continue_decoder(&mut self.stream, h.dictionary, size) {
+                if crate::rar5::member::continue_decoder(&mut self.stream, dictionary, size) {
                     Ok(())
                 } else {
                     let failure = self.dependency_failure();
@@ -6162,7 +6181,7 @@ impl Run<'_, '_, '_> {
                 }
             } else {
                 self.unavailable = None;
-                match window_for_detailed(h.dictionary, size, solid_archive) {
+                match window_for_detailed(dictionary, size, solid_archive) {
                     Ok(window) if self.selection.is_some() && window.size > RAR_SELECTED_WINDOW_LIMIT => {
                         return Err(invariant(
                             "selected RAR window limit",
@@ -6229,10 +6248,12 @@ impl Run<'_, '_, '_> {
     }
 
     /// Whether `h` can be decoded behind the files before it in a solid stream: compressed, whole in this volume, of
-    /// known size, with threads to spare.
+    /// known size, with threads to spare. Not under [`UnverifiedOutput::Emit`], where each file's decoder notes
+    /// whether it zero-filled a match ([`Unpacker::set_zero_fill`]), which a queue of files sharing it would blur.
     fn queueable(&self, vol: &Volume, h: &FileHeader) -> bool {
         h.format == RarFormat::Rar5
             && self.threads > 1
+            && self.opts.unverified_output != UnverifiedOutput::Emit
             && !self.reads_past_cut(h)
             && vol.main.is_solid()
             && h.method != 0
@@ -6481,6 +6502,10 @@ impl Run<'_, '_, '_> {
             return self.stored_parallel(vol, h, p);
         }
         let mut stream = if h.format == RarFormat::Rar5 && p.compressed { self.stream.take() } else { None };
+        if let Some(stream) = stream.as_mut() {
+            // UnverifiedOutput::Emit: a match reaching outside the history writes zeros, as UnRAR decodes it
+            stream.set_zero_fill(self.opts.unverified_output == UnverifiedOutput::Emit);
+        }
         if (cut_short || self.opts.unverified_output == UnverifiedOutput::Emit)
             && let Some(stream) = stream.as_mut()
         {
@@ -6501,11 +6526,16 @@ impl Run<'_, '_, '_> {
             match rar4_part_decoder(&mut self.rar4, h, vol.main.is_solid(), limit, cancel) {
                 Ok(mut decoder) => {
                     decoder.set_write_unfiltered(self.opts.unsupported_filters == UnsupportedFilters::WriteUnfiltered);
-                    if cut_short || self.opts.unverified_output == UnverifiedOutput::Emit {
+                    let emit = self.opts.unverified_output == UnverifiedOutput::Emit;
+                    if cut_short || emit {
                         decoder.track_starts();
                     }
+                    // UnverifiedOutput::Emit: a match reaching outside the history writes zeros, as UnRAR decodes it
+                    let zero_fill = if emit { decoder.zero_fill_history(limit) } else { Ok(()) };
                     // the zeros a member cut short is read on with (emit_cut_short)
-                    match if cut_short { decoder.extend_packed(CUT_PAD as u64) } else { Ok(()) } {
+                    match zero_fill
+                        .and_then(|()| if cut_short { decoder.extend_packed(CUT_PAD as u64) } else { Ok(()) })
+                    {
                         Ok(()) => Some(decoder),
                         Err(error) => {
                             rar4_error = Some(error);
@@ -6661,6 +6691,12 @@ impl Run<'_, '_, '_> {
         }
         if !split_after && let Some(decoder) = rar4.as_mut() {
             p.unfiltered = decoder.take_unfiltered();
+            if decoder.take_zero_filled() {
+                p.zero_filled = Some(crate::rar5::unpack::rar4::ZERO_FILLED);
+            }
+        }
+        if !split_after && stream.as_mut().is_some_and(Unpacker::take_zero_filled) {
+            p.zero_filled = Some(crate::rar5::unpack::ZERO_FILLED);
         }
         if cut_short {
             // decoded on past the end: no history goes on from it

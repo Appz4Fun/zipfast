@@ -56,6 +56,12 @@ pub(crate) enum Rar4DecodeError {
 
 const CHUNK: usize = 65536;
 const OUTPUT: usize = 32768;
+/// The window UnRAR 7.30 decodes RAR 2.x and 5.0 in when the header's dictionary is smaller: how far back a match may
+/// reach before it writes zeros ([`Rar4Decoder::zero_fill_history`]).
+pub(crate) const ZERO_FILL_WINDOW: u64 = 256 << 10;
+/// The reason a match reaching outside the history fails a member, also when it was zero-filled
+/// ([`Rar4Decoder::zero_fill_history`]).
+pub(crate) const ZERO_FILLED: &str = "match distance outside initialized history";
 // Output not yet handed to the sink is read back from the window, which must not wrap onto it first.
 const _: () = assert!(2 * OUTPUT <= 65536, "the smallest RAR4 window holds two output buffers");
 /// Input [`Rar4Decoder::fast_tokens`] keeps in hand: the longest LZ token (a 15-bit code, 5 length bits, a 15-bit
@@ -583,6 +589,11 @@ pub(crate) struct Rar4Decoder {
     write_unfiltered: bool,
     /// a block of this member was written unfiltered
     unfiltered: bool,
+    /// [`crate::extract::UnverifiedOutput::Emit`] ([`Self::zero_fill_history`]): an LZ match reaching outside the
+    /// history writes zeros, as UnRAR 7.30 decodes it, instead of failing
+    zero_fill: bool,
+    /// an LZ match of this member was zero-filled ([`Self::take_zero_filled`])
+    zero_filled: bool,
     /// [`crate::extract::UnverifiedOutput::Emit`]: where the latest LZ tokens started, for [`Self::flush_decoded`]
     starts: Option<Box<TokenStarts>>,
     /// [`Self::cut_short`]: the bytes of real data fed, and how far before their end a token is left out
@@ -707,6 +718,8 @@ impl Rar4Decoder {
             hold: Vec::new(),
             write_unfiltered: false,
             unfiltered: false,
+            zero_fill: false,
+            zero_filled: false,
             starts: None,
             data_end: None,
             lenient: false,
@@ -1087,6 +1100,34 @@ impl Rar4Decoder {
     pub(crate) fn take_unfiltered(&mut self) -> bool {
         std::mem::take(&mut self.unfiltered)
     }
+    /// [`crate::extract::UnverifiedOutput::Emit`]: an LZ match (RAR 2.0 and 2.9) whose distance reaches past the
+    /// history decoded so far, or past [`ZERO_FILL_WINDOW`] or the dictionary if larger, writes as many zeros as it is
+    /// long and decoding goes on, as UnRAR 7.30 decodes it; a match up to that far back copies as usual, though it
+    /// reaches past the header's dictionary. The member is then never good ([`Self::take_zero_filled`]). Call it before
+    /// the decoder's first byte: it widens a fresh window to that size, as far as `window_limit` allows.
+    pub(crate) fn zero_fill_history(&mut self, window_limit: u64) -> DecodeResult<()> {
+        self.zero_fill = true;
+        let want = ZERO_FILL_WINDOW.min(window_limit) as usize;
+        if self.chain_base != 0 || self.produced != 0 || self.dictionary.len() >= want {
+            return Ok(());
+        }
+        // a power of two, as the window's masks need: ZERO_FILL_WINDOW is, and a smaller limit rounds down
+        let want = if want.is_power_of_two() { want } else { want.next_power_of_two() / 2 };
+        if want <= self.dictionary.len() {
+            return Ok(());
+        }
+        self.dictionary
+            .try_reserve_exact(want - self.dictionary.len())
+            .map_err(|_| Rar4DecodeError::Allocation { requested: want as u64 })?;
+        self.work.tick((want - self.dictionary.len()) as u64)?;
+        self.dictionary.resize(want, 0);
+        Ok(())
+    }
+    /// Whether an LZ match of the member just decoded was zero-filled ([`Self::zero_fill_history`]), clearing it for
+    /// the next member.
+    pub(crate) fn take_zero_filled(&mut self) -> bool {
+        std::mem::take(&mut self.zero_filled)
+    }
     /// Bounds what the decoder takes beyond its window: a PPM model and the block a filter holds back. At most
     /// the 256 MiB a PPM block may ask for.
     pub(crate) fn set_memory_limit(&mut self, limit: u64) {
@@ -1407,6 +1448,9 @@ impl Rar4Decoder {
         }
         // past a cut (zero_window): a match reaching before the history copies the zeros there
         if distance == 0 || distance > self.binding.frame.dictionary || (distance > history && !self.zero_window) {
+            if self.zero_fill {
+                return self.start_zero_fill(length, distance, history);
+            }
             return Err(Rar4DecodeError::Malformed("match distance outside initialized history"));
         }
         let end = self.produced.checked_add(length).ok_or(Rar4DecodeError::CounterOverflow)?;
@@ -1441,6 +1485,22 @@ impl Rar4Decoder {
         self.phase = Phase::Copy { distance: if reachable { distance } else { 0 }, left: length };
         Ok(())
     }
+    /// [`Self::zero_fill_history`]: a match [`Self::start_copy`] would refuse. One that reaches no farther than the
+    /// window and the history copies; any other writes zeros (`Phase::Copy` with distance 0).
+    #[cold]
+    fn start_zero_fill(&mut self, length: u64, distance: u64, history: u64) -> DecodeResult<()> {
+        let end = self.produced.checked_add(length).ok_or(Rar4DecodeError::CounterOverflow)?;
+        if end > self.expected {
+            return Err(Rar4DecodeError::DecodedSize { expected: self.expected, actual: end });
+        }
+        let copies = distance != 0 && distance <= history && distance <= self.dictionary.len() as u64;
+        if !copies {
+            self.zero_filled = true;
+        }
+        self.last_length = length;
+        self.phase = Phase::Copy { distance: if copies { distance } else { 0 }, left: length };
+        Ok(())
+    }
     fn length(index: usize) -> (u64, u8) {
         if index < 8 {
             (index as u64, 0)
@@ -1462,12 +1522,12 @@ impl Rar4Decoder {
         }
     }
     /// The next bytes of a match (`Phase::Copy`): as many as go straight to the output, else one through
-    /// [`Self::emit`]. The caller charged one unit of work.
+    /// [`Self::emit`] (a zero, for distance 0: [`Self::start_zero_fill`]). The caller charged one unit of work.
     #[inline]
     fn copy_step(&mut self, distance: u64, left: u64, sink: &mut dyn Sink) -> DecodeResult<()> {
         let cursor = self.chain_base.checked_add(self.produced).ok_or(Rar4DecodeError::CounterOverflow)?;
-        let done = if distance == 0 && self.lenient {
-            // a member the archive cuts short: a match reaching before what was decoded copies zeros
+        let done = if distance == 0 {
+            // a member the archive cuts short (lenient) or a zero-filled match before history: copies zeros
             self.emit(0, sink)?;
             1
         } else {
@@ -2062,7 +2122,11 @@ impl legacy::Out for LegacyOut<'_> {
         let dist = u64::from(dist);
         let reachable = dist != 0 && dist <= history && dist <= d.dictionary.len() as u64;
         if !reachable && !lenient {
-            return Err(Rar4DecodeError::Malformed("match distance outside initialized history"));
+            if !d.zero_fill {
+                return Err(Rar4DecodeError::Malformed("match distance outside initialized history"));
+            }
+            // Rar4Decoder::zero_fill_history: zeros, as for RAR 1.5, but the member is never good
+            d.zero_filled = true;
         }
         d.work.tick(len)?;
         for _ in 0..len {

@@ -63,6 +63,9 @@ pub(crate) struct JobData {
     /// 0 for stored
     pub method: u8,
     pub dictionary: u64,
+    /// [`crate::extract::UnverifiedOutput::Emit`]: a match reaching outside the history writes zeros, as UnRAR decodes
+    /// it, and the file fails
+    pub zero_fill: bool,
     pub size: u64,
     pub size_checked: bool,
     pub crc32: Option<u32>,
@@ -289,7 +292,7 @@ fn run_job(
     cancel: Option<&Cancellation>,
 ) -> Outcome {
     let canceled = || cancel.is_some_and(Cancellation::is_canceled);
-    let JobData { packed, method, dictionary, size, size_checked, crc32, blake2sp, out, meta, keep } = data;
+    let JobData { packed, method, dictionary, zero_fill, size, size_checked, crc32, blake2sp, out, meta, keep } = data;
     let mut hasher = crate::crc32::Hasher::new();
     let mut blake = blake2sp.map(|_| Blake2sp::new());
     let mut out = match out.map(|place| create_target_detailed(place, Some(size))).transpose() {
@@ -322,7 +325,7 @@ fn run_job(
     let decoded = if method == 0 {
         sink(&packed).map_err(|e| decoder_failure(e, scope.clone(), RarPasswordEvidence::NotEncrypted))
     } else {
-        decode(&packed, dictionary, size, unpacker, &mut sink, scope.clone())
+        decode(&packed, dictionary, zero_fill, size, unpacker, &mut sink, scope.clone())
     };
     if let Some(fault) = output_fault {
         return Outcome::Fatal(fault);
@@ -404,11 +407,13 @@ pub(crate) fn decoder_failure_with_size(
 fn decode(
     packed: &[u8],
     dictionary: u64,
+    zero_fill: bool,
     size: u64,
     unpacker: &mut Option<Unpacker>,
     sink: &mut dyn Sink,
     scope: RarScope,
 ) -> RarResult<()> {
+    let dictionary = if zero_fill { crate::rar5::unpack::zero_fill_dictionary(dictionary) } else { dictionary };
     let window = window_for_detailed(dictionary, Some(size), false).map_err(|e| e.detailed(scope.clone()))?;
     let u = match unpacker.as_mut().filter(|u| u.fits(window)) {
         Some(u) => u,
@@ -420,11 +425,16 @@ fn decode(
         }
     };
     u.restart(window, Some(size));
+    u.set_zero_fill(zero_fill);
     // a file running past its declared size is written to it first: kept (Options::keep_broken), it holds what UnRAR
     // 7.30 `x -kb` and 7-Zip 26.06 `x` keep; otherwise it is removed as before
     u.write_to_size(true);
     u.feed(packed, sink)
         .and_then(|()| u.finish(sink))
+        .and_then(|()| {
+            // zero-filled: written as UnRAR decodes it, and failed as it was before it was decoded on
+            if u.take_zero_filled() { Err(Error::Corrupt(crate::rar5::unpack::ZERO_FILLED)) } else { Ok(()) }
+        })
         .map_err(|e| decoder_failure_with_size(e, scope, RarPasswordEvidence::NotEncrypted, u.take_size_failure()))
 }
 
