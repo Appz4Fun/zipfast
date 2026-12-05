@@ -4869,7 +4869,9 @@ fn deferred_output_sync_skips_the_output_fsync_and_still_anchors() {
     let (_, plain) = output_syncs(PartialLimits::default(), &[], plain_dir.path());
     let dir = tempfile::tempdir().unwrap();
     let (run, skipped) = output_syncs(deferred.clone(), &[], dir.path());
-    assert!(skipped < plain, "deferred {skipped} output syncs, default {plain}");
+    // one member: the two syncs at creation, none at its commit
+    assert_eq!(skipped, 2, "deferred {skipped} output syncs, default {plain}");
+    assert!(plain > skipped, "default {plain} output syncs");
     assert_eq!(fs::read(dir.path().join("out/e.bin")).unwrap(), fixture.plain);
     let mut file = reopen_limited(dir.path(), run, Some("pw"), deferred.clone(), ProgressiveLimits::default()).unwrap();
     assert!(file.remaining().unwrap().is_empty());
