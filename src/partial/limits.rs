@@ -76,6 +76,18 @@ pub struct PartialLimits {
     /// already known (an alt byte the archive byte may correct) and every encrypted member still take a
     /// transaction of their own.
     pub group_refills: bool,
+    /// Opt-in: group commits and transactions skip the output file's data sync (`fsync`). The ledger, journal,
+    /// directory and anchor syncs are unchanged, and so is the sync at creation. Off by default.
+    ///
+    /// For a caller that makes the output durable itself, later and off its critical path (RustyGet: a background
+    /// `fdatasync` after the output was published). Crash semantics change: an anchored state may claim output
+    /// bytes that were still in the page cache, so after a kernel crash or power loss a reopened handle can report
+    /// as known bytes that the disk never received, and its checks pass from the recorded CRC leaves without
+    /// reading them back. The caller must keep its own durable "not synced yet" record from before the first write
+    /// until it has synced the output, and must not trust (discard and extract again) a state reopened after the
+    /// machine restarted while that record was set. A process crash on a running kernel loses nothing: the page
+    /// cache still holds the bytes, and syncing the output then makes the state true.
+    pub defer_output_sync: bool,
 }
 /// Hard cap of [`PartialLimits::group_commit_bytes`].
 const GROUP_COMMIT_BYTES_MAX: u64 = 16 << 30;
@@ -98,6 +110,7 @@ impl Default for PartialLimits {
             group_commit_interval: std::time::Duration::from_secs(2),
             group_holes: false,
             group_refills: false,
+            defer_output_sync: false,
         }
     }
 }

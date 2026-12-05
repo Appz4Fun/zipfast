@@ -208,6 +208,17 @@ pub fn exclusion_lstat_count() -> u64 {
 }
 thread_local! {
     static THREAD_SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static THREAD_OUTPUT_SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// Counts one output file data sync in the calling thread's total.
+fn count_output_sync() {
+    THREAD_OUTPUT_SYNCS.with(|n| n.set(n.get() + 1));
+}
+/// Output file data syncs issued by the calling thread (part of [`durable_sync_count_this_thread`]), so a test can
+/// tell them from journal, directory and page syncs. See [`PartialLimits::defer_output_sync`].
+#[doc(hidden)]
+pub fn output_sync_count_this_thread() -> u64 {
+    THREAD_OUTPUT_SYNCS.with(std::cell::Cell::get)
 }
 /// Counts one durable sync in the process-wide and the calling thread's totals.
 fn count_sync() {
@@ -1758,7 +1769,7 @@ impl PartialCore {
             op.bundle.write_files(&files)?;
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             tests::state::fault_sync().map_err(|e| io_error(OutputOperation::Flush, e))?;
-            self.native.sync()?;
+            self.sync_output()?;
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             tests::state::checkpoint("output-sync");
             self.check(op)?;
@@ -1955,12 +1966,20 @@ impl PartialCore {
             error
         })
     }
+    /// The output sync before a commit or transaction is anchored, unless the caller syncs the output itself
+    /// (`PartialLimits::defer_output_sync`).
+    fn sync_output(&self) -> PartialResult<()> {
+        if self.budget.limits.defer_output_sync {
+            return Ok(());
+        }
+        self.native.sync()
+    }
     fn finish_transaction(&self, data: &mut CoreData, transaction: Transaction) -> PartialResult<()> {
         let intent_anchor = transaction.intent.anchor.clone();
         let finish = (|| {
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             tests::state::fault_sync().map_err(|e| io_error(OutputOperation::Flush, e))?;
-            self.native.sync()?;
+            self.sync_output()?;
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             tests::state::checkpoint("output-sync");
             self.check(data)?;
