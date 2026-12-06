@@ -21,7 +21,7 @@ use super::{
     *,
 };
 use crate::{
-    crypto::{HmacSha1, WinZipCtr, ZipCrypto, derive_winzip_cancellable},
+    crypto::{HmacSha1Pipe, WinZipCtr, ZipCrypto, derive_winzip_cancellable},
     extract::Cancellation,
 };
 use std::io::Read;
@@ -70,7 +70,7 @@ pub(super) struct PendingAes<'a, 's> {
     source: &'s mut dyn CiphertextSource,
     plan: budget::MemberPlan,
     crc_required: bool,
-    hmac: HmacSha1,
+    hmac: HmacSha1Pipe,
     key: [u8; 32],
     key_len: usize,
     tag: [u8; 10],
@@ -275,8 +275,15 @@ impl<'a, 's> PendingAes<'a, 's> {
             Ok(v) => v,
             Err(e) => return checked(Err(e.into()), source, view),
         };
+        // The HMAC is taken of each piece as it goes into the owned copy; what is decrypted later is read back from
+        // that copy, which is ours alone (memory, or a private spool whose name is gone and whose identity is checked).
+        let mut hmac = HmacSha1Pipe::new(&keys[key_len..2 * key_len], len);
+        let mut observe = |piece: &[u8]| -> Result<(), ReadFault> {
+            view.with_state(|s| s.encrypted.work(piece.len() as u64))?;
+            hmac.update(piece).ok_or(ReadFault::CounterOverflow)
+        };
         // Verifier failure above never acquires owned payload storage.
-        let mut owned = match OwnedCiphertext::copy_view(view, directory, source, len, scratch, cancel) {
+        let mut owned = match OwnedCiphertext::copy_view(view, directory, source, len, scratch, cancel, &mut observe) {
             Ok(owned) => owned,
             Err(error) => return checked(Err(error), source, view),
         };
@@ -300,7 +307,7 @@ impl<'a, 's> PendingAes<'a, 's> {
             source,
             plan,
             crc_required: matches!(kind, InputKind::Aes { version: 1, .. }),
-            hmac: HmacSha1::new(&keys[key_len..2 * key_len]),
+            hmac,
             key,
             key_len,
             tag,
@@ -316,14 +323,8 @@ impl<'a, 's> PendingAes<'a, 's> {
             if scratch.is_empty() || scratch.len() > io::WINDOW {
                 return Err(ReadFault::InvalidPlan);
             }
-            loop {
-                let n = self.owned.read_chunk(scratch, cancel)?;
-                if n == 0 {
-                    break;
-                }
-                self.ledger.with_state(|s| s.encrypted.work(n as u64))?;
-                self.hmac.update(&scratch[..n]).ok_or(ReadFault::CounterOverflow)?;
-            }
+            io::canceled(Some(cancel))?;
+            // every byte was hashed as it was copied in
             if !bool::from(self.hmac.finish()[..10].ct_eq(&self.tag)) {
                 return Err(ReadFault::AuthenticationFailed);
             }
@@ -432,7 +433,7 @@ pub(super) struct StreamingAes<'a, 's> {
     source: &'s mut dyn CiphertextSource,
     pub(super) plan: budget::MemberPlan,
     pub(super) crc_required: bool,
-    hmac: HmacSha1,
+    hmac: HmacSha1Pipe,
     ctr: WinZipCtr,
     remaining: u64,
 }
@@ -452,7 +453,7 @@ impl<'a, 's> StreamingAes<'a, 's> {
             source,
             plan,
             crc_required: matches!(kind, InputKind::Aes { version: 1, .. }),
-            hmac: HmacSha1::new(&keys[key_len..2 * key_len]),
+            hmac: HmacSha1Pipe::new(&keys[key_len..2 * key_len], plan.ciphertext),
             ctr: WinZipCtr::new(&keys[..key_len]).expect("validated AES key size"),
             remaining: plan.ciphertext,
         })

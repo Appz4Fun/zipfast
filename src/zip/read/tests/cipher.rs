@@ -142,7 +142,8 @@ fn independent_vectors_memory_disk_and_every_ctr_split() {
             }
             authenticated.finish(Ok(())).unwrap();
             assert_eq!(actual, plain);
-            let expected = frame.len() as u128 + if len as u64 > threshold { 3 * len as u128 } else { 0 };
+            // a spooled member: copied in (written, with its HMAC taken there), then read back once to decrypt
+            let expected = frame.len() as u128 + if len as u64 > threshold { 2 * len as u128 } else { 0 };
             ledger.with_state(|s| {
                 assert_eq!(s.encrypted.usage.io_bytes, expected);
                 assert_eq!(s.encrypted.usage.work_bytes, 2 * len as u128);

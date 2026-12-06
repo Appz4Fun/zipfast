@@ -248,8 +248,10 @@ impl<'a> OwnedCiphertext<'a> {
         scratch: &mut [u8],
         cancel: &Cancellation,
     ) -> ZipReadResult<Self> {
-        Self::copy_view(ledger.view(), Some(directory), source, len, scratch, cancel)
+        Self::copy_view(ledger.view(), Some(directory), source, len, scratch, cancel, &mut |_| Ok(()))
     }
+    /// Copies `len` bytes of `source` into memory or a private spool. `observe` sees every byte, in order, as it is
+    /// stored (the WinZip AES HMAC is taken there, so authenticating takes no second read of the spool).
     #[allow(clippy::result_large_err)] // Fixed inline terminal evidence.
     pub(super) fn copy_view(
         view: LedgerView<'a>,
@@ -258,6 +260,7 @@ impl<'a> OwnedCiphertext<'a> {
         len: u64,
         scratch: &mut [u8],
         cancel: &Cancellation,
+        observe: &mut dyn FnMut(&[u8]) -> Result<(), ReadFault>,
     ) -> ZipReadResult<Self> {
         let ledger = view;
         let threshold = ledger.with_state(|s| s.encrypted.limits.ciphertext_memory_bytes);
@@ -276,7 +279,9 @@ impl<'a> OwnedCiphertext<'a> {
             }
             let mut owned = Self::Memory(FixedCiphertext { bytes, position: 0, ledger: view, capacity: len });
             let result = match &mut owned {
-                Self::Memory(m) => read_exact(view, source, &mut m.bytes, IoStage::Source, cancel),
+                Self::Memory(m) => {
+                    read_exact(view, source, &mut m.bytes, IoStage::Source, cancel).and_then(|()| observe(&m.bytes))
+                }
                 #[cfg(unix)]
                 _ => unreachable!(),
             };
@@ -301,6 +306,7 @@ impl<'a> OwnedCiphertext<'a> {
                 while position < len {
                     let count = scratch.len().min((len - position).min(io::WINDOW as u64) as usize);
                     read_exact(view, source, &mut scratch[..count], IoStage::Source, cancel)?;
+                    observe(&scratch[..count])?;
                     let mut written = 0;
                     while written < count {
                         written += io::write(
