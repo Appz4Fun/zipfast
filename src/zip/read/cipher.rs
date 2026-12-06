@@ -21,7 +21,7 @@ use super::{
     *,
 };
 use crate::{
-    crypto::{HmacSha1Pipe, WinZipCtr, ZipCrypto, derive_winzip_cancellable},
+    crypto::{HMAC_PIPE_BYTES, HmacSha1Pipe, WinZipCtr, ZipCrypto, derive_winzip_cancellable, hmac_pipe_worth},
     extract::Cancellation,
 };
 use std::io::Read;
@@ -70,7 +70,7 @@ pub(super) struct PendingAes<'a, 's> {
     source: &'s mut dyn CiphertextSource,
     plan: budget::MemberPlan,
     crc_required: bool,
-    hmac: HmacSha1Pipe,
+    hmac: ChargedPipe<'a>,
     key: [u8; 32],
     key_len: usize,
     tag: [u8; 10],
@@ -277,7 +277,7 @@ impl<'a, 's> PendingAes<'a, 's> {
         };
         // The HMAC is taken of each piece as it goes into the owned copy; what is decrypted later is read back from
         // that copy, which is ours alone (memory, or a private spool whose name is gone and whose identity is checked).
-        let mut hmac = HmacSha1Pipe::new(&keys[key_len..2 * key_len], len);
+        let mut hmac = ChargedPipe::new(view, &keys[key_len..2 * key_len], len);
         let mut observe = |piece: &[u8]| -> Result<(), ReadFault> {
             view.with_state(|s| s.encrypted.work(piece.len() as u64))?;
             hmac.update(piece).ok_or(ReadFault::CounterOverflow)
@@ -401,6 +401,46 @@ impl AuthenticatedAes<'_, '_> {
     }
 }
 
+/// An [`HmacSha1Pipe`] whose piece buffers, when it hashes on a thread, are charged to the reader's capacity (and
+/// given back when it is dropped). It hashes on a thread only for a member big enough to be worth it, and only when
+/// the budget has room for the buffers; otherwise inline, charging nothing.
+pub(super) struct ChargedPipe<'a> {
+    pipe: HmacSha1Pipe,
+    ledger: LedgerView<'a>,
+    charged: u64,
+}
+impl<'a> ChargedPipe<'a> {
+    pub(super) fn new(ledger: LedgerView<'a>, key: &[u8], expected: u64) -> Self {
+        let charged = if hmac_pipe_worth(expected)
+            && ledger.with_state(|s| {
+                // a refused charge would still count an attempt: look first
+                let e = &s.encrypted;
+                let room =
+                    e.usage.reader_capacity.checked_add(HMAC_PIPE_BYTES).is_some_and(|c| c <= e.limits.reader_capacity)
+                        && e.usage.allocation_attempts < e.limits.allocation_attempts;
+                room && s.encrypted.allocation(HMAC_PIPE_BYTES).is_ok()
+            }) {
+            HMAC_PIPE_BYTES
+        } else {
+            0
+        };
+        Self { pipe: HmacSha1Pipe::new(key, charged != 0), ledger, charged }
+    }
+    pub(super) fn update(&mut self, bytes: &[u8]) -> Option<()> {
+        self.pipe.update(bytes)
+    }
+    pub(super) fn finish(&mut self) -> [u8; 20] {
+        self.pipe.finish()
+    }
+}
+impl Drop for ChargedPipe<'_> {
+    fn drop(&mut self) {
+        if self.charged != 0 {
+            self.ledger.with_state(|s| s.release_capacity(self.charged));
+        }
+    }
+}
+
 /// Reads the salt and password verifier and derives the WinZip AES keys; a verifier mismatch is typed.
 fn aes_keys(
     view: LedgerView<'_>,
@@ -433,7 +473,7 @@ pub(super) struct StreamingAes<'a, 's> {
     source: &'s mut dyn CiphertextSource,
     pub(super) plan: budget::MemberPlan,
     pub(super) crc_required: bool,
-    hmac: HmacSha1Pipe,
+    hmac: ChargedPipe<'a>,
     ctr: WinZipCtr,
     remaining: u64,
 }
@@ -453,7 +493,7 @@ impl<'a, 's> StreamingAes<'a, 's> {
             source,
             plan,
             crc_required: matches!(kind, InputKind::Aes { version: 1, .. }),
-            hmac: HmacSha1Pipe::new(&keys[key_len..2 * key_len], plan.ciphertext),
+            hmac: ChargedPipe::new(view, &keys[key_len..2 * key_len], plan.ciphertext),
             ctr: WinZipCtr::new(&keys[..key_len]).expect("validated AES key size"),
             remaining: plan.ciphertext,
         })

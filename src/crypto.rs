@@ -2088,8 +2088,9 @@ impl HmacSha1 {
 
 /// HMAC-SHA1 over a stream of ciphertext, run on a second thread for a big member so it overlaps the reading,
 /// decrypting and decoding the caller does. Each piece is copied into one of a few recycled buffers (at most
-/// [`HMAC_PIPE_BUFFERS`] of [`HMAC_PIPE_PIECE`] bytes) before the caller goes on to decrypt it in place, so the code
-/// is always of the ciphertext. A small member, or a machine with one core, hashes inline.
+/// [`HMAC_PIPE_BYTES`] in all) before the caller goes on to decrypt it in place, so the code is always of the
+/// ciphertext. The caller decides whether it may use a thread (and charges the buffers to its budget); without one,
+/// or where no thread can be had, it hashes inline.
 pub(crate) struct HmacSha1Pipe {
     /// Bytes taken in so far, for the length check HMAC-SHA1 makes.
     total: u64,
@@ -2109,17 +2110,24 @@ enum PipeMode {
 }
 
 /// The most bytes one handed-off piece holds.
-pub(crate) const HMAC_PIPE_PIECE: usize = 64 << 10;
-/// How many piece buffers a pipe makes at most.
-const HMAC_PIPE_BUFFERS: usize = 8;
-/// A member of at least this many bytes of ciphertext is hashed on a second thread.
+pub(crate) const HMAC_PIPE_PIECE: usize = 32 << 10;
+/// How many piece buffers a pipe makes at most. One is enough to overlap: the caller reads (and spools) the next
+/// piece while the thread hashes this one, and takes the buffer back only to copy that piece in.
+const HMAC_PIPE_BUFFERS: usize = 2;
+/// The most a threaded pipe allocates for its pieces, for the caller's budget.
+pub(crate) const HMAC_PIPE_BYTES: u64 = (HMAC_PIPE_BUFFERS * HMAC_PIPE_PIECE) as u64;
+/// A member with fewer bytes of ciphertext than this isn't worth a thread.
 pub(crate) const HMAC_PIPE_MIN: u64 = 1 << 20;
 
+/// Whether a member of `expected` bytes of ciphertext is worth hashing on a second thread here.
+pub(crate) fn hmac_pipe_worth(expected: u64) -> bool {
+    expected >= HMAC_PIPE_MIN && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+}
+
 impl HmacSha1Pipe {
-    /// An HMAC keyed with `key` for about `expected` bytes of ciphertext.
-    pub(crate) fn new(key: &[u8], expected: u64) -> Self {
+    /// An HMAC keyed with `key`, on a second thread if `threaded` (and one can be started).
+    pub(crate) fn new(key: &[u8], threaded: bool) -> Self {
         let hmac = HmacSha1::new(key);
-        let threaded = expected >= HMAC_PIPE_MIN && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
         if !threaded {
             return Self { total: 0, mode: PipeMode::Inline(hmac) };
         }
@@ -2521,30 +2529,26 @@ fn hmac_then_ctr<E>(
 ) -> (usize, Result<(), E>) {
     let overlap = body.len() >= AES_OVERLAP_MIN && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
     if !overlap {
-        let mut counter = 0u128;
-        let mut done = 0;
-        for piece in body.chunks_mut(AES_PIECE) {
-            if let Err(e) = check() {
-                return (done, Err(e));
-            }
-            hmac.update(piece).expect("length checked by the caller");
-            winzip_ctr_xor_from(cipher, &mut counter, piece);
-            done += piece.len();
-        }
-        return (done, Ok(()));
+        return hmac_then_ctr_inline(hmac, cipher, body, check);
     }
     // Each piece is hashed here and then handed (with its unique borrow) to the decrypting thread, so a piece is
     // never hashed after it has been decrypted, and the two run side by side on different pieces.
     let mut sent = 0;
     let mut result = Ok(());
+    let mut threaded = true;
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<&mut [u8]>(8);
-        scope.spawn(move || {
+        let decrypting = std::thread::Builder::new().spawn_scoped(scope, move || {
             let mut counter = 0u128;
             for piece in rx {
                 winzip_ctr_xor_from(cipher, &mut counter, piece);
             }
         });
+        if decrypting.is_err() {
+            // no thread to be had: nothing was touched yet, so it all goes on this thread instead
+            threaded = false;
+            return;
+        }
         for piece in body.chunks_mut(AES_PIECE) {
             if let Err(e) = check() {
                 result = Err(e);
@@ -2557,7 +2561,30 @@ fn hmac_then_ctr<E>(
         // dropping the sender ends the thread's loop; the scope waits for it
         drop(tx);
     });
+    if !threaded {
+        return hmac_then_ctr_inline(hmac, cipher, body, check);
+    }
     (sent, result)
+}
+
+/// [`hmac_then_ctr`] all on this thread.
+fn hmac_then_ctr_inline<E>(
+    hmac: &mut HmacSha1,
+    cipher: &AesKey,
+    body: &mut [u8],
+    check: &mut impl FnMut() -> Result<(), E>,
+) -> (usize, Result<(), E>) {
+    let mut counter = 0u128;
+    let mut done = 0;
+    for piece in body.chunks_mut(AES_PIECE) {
+        if let Err(e) = check() {
+            return (done, Err(e));
+        }
+        hmac.update(piece).expect("length checked by the caller");
+        winzip_ctr_xor_from(cipher, &mut counter, piece);
+        done += piece.len();
+    }
+    (done, Ok(()))
 }
 
 /// [`winzip_ctr_xor`] with the counter as a number: every piece but the last a whole number of blocks.
@@ -3747,21 +3774,21 @@ mod winzip_speed_tests {
         let mut plain = HmacSha1::new(b"pipe key");
         plain.update(&data).unwrap();
         let want = plain.finish();
-        for expected in [0, HMAC_PIPE_MIN] {
+        for threaded in [false, true] {
             for cut in [1000, HMAC_PIPE_PIECE - 1, HMAC_PIPE_PIECE, HMAC_PIPE_PIECE + 1, data.len()] {
-                let mut pipe = HmacSha1Pipe::new(b"pipe key", expected);
+                let mut pipe = HmacSha1Pipe::new(b"pipe key", threaded);
                 for piece in data.chunks(cut) {
                     pipe.update(piece).unwrap();
                 }
-                assert_eq!(pipe.finish(), want, "expected {expected} cut {cut}");
+                assert_eq!(pipe.finish(), want, "threaded {threaded} cut {cut}");
                 assert_eq!(pipe.finish(), want, "a second finish gives the same code");
             }
             // dropped part way, the thread is let go
-            let mut pipe = HmacSha1Pipe::new(b"pipe key", expected);
+            let mut pipe = HmacSha1Pipe::new(b"pipe key", threaded);
             pipe.update(&data).unwrap();
             drop(pipe);
         }
-        let mut pipe = HmacSha1Pipe::new(b"pipe key", HMAC_PIPE_MIN);
+        let mut pipe = HmacSha1Pipe::new(b"pipe key", true);
         pipe.total = u64::MAX / 8 - 64;
         assert!(pipe.update(&[1]).is_none());
         assert_eq!(pipe.total, u64::MAX / 8 - 64);

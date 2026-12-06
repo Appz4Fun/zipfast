@@ -905,3 +905,40 @@ fn allocator_denied_source_admission_keeps_sink_diagnostic_cleanup_and_later_sou
         assert!(matches!(error.diagnostic_fault(), Some(ZipSinkFault::Allocation { capacity: 7 })));
     }
 }
+
+/// The threaded HMAC's piece buffers are charged to the reader's capacity and given back when it is dropped; with no
+/// room for them, or a member too small to be worth a thread, it hashes inline and charges nothing (not even an
+/// allocation attempt).
+#[test]
+fn the_hmac_pipe_charges_its_buffers_only_when_there_is_room() {
+    let (ledger, _stamp) = super::spool::ledger(65536);
+    let view = ledger.view();
+    let usage = || view.with_state(|s| (s.encrypted.usage.reader_capacity, s.encrypted.usage.allocation_attempts));
+    let threads = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    let (capacity, attempts) = usage();
+    let data = vec![7u8; 3 << 20];
+    let want = {
+        let mut plain = crate::crypto::HmacSha1Pipe::new(b"key", false);
+        plain.update(&data).unwrap();
+        plain.finish()
+    };
+    {
+        let mut pipe = cipher::ChargedPipe::new(view, b"key", data.len() as u64);
+        if threads {
+            assert_eq!(usage(), (capacity + crate::crypto::HMAC_PIPE_BYTES, attempts + 1));
+        }
+        pipe.update(&data).unwrap();
+        assert_eq!(pipe.finish(), want);
+    }
+    assert_eq!(usage().0, capacity, "given back");
+    let attempts = usage().1;
+    // too small to be worth a thread
+    drop(cipher::ChargedPipe::new(view, b"key", 1000));
+    assert_eq!(usage(), (capacity, attempts));
+    // no room left under the limit
+    view.with_state(|s| s.encrypted.limits.reader_capacity = capacity + crate::crypto::HMAC_PIPE_BYTES - 1);
+    let mut pipe = cipher::ChargedPipe::new(view, b"key", data.len() as u64);
+    assert_eq!(usage(), (capacity, attempts));
+    pipe.update(&data).unwrap();
+    assert_eq!(pipe.finish(), want);
+}
