@@ -336,7 +336,7 @@ fn run_job(
     let scope = context.scope();
     if let Some(c) = cipher.as_mut() {
         // extract sends only whole AES blocks here (Run::batch_decrypts); anything else fails as the main thread fails it
-        if packed.len() % 16 != 0 {
+        if !packed.len().is_multiple_of(16) {
             return Outcome::Failed {
                 reason: Box::new(context.integrity(RarIntegrityReason::IncompleteCipherBlock, false)),
                 legacy: LegacyFailure::Decoder(Error::Truncated),

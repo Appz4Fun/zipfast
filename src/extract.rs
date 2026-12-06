@@ -5437,7 +5437,7 @@ impl Run<'_, '_, '_> {
     /// and its data is whole cipher blocks. One that isn't stays on the main thread, which decodes what its whole
     /// blocks hold before it fails it (and keeps that under [`Options::keep_broken`]).
     fn batch_decrypts(&self, h: &FileHeader) -> bool {
-        h.packed_size % 16 == 0
+        h.packed_size.is_multiple_of(16)
             && match h.format {
                 RarFormat::Rar4 => self.rar4_password.is_some() && h.rar4.is_some_and(|raw| raw.salt.is_some()),
                 RarFormat::Rar5 => self.password.is_some() && h.crypt.is_some(),
