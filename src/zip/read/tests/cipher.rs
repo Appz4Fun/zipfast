@@ -923,7 +923,7 @@ fn the_hmac_pipe_charges_its_buffers_only_when_there_is_room() {
         plain.finish()
     };
     {
-        let mut pipe = cipher::ChargedPipe::new(view, b"key", data.len() as u64);
+        let mut pipe = cipher::ChargedPipe::new(view, b"key", data.len() as u64, 0);
         if threads {
             assert_eq!(usage(), (capacity + crate::crypto::HMAC_PIPE_BYTES, attempts + 1));
         }
@@ -933,12 +933,37 @@ fn the_hmac_pipe_charges_its_buffers_only_when_there_is_room() {
     assert_eq!(usage().0, capacity, "given back");
     let attempts = usage().1;
     // too small to be worth a thread
-    drop(cipher::ChargedPipe::new(view, b"key", 1000));
+    drop(cipher::ChargedPipe::new(view, b"key", 1000, 0));
     assert_eq!(usage(), (capacity, attempts));
     // no room left under the limit
     view.with_state(|s| s.encrypted.limits.reader_capacity = capacity + crate::crypto::HMAC_PIPE_BYTES - 1);
-    let mut pipe = cipher::ChargedPipe::new(view, b"key", data.len() as u64);
+    let mut pipe = cipher::ChargedPipe::new(view, b"key", data.len() as u64, 0);
     assert_eq!(usage(), (capacity, attempts));
     pipe.update(&data).unwrap();
     assert_eq!(pipe.finish(), want);
+    drop(pipe);
+    // room for the pipe and the in-memory copy still to come (and an attempt for each) takes the pipe
+    let snapshot = 1 << 20;
+    let limit = |attempts: u64| {
+        view.with_state(|s| {
+            s.encrypted.limits.reader_capacity = capacity + crate::crypto::HMAC_PIPE_BYTES + snapshot;
+            s.encrypted.limits.allocation_attempts = attempts + 2;
+        })
+    };
+    limit(attempts);
+    let pipe = cipher::ChargedPipe::new(view, b"key", data.len() as u64, snapshot);
+    if threads {
+        assert_eq!(usage(), (capacity + crate::crypto::HMAC_PIPE_BYTES, attempts + 1));
+    }
+    drop(pipe);
+    let attempts = usage().1;
+    // one byte short of room for the copy, or one attempt short: the copy keeps what it needs, the pipe runs inline
+    limit(attempts);
+    view.with_state(|s| s.encrypted.limits.reader_capacity -= 1);
+    drop(cipher::ChargedPipe::new(view, b"key", data.len() as u64, snapshot));
+    assert_eq!(usage(), (capacity, attempts));
+    limit(attempts);
+    view.with_state(|s| s.encrypted.limits.allocation_attempts -= 1);
+    drop(cipher::ChargedPipe::new(view, b"key", data.len() as u64, snapshot));
+    assert_eq!(usage(), (capacity, attempts));
 }

@@ -250,6 +250,11 @@ impl<'a> OwnedCiphertext<'a> {
     ) -> ZipReadResult<Self> {
         Self::copy_view(ledger.view(), Some(directory), source, len, scratch, cancel, &mut |_| Ok(()))
     }
+    /// The reader capacity (one allocation attempt) [`Self::copy_view`] will charge to hold `len` bytes in memory:
+    /// `len` when it is held in memory, 0 when it goes to a spool or is empty.
+    pub(super) fn memory_charge(view: LedgerView<'_>, len: u64) -> u64 {
+        if len <= view.with_state(|s| s.encrypted.limits.ciphertext_memory_bytes) { len } else { 0 }
+    }
     /// Copies `len` bytes of `source` into memory or a private spool. `observe` sees every byte, in order, as it is
     /// stored (the WinZip AES HMAC is taken there, so authenticating takes no second read of the spool).
     #[allow(clippy::result_large_err)] // Fixed inline terminal evidence.

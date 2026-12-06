@@ -277,7 +277,8 @@ impl<'a, 's> PendingAes<'a, 's> {
         };
         // The HMAC is taken of each piece as it goes into the owned copy; what is decrypted later is read back from
         // that copy, which is ours alone (memory, or a private spool whose name is gone and whose identity is checked).
-        let mut hmac = ChargedPipe::new(view, &keys[key_len..2 * key_len], len);
+        let snapshot = OwnedCiphertext::memory_charge(view, len);
+        let mut hmac = ChargedPipe::new(view, &keys[key_len..2 * key_len], len, snapshot);
         let mut observe = |piece: &[u8]| -> Result<(), ReadFault> {
             view.with_state(|s| s.encrypted.work(piece.len() as u64))?;
             hmac.update(piece).ok_or(ReadFault::CounterOverflow)
@@ -410,14 +411,24 @@ pub(super) struct ChargedPipe<'a> {
     charged: u64,
 }
 impl<'a> ChargedPipe<'a> {
-    pub(super) fn new(ledger: LedgerView<'a>, key: &[u8], expected: u64) -> Self {
+    /// `reserve` is reader capacity the member must still be charged after this (its in-memory ciphertext copy, one
+    /// allocation attempt): the pipe's buffers are only taken when they leave room for it.
+    pub(super) fn new(ledger: LedgerView<'a>, key: &[u8], expected: u64, reserve: u64) -> Self {
         let charged = if hmac_pipe_worth(expected)
             && ledger.with_state(|s| {
                 // a refused charge would still count an attempt: look first
                 let e = &s.encrypted;
-                let room =
-                    e.usage.reader_capacity.checked_add(HMAC_PIPE_BYTES).is_some_and(|c| c <= e.limits.reader_capacity)
-                        && e.usage.allocation_attempts < e.limits.allocation_attempts;
+                let attempts = 1 + u64::from(reserve != 0);
+                let room = e
+                    .usage
+                    .reader_capacity
+                    .checked_add(HMAC_PIPE_BYTES)
+                    .and_then(|c| c.checked_add(reserve))
+                    .is_some_and(|c| c <= e.limits.reader_capacity)
+                    && e.usage
+                        .allocation_attempts
+                        .checked_add(attempts)
+                        .is_some_and(|a| a <= e.limits.allocation_attempts);
                 room && s.encrypted.allocation(HMAC_PIPE_BYTES).is_ok()
             }) {
             HMAC_PIPE_BYTES
@@ -493,7 +504,7 @@ impl<'a, 's> StreamingAes<'a, 's> {
             source,
             plan,
             crc_required: matches!(kind, InputKind::Aes { version: 1, .. }),
-            hmac: ChargedPipe::new(view, &keys[key_len..2 * key_len], plan.ciphertext),
+            hmac: ChargedPipe::new(view, &keys[key_len..2 * key_len], plan.ciphertext, 0),
             ctr: WinZipCtr::new(&keys[..key_len]).expect("validated AES key size"),
             remaining: plan.ciphertext,
         })
