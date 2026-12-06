@@ -4852,3 +4852,43 @@ fn a_grouped_encrypted_refill_reports_progress_when_retaining_ciphertext_fails()
     assert!(after.iter().all(|r| r.start >= 992 || r.end <= 976), "{after:?}");
     assert_eq!(&fs::read(dir.path().join("out/e.bin")).unwrap()[976..992], &fixture.plain[976..992]);
 }
+
+/// Catches `defer_output_sync` still paying the output fsync at a group commit or a refill transaction, and one
+/// whose commits stop anchoring: the deferred run syncs the output only at creation (as the default run does), its
+/// member verifies Ok, and the state it anchored reopens, refills and verifies like the default run's.
+#[test]
+fn deferred_output_sync_skips_the_output_fsync_and_still_anchors() {
+    let fixture = Encrypted::new(3000, &CUTS, true);
+    let output_syncs = |limits: PartialLimits, holes: &[Range<u64>], dir: &Path| {
+        let before = zipfast::partial::output_sync_count_this_thread();
+        let run = extract_encrypted_with(dir, &fixture, holes, limits);
+        (run, zipfast::partial::output_sync_count_this_thread() - before)
+    };
+    let deferred = PartialLimits { defer_output_sync: true, ..PartialLimits::default() };
+    let plain_dir = tempfile::tempdir().unwrap();
+    let (_, plain) = output_syncs(PartialLimits::default(), &[], plain_dir.path());
+    let dir = tempfile::tempdir().unwrap();
+    let (run, skipped) = output_syncs(deferred.clone(), &[], dir.path());
+    // one member: the two syncs at creation, none at its commit
+    assert_eq!(skipped, 2, "deferred {skipped} output syncs, default {plain}");
+    assert!(plain > skipped, "default {plain} output syncs");
+    assert_eq!(fs::read(dir.path().join("out/e.bin")).unwrap(), fixture.plain);
+    let mut file = reopen_limited(dir.path(), run, Some("pw"), deferred.clone(), ProgressiveLimits::default()).unwrap();
+    assert!(file.remaining().unwrap().is_empty());
+    assert!(matches!(verify(&mut file), Verdict::Ok { .. }));
+
+    // A refill is a transaction of its own (no grouping): deferred, it pays no output sync either.
+    let holed = tempfile::tempdir().unwrap();
+    let hole = 990..1010;
+    let (run, _) = output_syncs(deferred.clone(), std::slice::from_ref(&hole), holed.path());
+    let mut file = reopen_limited(holed.path(), run, Some("pw"), deferred, ProgressiveLimits::default()).unwrap();
+    let before = zipfast::partial::output_sync_count_this_thread();
+    for (volume, bytes) in fixture.volumes.iter().enumerate() {
+        let mut reader = std::io::Cursor::new(bytes.clone());
+        file.refill_from_packed(volume as u32, 0..bytes.len() as u64, &mut reader).unwrap();
+    }
+    assert_eq!(zipfast::partial::output_sync_count_this_thread() - before, 0);
+    assert!(file.remaining().unwrap().is_empty());
+    assert!(matches!(verify(&mut file), Verdict::Ok { .. }));
+    assert_eq!(fs::read(holed.path().join("out/e.bin")).unwrap(), fixture.plain);
+}
