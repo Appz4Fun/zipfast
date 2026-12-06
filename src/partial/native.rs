@@ -825,7 +825,7 @@ impl PersistentNative {
             return Ok(());
         }
         super::count_output_sync();
-        super::sync_file(&self.output.file).map_err(|e| {
+        super::sync_output_data(&self.output.file).map_err(|e| {
             self.dirty.store(true, Ordering::Release);
             io_error(OutputOperation::Flush, e)
         })
