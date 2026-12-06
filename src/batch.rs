@@ -25,7 +25,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::blake2sp::Blake2sp;
@@ -39,6 +39,10 @@ use crate::rar5::unpack::{Sink, Unpacker, window_for_detailed};
 pub(crate) const JOB_MAX: u64 = 16 << 20;
 /// Stored data from this size up is copied on several threads.
 pub(crate) const STORED_PARALLEL_MIN: u64 = 64 << 20;
+/// A BLAKE2sp file's stored data from this size up is copied on several threads, with its hashes taken on the side:
+/// copied on one thread, the hashing (two hashes for a volume part with a continuation) holds the copy up, so a
+/// volume set of ordinary part sizes (15 to 100 MB) goes this way too.
+pub(crate) const STORED_PARALLEL_BLAKE2SP_MIN: u64 = 4 << 20;
 /// The piece of stored data one thread checks and copies at a time.
 const PIECE: u64 = 1 << 20;
 /// Threads stored data is copied on at most. The copy waits on memory, not on the processor: past this many threads
@@ -438,8 +442,43 @@ fn decode(
         .map_err(|e| decoder_failure_with_size(e, scope, RarPasswordEvidence::NotEncrypted, u.take_size_failure()))
 }
 
+/// Pieces the copying threads may get ahead of the BLAKE2sp hashing, which takes them in order, per copying thread.
+const HASH_AHEAD: usize = 2;
+
+/// The copied pieces BLAKE2sp hashing takes in order: the copying threads leave each piece's buffer here, and the
+/// hashing thread takes them by index and gives the buffers back.
+struct HashOrder {
+    /// Copied pieces not yet hashed, by index, with their length.
+    ready: BTreeMap<usize, (Vec<u8>, usize)>,
+    /// Buffers hashed and free for another piece.
+    free: Vec<Vec<u8>>,
+    /// Pieces hashed so far (the next one to hash).
+    hashed: usize,
+}
+
+/// Hashes `bytes` into every one of `hashes`, two of them side by side (a split file's part and whole-file hashes).
+fn hash_all(hashes: &mut [&mut Blake2sp], bytes: &[u8]) {
+    match hashes {
+        [] => {}
+        [one] => one.update(bytes),
+        [first, rest @ ..] => {
+            // When no thread can be started, `first` takes the bytes here afterwards instead.
+            let started = thread::scope(|s| {
+                let started = thread::Builder::new().spawn_scoped(s, || first.update(bytes)).is_ok();
+                hash_all(rest, bytes);
+                started
+            });
+            if !started {
+                first.update(bytes);
+            }
+        }
+    }
+}
+
 /// Checks (and, given `out`, copies to `out` from `out_at` on) `len` stored bytes at `at` in the open `volume`, on
-/// `threads` threads (no more than [`STORED_THREADS`]). Returns the CRC32 of the bytes.
+/// `threads` threads (no more than [`STORED_THREADS`]). Returns the CRC32 of the bytes; every hash in `blakes` takes
+/// the bytes too, in order, on the calling thread, which the copying threads hand their pieces to (and wait for when
+/// they get [`HASH_AHEAD`] pieces each ahead of it), so a BLAKE2sp file copies on all the threads as a CRC32 one does.
 ///
 /// `head` is the range's first bytes, read already (no more than `len` of them count): they are checked and copied
 /// first, and only the rest is read.
@@ -453,10 +492,12 @@ pub(crate) fn stored_detailed(
     out_at: u64,
     threads: usize,
     cancel: Option<&Cancellation>,
+    blakes: &mut [&mut Blake2sp],
 ) -> RarResult<crate::crc32::Hasher> {
     let head = &head[..usize::try_from(len).map_or(head.len(), |len| len.min(head.len()))];
     let mut total = crate::crc32::Hasher::new();
     total.update(head);
+    hash_all(blakes, head);
     if let Some((out, path)) = out {
         write_at(out, head, out_at, path)?;
     }
@@ -468,8 +509,18 @@ pub(crate) fn stored_detailed(
     let stop = AtomicBool::new(false);
     let first_error: Mutex<Option<RarFault>> = Mutex::new(None);
     let flusher = out.map(|(file, _)| file).filter(|f| defers_to_close(f)).map(Flusher::new);
+    let workers = threads.min(STORED_THREADS).min(pieces).max(1);
+    let hashing = !blakes.is_empty();
+    let order = Mutex::new(HashOrder { ready: BTreeMap::new(), free: Vec::new(), hashed: 0 });
+    let moved = Condvar::new();
+    // wakes whoever waits on the hashing order once a copying thread fails
+    let stopped = || {
+        stop.store(true, Ordering::Relaxed);
+        let _guard = order.lock().unwrap();
+        moved.notify_all();
+    };
     thread::scope(|s| {
-        for _ in 0..threads.min(STORED_THREADS).min(pieces).max(1) {
+        for _ in 0..workers {
             s.spawn(|| {
                 let result = (|| -> RarResult<()> {
                     let mut buf = vec![0u8; PIECE as usize];
@@ -483,6 +534,20 @@ pub(crate) fn stored_detailed(
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         if i >= pieces {
                             return Ok(());
+                        }
+                        if hashing {
+                            // no further ahead of the hashing than the window; the lowest piece still out never
+                            // waits, so the hashing always has its next piece coming
+                            let mut o = order.lock().unwrap();
+                            while i >= o.hashed + HASH_AHEAD * workers && !stop.load(Ordering::Relaxed) {
+                                o = moved.wait(o).unwrap();
+                            }
+                            if stop.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            if buf.is_empty() {
+                                buf = o.free.pop().unwrap_or_else(|| vec![0u8; PIECE as usize]);
+                            }
                         }
                         let off = i as u64 * PIECE;
                         let n = PIECE.min(len - off) as usize;
@@ -514,13 +579,40 @@ pub(crate) fn stored_detailed(
                             }
                         }
                         *crcs[i].lock().unwrap() = Some(h);
+                        if hashing {
+                            let mut o = order.lock().unwrap();
+                            o.ready.insert(i, (std::mem::take(&mut buf), n));
+                            moved.notify_all();
+                        }
                     }
                 })();
                 if let Err(e) = result {
-                    stop.store(true, Ordering::Relaxed);
                     first_error.lock().unwrap().get_or_insert(e);
+                    stopped();
                 }
             });
+        }
+        // this thread hashes the copied pieces, in order, while the workers copy
+        if hashing {
+            for i in 0..pieces {
+                let (buf, n) = {
+                    let mut o = order.lock().unwrap();
+                    loop {
+                        if let Some(piece) = o.ready.remove(&i) {
+                            break piece;
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        o = moved.wait(o).unwrap();
+                    }
+                };
+                hash_all(blakes, &buf[..n]);
+                let mut o = order.lock().unwrap();
+                o.free.push(buf);
+                o.hashed = i + 1;
+                moved.notify_all();
+            }
         }
     });
     if let Some(e) = first_error.into_inner().unwrap() {
@@ -646,15 +738,24 @@ mod positional_tests {
         fs::write(&output, b"keep").unwrap();
         let write_only = OpenOptions::new().write(true).open(&input).unwrap();
         let read_only = File::open(&output).unwrap();
-        let fault = stored_detailed((&write_only, Some(&input)), &[], 1, 1, None, 0, 2, None).err().unwrap();
+        let fault = stored_detailed((&write_only, Some(&input)), &[], 1, 1, None, 0, 2, None, &mut []).err().unwrap();
         assert!(matches!(fault.failure.as_ref(), RarFailure::Input {
             operation: IoOperation::Read, path: Some(path), offset: Some(1), source, ..
         } if path == &input && source.raw_os_error() == Some(libc::EBADF)));
         let source_file = File::open(&input).unwrap();
-        let fault =
-            stored_detailed((&source_file, Some(&input)), &[], 1, 1, Some((&read_only, Some(&output))), 2, 2, None)
-                .err()
-                .unwrap();
+        let fault = stored_detailed(
+            (&source_file, Some(&input)),
+            &[],
+            1,
+            1,
+            Some((&read_only, Some(&output))),
+            2,
+            2,
+            None,
+            &mut [],
+        )
+        .err()
+        .unwrap();
         assert!(matches!(fault.failure.as_ref(), RarFailure::Output {
             operation: IoOperation::Write, path: Some(path), offset: Some(2), source, ..
         } if path == &output && source.raw_os_error() == Some(libc::EBADF)));
@@ -680,10 +781,60 @@ mod positional_tests {
             let output = dir.path().join(format!("out{held}"));
             let out = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&output).unwrap();
             let crc =
-                stored_detailed((&source, None), &head, 4, data.len() as u64, Some((&out, None)), 0, 3, None).unwrap();
+                stored_detailed((&source, None), &head, 4, data.len() as u64, Some((&out, None)), 0, 3, None, &mut [])
+                    .unwrap();
             assert_eq!(fs::read(&output).unwrap(), want, "held {held}");
             assert_eq!(crc.finalize(), crate::crc32::hash(&want), "held {held}");
         }
+    }
+
+    /// BLAKE2sp hashes take the pieces in order however the threads finish them, one hash or two side by side,
+    /// with or without a held head and an output; a failed copy stops the hashing too, without hanging.
+    #[test]
+    fn blake2sp_hashes_take_the_copied_pieces_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        let data: Vec<u8> = (0..37 * PIECE + 4321).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+        fs::write(&input, [b"head".as_slice(), &data].concat()).unwrap();
+        let source = File::open(&input).unwrap();
+        let mut whole = Blake2sp::new();
+        whole.update(&data);
+        let want = whole.finish();
+        for threads in [1, 2, 6] {
+            for held in [0, 5000] {
+                for hashes in [1, 2] {
+                    let output = dir.path().join(format!("out{threads}-{held}-{hashes}"));
+                    let out = OpenOptions::new().create(true).truncate(true).write(true).open(&output).unwrap();
+                    let mut first = Blake2sp::new();
+                    let mut second = Blake2sp::new();
+                    let mut blakes: Vec<&mut Blake2sp> = vec![&mut first, &mut second];
+                    blakes.truncate(hashes);
+                    let head = &data[..held];
+                    let crc = stored_detailed(
+                        (&source, None),
+                        head,
+                        4,
+                        data.len() as u64,
+                        (held == 0).then_some((&out, None)),
+                        0,
+                        threads,
+                        None,
+                        &mut blakes,
+                    )
+                    .unwrap();
+                    assert_eq!(crc.finalize(), crate::crc32::hash(&data));
+                    assert_eq!(first.finish(), want, "threads {threads} held {held} hashes {hashes}");
+                    if hashes == 2 {
+                        assert_eq!(second.finish(), want, "threads {threads} held {held}: second hash");
+                    }
+                }
+            }
+        }
+        // the volume ends early: a copying thread fails and the hashing thread is let go
+        let mut hash = Blake2sp::new();
+        let short =
+            stored_detailed((&source, None), &[], 4, data.len() as u64 + PIECE, None, 0, 4, None, &mut [&mut hash]);
+        assert!(short.is_err());
     }
 }
 

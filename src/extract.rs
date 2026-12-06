@@ -5064,6 +5064,8 @@ fn rar_run_shared_open<'a>(
     let threads = opts.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
     // The hidden size knob tests decoding blocks on workers, which batching would bypass.
     let threads = if opts.parallel_min.is_some() { 1 } else { threads };
+    // asked for one thread: the BLAKE2sp hashes keep to it too
+    let _one_thread = (opts.threads == Some(1)).then(crate::blake2sp::one_thread);
     let mut run = Run::new(&opts, password, reports, threads);
     run.cancel = cancel.cloned();
     // not countable: the members before the volume given are left alone
@@ -6511,12 +6513,11 @@ impl Run<'_, '_, '_> {
             && !p.compressed
             && !p.encrypted
             && self.threads > 1
-            && h.packed_size >= batch::STORED_PARALLEL_MIN
-            && p.blake.is_none()
-            && part_blake.is_none()
+            && h.packed_size
+                >= if h.blake2sp.is_some() { batch::STORED_PARALLEL_BLAKE2SP_MIN } else { batch::STORED_PARALLEL_MIN }
             && h.cut.is_none()
         {
-            return self.stored_parallel(vol, h, p);
+            return self.stored_parallel(vol, h, p, part_blake);
         }
         let mut stream = if h.format == RarFormat::Rar5 && p.compressed { self.stream.take() } else { None };
         if let Some(stream) = stream.as_mut() {
@@ -6804,7 +6805,13 @@ impl Run<'_, '_, '_> {
 
 impl Run<'_, '_, '_> {
     /// A big part of a stored file, checked (and copied) on several threads. Ends as [`Self::continue_file`] does.
-    fn stored_parallel(&mut self, vol: &mut Volume, h: &FileHeader, mut p: Pending) -> RunResult<()> {
+    fn stored_parallel(
+        &mut self,
+        vol: &mut Volume,
+        h: &FileHeader,
+        mut p: Pending,
+        mut part_blake: Option<Blake2sp>,
+    ) -> RunResult<()> {
         let split_after = h.split_after();
         if h.data_at.checked_add(h.packed_size).is_none_or(|end| end > vol.len()) {
             p.discard();
@@ -6820,6 +6827,9 @@ impl Run<'_, '_, '_> {
             }
         };
         let volume_path = vol.path.clone();
+        // the file's BLAKE2sp and, for a part with a continuation, the part's own, taken in order as it is copied
+        let mut member_blake = p.blake.take();
+        let mut blakes: Vec<&mut Blake2sp> = member_blake.iter_mut().chain(part_blake.iter_mut()).collect();
         // what the volume read already with the headers is taken from it, not read again
         let part = batch::stored_detailed(
             (vol.file(), Some(&volume_path)),
@@ -6830,7 +6840,10 @@ impl Run<'_, '_, '_> {
             p.bytes,
             self.threads,
             self.cancel.as_ref(),
+            &mut blakes,
         );
+        drop(blakes);
+        p.blake = member_blake;
         let part = match part {
             Ok(part) => part,
             Err(e) => {
@@ -6858,16 +6871,17 @@ impl Run<'_, '_, '_> {
             p.out = Some(Output::resume(file, left));
         }
         if split_after {
-            if h.crc32.is_some_and(|want| part.finalize() != want) {
-                let reason = RarIntegrityReason::PackedPiece { crc32: true, blake2sp: false, keyed: false };
+            // a part's checks cover its own bytes; an unencrypted part's hashes aren't keyed
+            let checks = crate::rar5::session::RarChecks { crc32: h.crc32, blake2sp: h.blake2sp, keyed: false };
+            if let Err(failure) = crate::rar5::member::verify_packed(&p.context, checks, part, part_blake, None) {
                 if self.opts.seven_zip_strict {
                     // written on whole, failed once it is in
-                    p.bad_part.get_or_insert_with(|| Box::new(p.context.integrity(reason, false)));
+                    p.bad_part.get_or_insert_with(|| Box::new(failure));
                     self.pending = Some(p);
                     return Ok(());
                 }
                 if !p.passive {
-                    self.reports.failed(&p.context, Arc::new(p.context.integrity(reason, false)), BAD_PART_MESSAGE)?;
+                    self.reports.failed(&p.context, Arc::new(failure), BAD_PART_MESSAGE)?;
                 }
                 p.discard();
             }

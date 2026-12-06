@@ -36,6 +36,39 @@ const SIGMA: [[usize; 16]; 10] = [
 ];
 
 const BLOCK: usize = 64;
+/// The least input (whole rounds) worth splitting the leaves between two threads for: at about 2 GB/s a thread,
+/// 256 KiB takes over 100 microseconds, against a few tens for starting the second thread.
+const SPLIT_MIN: usize = 256 << 10;
+
+thread_local! {
+    /// Whether a hash started on this thread may split its leaves between two threads (see [`one_thread`]).
+    static SPLIT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Keeps the hashes started on this thread on this one thread while it lives (an extraction asked for one thread).
+pub(crate) struct OneThread(bool);
+
+/// Hashes started on this thread, until the returned guard is dropped, don't split their leaves between threads.
+pub(crate) fn one_thread() -> OneThread {
+    OneThread(SPLIT.replace(false))
+}
+
+impl Drop for OneThread {
+    fn drop(&mut self) {
+        SPLIT.set(self.0);
+    }
+}
+
+/// Whether splitting the leaves between two threads speeds `backend` up, and there's a second core for it.
+fn split_helps(backend: Backend) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if backend == Backend::Avx2 {
+        return false;
+    }
+    let _ = backend;
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)) > 1
+}
 const LANES: usize = 8;
 /// One round: a block for each leaf, in leaf order.
 const ROUND: usize = LANES * BLOCK;
@@ -223,6 +256,46 @@ impl Backend {
         }
     }
 
+    /// [`rounds`](Self::rounds), with the leaves split between this thread and one more when there is enough
+    /// input to be worth it and the split helps: NEON runs four leaves to a vector, so each thread takes four, and
+    /// the portable rounds take a leaf at a time. AVX2 already runs all eight leaves in one vector, so it isn't split.
+    fn rounds_split(self, h: &mut [[u32; 8]; LANES], t: u64, data: &[u8]) {
+        if data.len() < SPLIT_MIN || !split_helps(self) {
+            return self.rounds(h, t, data);
+        }
+        let (low, high) = h.split_at_mut(LANES / 2);
+        let low: &mut [[u32; 8]; 4] = low.try_into().expect("half the leaves");
+        let high: &mut [[u32; 8]; 4] = high.try_into().expect("half the leaves");
+        // When no second thread can be started, the high leaves are done here afterwards instead.
+        let started = std::thread::scope(|scope| {
+            let started =
+                std::thread::Builder::new().spawn_scoped(scope, || self.rounds_half(high, 4, t, data)).is_ok();
+            self.rounds_half(low, 0, t, data);
+            started
+        });
+        if !started {
+            self.rounds_half(high, 4, t, data);
+        }
+    }
+
+    /// Whole rounds of `data` through the four leaves `first..first + 4` alone; `h` holds those leaves.
+    fn rounds_half(self, h: &mut [[u32; 8]; 4], first: usize, t: u64, data: &[u8]) {
+        match self {
+            // SAFETY: a `Neon` is only made once NEON has been found
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            Backend::Neon => unsafe { neon::rounds_half(h, first, t, data) },
+            _ => {
+                for (r, round) in data.as_chunks::<ROUND>().0.iter().enumerate() {
+                    let t = t + (r as u64 + 1) * BLOCK as u64;
+                    for (k, leaf) in h.iter_mut().enumerate() {
+                        let block = round[(first + k) * BLOCK..][..BLOCK].try_into().expect("a block");
+                        compress(leaf, block, t, false, false);
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs whole rounds of `data` (a multiple of [`ROUND`] bytes) through the eight leaves, none of them last.
     /// `t` is each leaf's byte count before the first round.
     fn rounds(self, h: &mut [[u32; 8]; LANES], t: u64, data: &[u8]) {
@@ -253,7 +326,8 @@ pub fn blake2sp_backend() -> &'static str {
     Backend::current().name()
 }
 
-/// Streaming BLAKE2sp. Leaf `i` takes blocks `i`, `i + 8`, `i + 16`, ... of the input. A leaf's last block must be
+/// Streaming BLAKE2sp. Leaf `i` takes blocks `i`, `i + 8`, `i + 16`, ... of the input. An update of
+/// 256 KiB or more runs leaves 0-3 and 4-7 on two threads where that is faster (NEON, portable rounds). A leaf's last block must be
 /// compressed with the final flag, and which block that is shows only at the end, so up to two rounds (1 KiB) stay
 /// buffered: a round is compressed only once more than a round follows it, which gives every leaf a later block.
 #[derive(Clone)]
@@ -264,6 +338,8 @@ pub struct Blake2sp {
     buf: Box<[u8; 2 * ROUND]>,
     buf_len: usize,
     backend: Backend,
+    /// Whether big inputs may split the leaves between two threads (see [`Backend::rounds_split`]).
+    split: bool,
 }
 
 impl Default for Blake2sp {
@@ -284,6 +360,7 @@ impl Blake2sp {
             buf: Box::new([0; 2 * ROUND]),
             buf_len: 0,
             backend,
+            split: SPLIT.get(),
         }
     }
 
@@ -294,7 +371,11 @@ impl Blake2sp {
     }
 
     fn run(&mut self, rounds: &[u8]) {
-        self.backend.rounds(&mut self.h, self.t, rounds);
+        if self.split {
+            self.backend.rounds_split(&mut self.h, self.t, rounds);
+        } else {
+            self.backend.rounds(&mut self.h, self.t, rounds);
+        }
         self.t += (rounds.len() / LANES) as u64;
     }
 
@@ -683,6 +764,87 @@ mod neon {
         }
     }
 
+    /// Runs one round for the four leaves `first..first + 4` alone (the other four are on another thread).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn round4(hv: &mut [uint32x4_t; 8], round: &[u8; ROUND], first: usize, t: u64, table: uint8x16_t) {
+        let m = message(round, first);
+        let mut v = [
+            hv[0],
+            hv[1],
+            hv[2],
+            hv[3],
+            hv[4],
+            hv[5],
+            hv[6],
+            hv[7],
+            vdupq_n_u32(IV[0]),
+            vdupq_n_u32(IV[1]),
+            vdupq_n_u32(IV[2]),
+            vdupq_n_u32(IV[3]),
+            vdupq_n_u32(IV[4] ^ t as u32),
+            vdupq_n_u32(IV[5] ^ (t >> 32) as u32),
+            vdupq_n_u32(IV[6]),
+            vdupq_n_u32(IV[7]),
+        ];
+        macro_rules! round {
+            ($r:expr) => {{
+                const S: [usize; 16] = SIGMA[$r];
+                g(&mut v, 0, 4, 8, 12, m[S[0]], m[S[1]], table);
+                g(&mut v, 1, 5, 9, 13, m[S[2]], m[S[3]], table);
+                g(&mut v, 2, 6, 10, 14, m[S[4]], m[S[5]], table);
+                g(&mut v, 3, 7, 11, 15, m[S[6]], m[S[7]], table);
+                g(&mut v, 0, 5, 10, 15, m[S[8]], m[S[9]], table);
+                g(&mut v, 1, 6, 11, 12, m[S[10]], m[S[11]], table);
+                g(&mut v, 2, 7, 8, 13, m[S[12]], m[S[13]], table);
+                g(&mut v, 3, 4, 9, 14, m[S[14]], m[S[15]], table);
+            }};
+        }
+        round!(0);
+        round!(1);
+        round!(2);
+        round!(3);
+        round!(4);
+        round!(5);
+        round!(6);
+        round!(7);
+        round!(8);
+        round!(9);
+        for j in 0..8 {
+            hv[j] = veorq_u32(hv[j], veorq_u32(v[j], v[j + 8]));
+        }
+    }
+
+    /// [`rounds`] for the four leaves `first..first + 4` only: `h` holds those leaves.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have NEON.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn rounds_half(h: &mut [[u32; 8]; 4], first: usize, t: u64, data: &[u8]) {
+        // SAFETY: loads and stores of 16 bytes from or into 16-byte arrays
+        unsafe {
+            let table = vld1q_u8([1u8, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12].as_ptr());
+            let mut hv = [vdupq_n_u32(0); 8];
+            for (j, x) in hv.iter_mut().enumerate() {
+                let lanes = [h[0][j], h[1][j], h[2][j], h[3][j]];
+                *x = vld1q_u32(lanes.as_ptr());
+            }
+            let mut t = t;
+            for round in data.as_chunks::<ROUND>().0 {
+                t += BLOCK as u64;
+                round4(&mut hv, round, first, t, table);
+            }
+            for (j, x) in hv.iter().enumerate() {
+                let mut lanes = [0u32; 4];
+                vst1q_u32(lanes.as_mut_ptr(), *x);
+                for (k, &w) in lanes.iter().enumerate() {
+                    h[k][j] = w;
+                }
+            }
+        }
+    }
+
     /// See [`super::Backend::rounds`].
     ///
     /// # Safety
@@ -734,6 +896,51 @@ mod tests {
         s.h[0] ^= 0x0101_0020;
         s.update(b"abc");
         assert_eq!(hex(&s.finish()), "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982");
+    }
+
+    /// Big updates split the leaves between two threads; the hash is the same as on one, on every backend, at
+    /// every split point and across the threshold.
+    #[test]
+    fn split_leaves_hash_as_one_thread_does() {
+        let data: Vec<u8> =
+            (0..3 * SPLIT_MIN as u32 + 1000).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for backend in Backend::available() {
+            let mut whole = Blake2sp::with_backend(backend);
+            whole.split = false;
+            whole.update(&data);
+            let want = whole.finish();
+            for cut in [1000, SPLIT_MIN - 1, SPLIT_MIN, SPLIT_MIN + ROUND + 1, 2 * SPLIT_MIN + 3, data.len()] {
+                let mut h = Blake2sp::with_backend(backend);
+                assert!(h.split);
+                for piece in data.chunks(cut) {
+                    h.update(piece);
+                }
+                assert_eq!(h.finish(), want, "{backend:?} cut {cut}");
+            }
+            let mut h = Blake2sp::with_backend(backend);
+            let mut halves = [[0u32; 8]; LANES];
+            halves.copy_from_slice(&h.h);
+            let rounds = &data[..SPLIT_MIN];
+            backend.rounds(&mut h.h, 0, rounds);
+            let (low, high) = halves.split_at_mut(4);
+            backend.rounds_half(low.try_into().unwrap(), 0, 0, rounds);
+            backend.rounds_half(high.try_into().unwrap(), 4, 0, rounds);
+            assert_eq!(halves, h.h, "{backend:?}: each half on its own");
+        }
+    }
+
+    #[test]
+    fn one_thread_keeps_new_hashes_from_splitting_until_dropped() {
+        assert!(Blake2sp::new().split);
+        let guard = one_thread();
+        assert!(!Blake2sp::new().split);
+        {
+            let _nested = one_thread();
+            assert!(!Blake2sp::new().split);
+        }
+        assert!(!Blake2sp::new().split, "the outer guard still holds");
+        drop(guard);
+        assert!(Blake2sp::new().split);
     }
 
     #[test]
