@@ -375,13 +375,15 @@ fn run_job(
     };
     let mut blocks = cipher.as_mut().and_then(|c| c.cipher.take_blocks());
     let decoded = if method == 0 {
-        // an encrypted file's padding is trimmed from its output, as the main thread trims it
-        match cipher.as_mut() {
-            Some(c) => c.cipher.trim_stored(&packed, 0),
-            None => Ok(&packed[..]),
-        }
-        .and_then(|plain| sink(plain))
-        .map_err(|e| decoder_failure(e, scope.clone(), evidence))
+        // an encrypted file's padding is trimmed from its output, as the main thread trims it: what comes before is
+        // written first, so a file with more padding than a cipher block's keeps it (Options::keep_broken)
+        let limit = cipher.as_ref().and_then(|c| c.cipher.stored_padding.as_ref()).map(|padding| padding.size);
+        let count = limit.map_or(packed.len(), |limit| clamp_len(limit, packed.len()));
+        sink(&packed[..count])
+            .and_then(|()| {
+                if packed.len() - count > 15 { Err(Error::Corrupt("excess encrypted RAR5 padding")) } else { Ok(()) }
+            })
+            .map_err(|e| decoder_failure(e, scope.clone(), evidence))
     } else if let Some(job) = rar4 {
         decode_rar4(&packed, dictionary, size, job, &mut sink, scope.clone())
     } else {
@@ -550,6 +552,11 @@ struct HashOrder {
 }
 
 /// Hashes `bytes` into every one of `hashes`, two of them side by side (a split file's part and whole-file hashes).
+/// `limit` bytes, or all `len` when there are fewer.
+fn clamp_len(limit: u64, len: usize) -> usize {
+    usize::try_from(limit).map_or(len, |limit| limit.min(len))
+}
+
 fn hash_all(hashes: &mut [&mut Blake2sp], bytes: &[u8]) {
     match hashes {
         [] => {}
