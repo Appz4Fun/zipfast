@@ -130,3 +130,33 @@ fn rar4_passwords_over_28_characters_below_the_limit() {
     assert!(!opens("mid4-p-40.rar", &pw[..39]));
     assert!(opens("short4-p-abc.rar", "abc"));
 }
+/// Decrypted on the file workers (more than one thread), an encrypted file comes out as it does on the main thread:
+/// the same output with the right password, the same failures with a wrong one.
+#[test]
+fn encrypted_files_on_the_workers_match_the_main_thread() {
+    let pw = std::fs::read_to_string(dir().join("pw40.txt")).unwrap();
+    let run = |archive: &str, password: &str, threads: usize| {
+        let tmp = tempfile::tempdir().unwrap();
+        let options = Options { mode: Mode::Extract, threads: Some(threads), ..opts(tmp.path()) };
+        // a header-encrypted archive opened with a wrong password fails as a whole
+        let (files, errors) = match extract::run_with_password(&dir().join(archive), &options, Some(password), |_| {}) {
+            Ok(summary) => (summary.files, summary.errors),
+            Err(e) => (0, vec![e.to_string()]),
+        };
+        (files, errors, std::fs::read(tmp.path().join("f.txt")).ok())
+    };
+    for archive in ["mid4-p-40.rar", "short4-p-abc.rar", "a5-p-126.rar", "a4-p-126.rar", "a5-hp-126.rar"] {
+        let right = match archive {
+            "short4-p-abc.rar" => "abc".to_string(),
+            "mid4-p-40.rar" => pw.clone(),
+            _ => std::fs::read_to_string(dir().join("pw126.txt")).unwrap(),
+        };
+        for password in [right.as_str(), "not the password"] {
+            let serial = run(archive, password, 1);
+            assert_eq!(run(archive, password, 4), serial, "{archive} with {password:?}");
+            if password == right {
+                assert_eq!(serial.2.as_deref(), Some(&b"hello long password test data\n"[..]), "{archive}");
+            }
+        }
+    }
+}

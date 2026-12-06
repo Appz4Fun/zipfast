@@ -4592,6 +4592,7 @@ fn check_and_finish(books: &mut Books<'_, '_>, c: &Checks, mut p: Pending) -> Ru
                 meta: c.meta,
                 keep: p.keep.is_some(),
                 rar4: None,
+                cipher: None,
             },
         };
         let Some(batch) = books.batch.as_mut() else {
@@ -5408,7 +5409,7 @@ impl Run<'_, '_, '_> {
             && !self.reads_past_cut(h)
             && !vol.main.is_solid()
             && !h.solid
-            && !h.encrypted
+            && (!h.encrypted || self.batch_decrypts(h))
             && !h.split_before()
             && !h.split_after()
             && !h.size_unknown()
@@ -5431,13 +5432,26 @@ impl Run<'_, '_, '_> {
             && !h.is_rar4_symlink()
     }
 
-    /// Reads `h`'s data and hands it to the workers.
+    /// Whether an encrypted `h` can be decrypted on a worker: the run has the password its cipher is set up with
+    /// ([`Self::start_file`] sets it up, and fails a RAR 5.0 password that doesn't verify, before the file is sent),
+    /// and its data is whole cipher blocks. One that isn't stays on the main thread, which decodes what its whole
+    /// blocks hold before it fails it (and keeps that under [`Options::keep_broken`]).
+    fn batch_decrypts(&self, h: &FileHeader) -> bool {
+        h.packed_size.is_multiple_of(16)
+            && match h.format {
+                RarFormat::Rar4 => self.rar4_password.is_some() && h.rar4.is_some_and(|raw| raw.salt.is_some()),
+                RarFormat::Rar5 => self.password.is_some() && h.crypt.is_some(),
+            }
+    }
+
+    /// Reads `h`'s data and hands it to the workers, with its cipher when it is encrypted.
     fn send_to_batch(
         &mut self,
         vol: &mut Volume,
         h: &FileHeader,
         ctx: EntryContext,
         out: Option<Place>,
+        cipher: Option<PendingCipher>,
     ) -> RunResult<()> {
         let mut packed = Vec::with_capacity(h.packed_size as usize);
         vol.read_fast(h.method == 0);
@@ -5465,6 +5479,10 @@ impl Run<'_, '_, '_> {
                     .rar4
                     .filter(|_| h.format == RarFormat::Rar4)
                     .map(|raw| batch::Rar4Job { version: raw.unpack_version, strict_end: self.opts.seven_zip_strict }),
+                cipher: cipher.map(|cipher| batch::BatchCipher {
+                    cipher,
+                    keyed: h.crypt.as_ref().is_some_and(|crypt| crypt.tweaked_crc),
+                }),
             },
         };
         let batch = self.batch.get_or_insert_with(|| Batch::new(self.threads, self.cancel.clone()));
@@ -6091,7 +6109,7 @@ impl Run<'_, '_, '_> {
             if self.opts.mode == Mode::Extract {
                 self.batch_paths.insert(key);
             }
-            return self.send_to_batch(vol, h, ctx, place);
+            return self.send_to_batch(vol, h, ctx, place, cipher);
         }
         let mut p = Pending::new(h, ctx);
         p.cipher = cipher;

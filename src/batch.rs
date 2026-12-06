@@ -81,6 +81,16 @@ pub(crate) struct JobData {
     pub keep: bool,
     /// a RAR 3.x/4.x file's decoder settings (a compressed one goes to that decoder); None for RAR 5.0
     pub rar4: Option<Rar4Job>,
+    /// an encrypted file's cipher, set up (and its password checked, where it can be) by the main thread; the
+    /// worker decrypts the file whole before it decodes it
+    pub cipher: Option<BatchCipher>,
+}
+
+/// How an encrypted file on a worker is decrypted and checked.
+pub(crate) struct BatchCipher {
+    pub cipher: crate::rar5::member::PendingCipher,
+    /// RAR 5.0: its checksums are keyed with the password ([`crate::crypto::Rar5CryptParams::tweaked_crc`])
+    pub keyed: bool,
 }
 
 /// How a RAR 3.x/4.x file on a worker is decoded, as the main thread would set its decoder up.
@@ -307,8 +317,34 @@ fn run_job(
     cancel: Option<&Cancellation>,
 ) -> Outcome {
     let canceled = || cancel.is_some_and(Cancellation::is_canceled);
-    let JobData { packed, method, dictionary, zero_fill, size, size_checked, crc32, blake2sp, out, meta, keep, rar4 } =
-        data;
+    let JobData {
+        mut packed,
+        method,
+        dictionary,
+        zero_fill,
+        size,
+        size_checked,
+        crc32,
+        blake2sp,
+        out,
+        meta,
+        keep,
+        rar4,
+        mut cipher,
+    } = data;
+    let evidence = context.password;
+    let scope = context.scope();
+    if let Some(c) = cipher.as_mut() {
+        // extract sends only whole AES blocks here (Run::batch_decrypts); anything else fails as the main thread fails it
+        if !packed.len().is_multiple_of(16) {
+            return Outcome::Failed {
+                reason: Box::new(context.integrity(RarIntegrityReason::IncompleteCipherBlock, false)),
+                legacy: LegacyFailure::Decoder(Error::Truncated),
+            };
+        }
+        let mut iv = c.cipher.iv;
+        c.cipher.aes.decrypt_cbc_in_place(&mut iv, &mut packed);
+    }
     let mut hasher = crate::crc32::Hasher::new();
     let mut blake = blake2sp.map(|_| Blake2sp::new());
     let mut out = match out.map(|place| create_target_detailed(place, Some(size))).transpose() {
@@ -337,13 +373,21 @@ fn run_job(
         bytes += chunk.len() as u64;
         Ok(())
     };
-    let scope = context.scope();
+    let mut blocks = cipher.as_mut().and_then(|c| c.cipher.take_blocks());
     let decoded = if method == 0 {
-        sink(&packed).map_err(|e| decoder_failure(e, scope.clone(), RarPasswordEvidence::NotEncrypted))
+        // an encrypted file's padding is trimmed from its output, as the main thread trims it: what comes before is
+        // written first, so a file with more padding than a cipher block's keeps it (Options::keep_broken)
+        let limit = cipher.as_ref().and_then(|c| c.cipher.stored_padding.as_ref()).map(|padding| padding.size);
+        let count = limit.map_or(packed.len(), |limit| clamp_len(limit, packed.len()));
+        sink(&packed[..count])
+            .and_then(|()| {
+                if packed.len() - count > 15 { Err(Error::Corrupt("excess encrypted RAR5 padding")) } else { Ok(()) }
+            })
+            .map_err(|e| decoder_failure(e, scope.clone(), evidence))
     } else if let Some(job) = rar4 {
         decode_rar4(&packed, dictionary, size, job, &mut sink, scope.clone())
     } else {
-        decode(&packed, dictionary, zero_fill, size, unpacker, &mut sink, scope.clone())
+        decode(&packed, dictionary, zero_fill, size, unpacker, blocks.as_mut(), &mut sink, scope.clone(), evidence)
     };
     if let Some(fault) = output_fault {
         return Outcome::Fatal(fault);
@@ -365,22 +409,29 @@ fn run_job(
         let (reason, legacy) = fault.into_parts();
         return Outcome::Failed { reason, legacy: LegacyFailure::Decoder(legacy) };
     }
-    let crc_bad = crc32.is_some_and(|want| hasher.finalize() != want);
-    let blake_bad = blake2sp.zip(blake).is_some_and(|(want, got)| got.finish() != want);
+    let hash_key = cipher.as_ref().filter(|c| c.keyed).and_then(|c| c.cipher.checksum_key());
+    let crc_bad = crc32.is_some_and(|want| {
+        let got = hasher.finalize();
+        hash_key.map_or(got, |key| crate::crypto::rar5_tweak_crc32(got, key)) != want
+    });
+    let blake_bad = blake2sp.zip(blake).is_some_and(|(want, got)| {
+        let digest = got.finish();
+        hash_key.map_or(digest, |key| crate::crypto::rar5_tweak_blake2sp(&digest, key)) != want
+    });
     if crc_bad || blake_bad || bytes != size {
         keep_broken(&mut out);
     }
     if crc_bad || blake_bad {
         let reason = RarIntegrityReason::FinalChecks { crc32: crc_bad, blake2sp: blake_bad };
         return Outcome::Failed {
-            reason: Box::new(RarFailure::integrity(scope, reason, RarPasswordEvidence::NotEncrypted, true)),
+            reason: Box::new(RarFailure::integrity(scope, reason, evidence, true)),
             legacy: LegacyFailure::Checksum,
         };
     }
     if bytes != size {
         let reason = RarIntegrityReason::DecodedSize { expected: size, actual: bytes };
         return Outcome::Failed {
-            reason: Box::new(RarFailure::integrity(scope, reason, RarPasswordEvidence::NotEncrypted, true)),
+            reason: Box::new(RarFailure::integrity(scope, reason, evidence, true)),
             legacy: LegacyFailure::Size { expected: size, actual: bytes },
         };
     }
@@ -422,14 +473,19 @@ pub(crate) fn decoder_failure_with_size(
     RarFault::new(RarFailure::integrity(scope, reason, evidence, true), e)
 }
 
+/// A whole RAR 5.0 file. An encrypted compressed one comes in its cipher's `blocks`, which read its blocks apart from
+/// the padding after the last.
+#[allow(clippy::too_many_arguments)]
 fn decode(
     packed: &[u8],
     dictionary: u64,
     zero_fill: bool,
     size: u64,
     unpacker: &mut Option<Unpacker>,
+    blocks: Option<&mut crate::rar5::member::CipherBlocks>,
     sink: &mut dyn Sink,
     scope: RarScope,
+    evidence: RarPasswordEvidence,
 ) -> RarResult<()> {
     let dictionary = if zero_fill { crate::rar5::unpack::zero_fill_dictionary(dictionary) } else { dictionary };
     let window = window_for_detailed(dictionary, Some(size), false).map_err(|e| e.detailed(scope.clone()))?;
@@ -447,13 +503,17 @@ fn decode(
     // a file running past its declared size is written to it first: kept (Options::keep_broken), it holds what UnRAR
     // 7.30 `x -kb` and 7-Zip 26.06 `x` keep; otherwise it is removed as before
     u.write_to_size(true);
-    u.feed(packed, sink)
-        .and_then(|()| u.finish(sink))
+    let fed = match blocks {
+        // its padding is checked before the decoder finishes, as the main thread checks it
+        Some(blocks) => blocks.feed(packed, u, sink).and_then(|()| blocks.finish()),
+        None => u.feed(packed, sink),
+    };
+    fed.and_then(|()| u.finish(sink))
         .and_then(|()| {
             // zero-filled: written as UnRAR decodes it, and failed as it was before it was decoded on
             if u.take_zero_filled() { Err(Error::Corrupt(crate::rar5::unpack::ZERO_FILLED)) } else { Ok(()) }
         })
-        .map_err(|e| decoder_failure_with_size(e, scope, RarPasswordEvidence::NotEncrypted, u.take_size_failure()))
+        .map_err(|e| decoder_failure_with_size(e, scope, evidence, u.take_size_failure()))
 }
 
 /// A whole RAR 3.x/4.x file through its own decoder, set up as [`crate::extract`] sets one up for a file standing
@@ -492,6 +552,11 @@ struct HashOrder {
 }
 
 /// Hashes `bytes` into every one of `hashes`, two of them side by side (a split file's part and whole-file hashes).
+/// `limit` bytes, or all `len` when there are fewer.
+fn clamp_len(limit: u64, len: usize) -> usize {
+    usize::try_from(limit).map_or(len, |limit| limit.min(len))
+}
+
 fn hash_all(hashes: &mut [&mut Blake2sp], bytes: &[u8]) {
     match hashes {
         [] => {}
