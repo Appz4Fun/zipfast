@@ -18,7 +18,9 @@ use super::super::*;
 use std::os::fd::FromRawFd;
 
 pub(super) fn ledger(threshold: u64) -> (shared::ContextLedger, crate::zip::session::SourceStamp) {
-    let limits = EncryptedReadLimits { ciphertext_memory_bytes: threshold, ..Default::default() };
+    ledger_with(EncryptedReadLimits { ciphertext_memory_bytes: threshold, ..Default::default() })
+}
+fn ledger_with(limits: EncryptedReadLimits) -> (shared::ContextLedger, crate::zip::session::SourceStamp) {
     let mut state = budget::LedgerState::new(&EncryptedReadOptions::default().with_limits(limits)).unwrap();
     let plan = budget::ActionPlan::derive(
         budget::PlanGeometry {
@@ -670,4 +672,52 @@ fn an_untrusted_spool_directory_is_refused_with_its_reason() {
         }
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+}
+
+#[test]
+fn a_memory_snapshot_is_observed_a_window_at_a_time_and_stops_when_canceled() {
+    use shared::LedgerAccess;
+    let len = 3 * io::WINDOW as u64 + 5;
+    let limits =
+        || EncryptedReadLimits { ciphertext_memory_bytes: len, reader_capacity: 1 << 20, ..Default::default() };
+    let (book, _) = ledger_with(limits());
+    let cancel = crate::extract::Cancellation::default();
+    let mut scratch = [0; 65536];
+    let mut seen = Vec::new();
+    let result = spool::OwnedCiphertext::copy_view(
+        book.view(),
+        None,
+        &mut std::io::repeat(6),
+        len,
+        &mut scratch,
+        &cancel,
+        &mut |piece| {
+            seen.push(piece.len());
+            cancel.cancel();
+            Ok(())
+        },
+    );
+    assert!(result.is_err(), "canceled after the first window");
+    assert_eq!(seen, [io::WINDOW]);
+    // not canceled, every window is seen, in order
+    let limits =
+        || EncryptedReadLimits { ciphertext_memory_bytes: len, reader_capacity: 1 << 20, ..Default::default() };
+    let (book, _) = ledger_with(limits());
+    let cancel = crate::extract::Cancellation::default();
+    let mut seen = Vec::new();
+    let owned = spool::OwnedCiphertext::copy_view(
+        book.view(),
+        None,
+        &mut std::io::repeat(6),
+        len,
+        &mut scratch,
+        &cancel,
+        &mut |piece| {
+            seen.push(piece.len());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(seen, [io::WINDOW, io::WINDOW, io::WINDOW, 5]);
+    owned.finish().unwrap();
 }

@@ -284,9 +284,13 @@ impl<'a> OwnedCiphertext<'a> {
             }
             let mut owned = Self::Memory(FixedCiphertext { bytes, position: 0, ledger: view, capacity: len });
             let result = match &mut owned {
-                Self::Memory(m) => {
-                    read_exact(view, source, &mut m.bytes, IoStage::Source, cancel).and_then(|()| observe(&m.bytes))
-                }
+                // observed a window at a time, with cancellation checked between, as a spool's chunks are
+                Self::Memory(m) => read_exact(view, source, &mut m.bytes, IoStage::Source, cancel).and_then(|()| {
+                    m.bytes.chunks(io::WINDOW).try_for_each(|piece| {
+                        io::canceled(Some(cancel))?;
+                        observe(piece)
+                    })
+                }),
                 #[cfg(unix)]
                 _ => unreachable!(),
             };
