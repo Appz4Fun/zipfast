@@ -335,7 +335,7 @@ fn run_job(
     let evidence = context.password;
     let scope = context.scope();
     if let Some(c) = cipher.as_mut() {
-        // a file's ciphertext is whole AES blocks: what isn't fails as the main thread fails it
+        // extract sends only whole AES blocks here (Run::batch_decrypts); anything else fails as the main thread fails it
         if packed.len() % 16 != 0 {
             return Outcome::Failed {
                 reason: Box::new(context.integrity(RarIntegrityReason::IncompleteCipherBlock, false)),

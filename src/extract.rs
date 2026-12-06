@@ -5433,12 +5433,15 @@ impl Run<'_, '_, '_> {
     }
 
     /// Whether an encrypted `h` can be decrypted on a worker: the run has the password its cipher is set up with
-    /// ([`Self::start_file`] sets it up, and fails a RAR 5.0 password that doesn't verify, before the file is sent).
+    /// ([`Self::start_file`] sets it up, and fails a RAR 5.0 password that doesn't verify, before the file is sent),
+    /// and its data is whole cipher blocks. One that isn't stays on the main thread, which decodes what its whole
+    /// blocks hold before it fails it (and keeps that under [`Options::keep_broken`]).
     fn batch_decrypts(&self, h: &FileHeader) -> bool {
-        match h.format {
-            RarFormat::Rar4 => self.rar4_password.is_some() && h.rar4.is_some_and(|raw| raw.salt.is_some()),
-            RarFormat::Rar5 => self.password.is_some() && h.crypt.is_some(),
-        }
+        h.packed_size % 16 == 0
+            && match h.format {
+                RarFormat::Rar4 => self.rar4_password.is_some() && h.rar4.is_some_and(|raw| raw.salt.is_some()),
+                RarFormat::Rar5 => self.password.is_some() && h.crypt.is_some(),
+            }
     }
 
     /// Reads `h`'s data and hands it to the workers, with its cipher when it is encrypted.
