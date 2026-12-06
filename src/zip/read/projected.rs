@@ -791,8 +791,10 @@ pub(super) fn factory<'a>(
     let (mut mp, mut mu, mut mf, mut live) = (0u64, 0u64, 0u64, 0u128);
     let mut needs_temp = false;
     let threshold = if derive_limits { 64 << 10 } else { context.options.limits.ciphertext_memory_bytes };
-    // A streamed staged AES member never spools; only stdout and caller-sink reads still need the private spool.
-    let stream_aes = context.options.stream_staged_aes && output == budget::PlannedOutput::StagedFiles;
+    // A streamed AES member (staged, or tested and discarded) never spools; only stdout and caller-sink reads still
+    // need the private spool.
+    let stream_aes = context.options.stream_staged_aes
+        && matches!(output, budget::PlannedOutput::StagedFiles | budget::PlannedOutput::Discard);
     for (e, dir, link) in records {
         io::canceled(Some(cancel))?;
         g.records = add(g.records, 1)?;
@@ -994,8 +996,9 @@ impl EncryptedReadContext {
     ) -> ZipReadResult<Self> {
         Self::for_owner_streaming(owner, scope, caller_max_bytes, output, password, overrides, cancel, false)
     }
-    /// [`Self::for_owner`]; `stream_staged_aes` plans staged WinZip AES members without a ciphertext spool. Only the
-    /// checked run passes true, because only its own staged sink may receive provisional plaintext.
+    /// [`Self::for_owner`]; `stream_staged_aes` plans staged (or, for a test run, discarded) WinZip AES members
+    /// without a ciphertext spool. Only the checked run passes true, because only its own sinks may receive
+    /// provisional plaintext.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_owner_streaming(
         owner: &mut ProjectedOwner,
@@ -1305,12 +1308,13 @@ fn checked_read_inner(
         cipher,
         crc,
         output: action.output,
-        // Only the checked run's own staged sink may receive provisional AES plaintext.
+        // Only the checked run's own sinks may receive provisional AES plaintext: its staged output (published only
+        // after the tag checks out, deleted otherwise), or a test run's, which discards every byte.
         streaming: matches!(kind, cipher::InputKind::Aes { .. })
             && context.options.stream_staged_aes
             && action.run_bound
-            && action.controlled_output
-            && action.output == budget::PlannedOutput::StagedFiles,
+            && (action.controlled_output && action.output == budget::PlannedOutput::StagedFiles
+                || action.output == budget::PlannedOutput::Discard),
     };
     let central = strict.then_some(Central {
         name: e.name,
