@@ -862,25 +862,11 @@ impl Rar4Decoder {
         let index = (cursor & (self.dictionary.len() as u64 - 1)) as usize;
         self.dictionary[index] = byte;
         self.produced = next;
-        if let Some(block) = self.filters.pending.front()
-            && cursor >= block.start
-        {
+        if let Some(block_end) = self.filters.pending.front().filter(|block| cursor >= block.start).map(|b| b.end()) {
             // held until the block can be filtered
-            if self.hold.is_empty() {
-                self.hold_start = cursor;
-                if self.filled != 0 {
-                    // Output still to go out lives in the window, which a long block would wrap onto: it waits
-                    // ahead of the block's bytes instead, and goes out first as it would have.
-                    debug_assert_eq!(self.out_start + self.filled as u64, cursor);
-                    let start = (self.out_start & (self.dictionary.len() as u64 - 1)) as usize;
-                    let first = self.filled.min(self.dictionary.len() - start);
-                    self.hold.extend_from_slice(&self.dictionary[start..start + first]);
-                    self.hold.extend_from_slice(&self.dictionary[..self.filled - first]);
-                    (self.hold_start, self.hold_plain, self.filled) = (self.out_start, self.filled, 0);
-                }
-            }
+            self.start_hold(cursor);
             self.hold.push(byte);
-            if cursor + 1 >= block.end() {
+            if cursor + 1 >= block_end {
                 self.run_filters(sink)?;
             }
             return Ok(());
@@ -893,6 +879,129 @@ impl Rar4Decoder {
         if self.filled >= OUTPUT {
             self.flush(sink)?;
         }
+        Ok(())
+    }
+    /// The first byte of a waiting block's bytes is at `cursor`: with nothing held yet, holding starts there.
+    #[inline]
+    fn start_hold(&mut self, cursor: u64) {
+        if self.hold.is_empty() {
+            self.hold_start = cursor;
+            if self.filled != 0 {
+                // Output still to go out lives in the window, which a long block would wrap onto: it waits
+                // ahead of the block's bytes instead, and goes out first as it would have.
+                debug_assert_eq!(self.out_start + self.filled as u64, cursor);
+                let start = (self.out_start & (self.dictionary.len() as u64 - 1)) as usize;
+                let first = self.filled.min(self.dictionary.len() - start);
+                self.hold.extend_from_slice(&self.dictionary[start..start + first]);
+                self.hold.extend_from_slice(&self.dictionary[..self.filled - first]);
+                (self.hold_start, self.hold_plain, self.filled) = (self.out_start, self.filled, 0);
+            }
+        }
+    }
+    /// Copies `len` bytes inside the window from `src` to `dst` (both already masked), a byte at a time where they
+    /// overlap, so a byte the copy just wrote is read again as it would be one by one.
+    #[inline]
+    fn window_copy(&mut self, src: usize, dst: usize, len: usize) {
+        let mask = self.dictionary.len() - 1;
+        let window = self.dictionary.as_mut_slice();
+        if src + len <= window.len() && dst + len <= window.len() {
+            if dst >= src + 8 {
+                // Eight bytes at a time, front to back: with the source at least eight bytes behind, every byte a
+                // word reads is one written before it (or never written by this copy), as one by one.
+                let load = |w: &[u8], at: usize| u64::from_le_bytes(w[at..at + 8].try_into().unwrap_or_default());
+                let mut k = 0;
+                while k + 8 <= len {
+                    let word = load(window, src + k);
+                    window[dst + k..dst + k + 8].copy_from_slice(&word.to_le_bytes());
+                    k += 8;
+                }
+                let rest = len - k;
+                if rest != 0 {
+                    if dst + k + 8 <= window.len() {
+                        // the last few bytes as one word, the bytes after them written back as they were
+                        let keep = u64::MAX << (8 * rest);
+                        let word = (load(window, src + k) & !keep) | (load(window, dst + k) & keep);
+                        window[dst + k..dst + k + 8].copy_from_slice(&word.to_le_bytes());
+                    } else {
+                        for j in k..len {
+                            window[dst + j] = window[src + j];
+                        }
+                    }
+                }
+            } else if len <= 32 {
+                // short: a byte at a time beats a call, and is right for overlapping copies too
+                for k in 0..len {
+                    window[dst + k] = window[src + k];
+                }
+            } else if src + len <= dst || dst + len <= src {
+                window.copy_within(src..src + len, dst);
+            } else {
+                // overlapping: each byte may be one this copy just wrote
+                for k in 0..len {
+                    window[dst + k] = window[src + k];
+                }
+            }
+        } else {
+            for k in 0..len {
+                window[(dst + k) & mask] = window[(src + k) & mask];
+            }
+        }
+    }
+    /// [`Self::copy_plain`] for a match inside the first waiting filter block (`to` at or past its start): copies as
+    /// much of the next `left` bytes as fall inside that block into the window and the bytes held for it, exactly
+    /// as [`Self::emit`] would one by one, and filters the block once its last byte is in. Copies nothing when fewer
+    /// than two bytes could go, leaving those to `emit`. One unit of work a byte, as for `copy_plain`.
+    fn copy_held(&mut self, from: u64, to: u64, left: u64, sink: &mut dyn Sink) -> DecodeResult<u64> {
+        let Some(block) = self.filters.pending.front() else { return Ok(0) };
+        if to < block.start {
+            return Ok(0);
+        }
+        let block_end = block.end();
+        let n = left.min(block_end.saturating_sub(to));
+        let end = self.produced.checked_add(n).ok_or(Rar4DecodeError::CounterOverflow)?;
+        if n < 2 || end > self.expected {
+            return Ok(0);
+        }
+        to.checked_add(n).ok_or(Rar4DecodeError::CounterOverflow)?;
+        self.work.tick(n - 1)?;
+        self.start_hold(to);
+        let mask = self.dictionary.len() - 1;
+        let (src, dst, len) = (from as usize & mask, to as usize & mask, n as usize);
+        self.window_copy(src, dst, len);
+        let first = len.min(self.dictionary.len() - dst);
+        self.hold.extend_from_slice(&self.dictionary[dst..dst + first]);
+        self.hold.extend_from_slice(&self.dictionary[..len - first]);
+        self.produced = end;
+        if to + n >= block_end {
+            self.run_filters(sink)?;
+        }
+        Ok(n)
+    }
+    /// A match just started (`Phase::Copy`) copied whole into the output buffer, when it fits there, ends short of
+    /// the member's size and of any waiting filter block: what the copy steps would do for it, in one go, with the
+    /// same work charged (one unit a byte). Anything else is left to the steps.
+    #[inline]
+    fn copy_whole(&mut self, distance: u64, left: u64) -> DecodeResult<()> {
+        let Some(to) = self.chain_base.checked_add(self.produced) else { return Ok(()) };
+        let Some(from) = to.checked_sub(distance) else { return Ok(()) };
+        if distance == 0
+            || left < 2
+            || self.filled as u64 + left >= OUTPUT as u64
+            || self.produced + left >= self.expected
+            || to.checked_add(left).is_none()
+            || self.filters.pending.front().is_some_and(|block| to + left > block.start)
+        {
+            return Ok(());
+        }
+        self.work.tick(left)?;
+        let mask = self.dictionary.len() - 1;
+        self.window_copy(from as usize & mask, to as usize & mask, left as usize);
+        if self.filled == 0 {
+            self.out_start = to;
+        }
+        self.filled += left as usize;
+        self.produced += left;
+        self.phase = Phase::Token;
         Ok(())
     }
     /// Copies as much of a match's next `left` bytes (from cursor `from` to cursor `to`) as can go straight to the
@@ -912,26 +1021,7 @@ impl Rar4Decoder {
         self.work.tick(n - 1)?;
         let mask = self.dictionary.len() - 1;
         let (src, dst, len) = (from as usize & mask, to as usize & mask, n as usize);
-        let window = self.dictionary.as_mut_slice();
-        if src + len <= window.len() && dst + len <= window.len() {
-            if len <= 32 {
-                // short: a byte at a time beats a call, and is right for overlapping copies too
-                for k in 0..len {
-                    window[dst + k] = window[src + k];
-                }
-            } else if src + len <= dst || dst + len <= src {
-                window.copy_within(src..src + len, dst);
-            } else {
-                // overlapping: each byte may be one this copy just wrote
-                for k in 0..len {
-                    window[dst + k] = window[src + k];
-                }
-            }
-        } else {
-            for k in 0..len {
-                window[(dst + k) & mask] = window[(src + k) & mask];
-            }
-        }
+        self.window_copy(src, dst, len);
         if self.filled == 0 {
             self.out_start = to;
         }
@@ -1581,7 +1671,10 @@ impl Rar4Decoder {
             // before the history, past a cut (zero_window): a zero
             let from = cursor.checked_sub(distance);
             let copied = match from {
-                Some(from) => self.copy_plain(from, cursor, left)?,
+                Some(from) => match self.copy_plain(from, cursor, left)? {
+                    0 => self.copy_held(from, cursor, left, sink)?,
+                    n => n,
+                },
                 None => 0,
             };
             if copied == 0 {
@@ -1699,6 +1792,21 @@ impl Rar4Decoder {
                         if self.filled >= OUTPUT {
                             self.flush(sink)?;
                         }
+                    } else if let Some(cursor) = self.chain_base.checked_add(self.produced).filter(|&at| {
+                        self.produced < self.expected
+                            && at < u64::MAX
+                            && self
+                                .filters
+                                .pending
+                                .front()
+                                .is_some_and(|block| at >= block.start && at + 1 < block.end())
+                    }) {
+                        // what emit does for a byte inside a waiting filter block, short of its last
+                        let mask = self.dictionary.len() - 1;
+                        self.dictionary[cursor as usize & mask] = token as u8;
+                        self.produced += 1;
+                        self.start_hold(cursor);
+                        self.hold.push(token as u8);
                     } else {
                         self.emit(token as u8, sink)?;
                     }
@@ -1782,6 +1890,9 @@ impl Rar4Decoder {
                     }
                 }
                 _ => return Err(Rar4DecodeError::Malformed("literal alphabet")),
+            }
+            if let Phase::Copy { distance, left } = self.phase {
+                self.copy_whole(distance, left)?;
             }
             while let Phase::Copy { distance, left } = self.phase {
                 self.work.tick(1)?;
