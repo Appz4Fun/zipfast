@@ -233,7 +233,36 @@ pub fn durable_sync_count_this_thread() -> u64 {
 }
 fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
     count_sync();
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    tests::state::record_sync(file);
     file.sync_all()
+}
+/// The output's data sync: `fdatasync` on Linux (`F_FULLFSYNC` on macOS, as `sync_all` is there). The output's size
+/// is set once at genesis and the data sync carries any size or block-allocation change with the data; only the
+/// timestamps are left to the kernel, and nothing in the state depends on them (the session's stamp is taken from
+/// the live file at open).
+fn sync_output_data(file: &std::fs::File) -> std::io::Result<()> {
+    count_sync();
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    tests::state::record_sync(file);
+    file.sync_data()
+}
+/// Whether `commit` (sorted, disjoint known leaves) claims any output byte that `intent` (likewise) does not.
+fn claims_beyond(intent: &[state::KnownLeaf], commit: &[state::KnownLeaf]) -> bool {
+    let mut i = 0;
+    for leaf in commit {
+        let mut at = leaf.range.start;
+        while at < leaf.range.end {
+            while i < intent.len() && intent[i].range.end <= at {
+                i += 1;
+            }
+            match intent.get(i) {
+                Some(known) if known.range.start <= at => at = known.range.end,
+                _ => return true,
+            }
+        }
+    }
+    false
 }
 fn canceled(control: &SessionControl) -> PartialResult<()> {
     if control.is_canceled() { Err(err(PartialErrorKind::Canceled)) } else { Ok(()) }
@@ -1764,14 +1793,17 @@ impl PartialCore {
                 files.push((format!("r-{}", native::hex(commit.anchor().digest())), commit.wire.clone(), false));
             }
             op.bundle.reserve_files(&files)?;
-            // The pages and the commit record in one batch: the record is anchored only after the output sync
-            // below, so it being durable first is harmless, and `append_record` then finds it written.
-            op.bundle.write_files(&files)?;
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             tests::state::fault_sync().map_err(|e| io_error(OutputOperation::Flush, e))?;
             self.sync_output()?;
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             tests::state::checkpoint("output-sync");
+            // The pages and the commit record in one batch, after the output sync: the record claims the group's
+            // output, and `load_held` reads the newest record without the anchor store, so it must not reach the
+            // disk before that output does. `append_record` then finds it written.
+            op.bundle.write_files(&files)?;
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            tests::state::checkpoint("commit-written");
             self.check(op)?;
             op.bundle.append_record(&commit)?;
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -1926,7 +1958,16 @@ impl PartialCore {
             data.bundle.reserve_files(&files)?;
             // The pages, the intent record and the commit record in one batch: the intent is anchored after it
             // and the commit only after the output sync, so `append_intent` and `append_commit` find them written.
-            data.bundle.write_files(&files)?;
+            // A commit that claims output its intent does not is held back until that output is synced (it is the
+            // batch's last file; `append_commit` writes it then): `load_held` reads the newest record without the
+            // anchor store, so no record may reach the disk before the output it claims. With
+            // `defer_output_sync` there is no output sync to wait for, and the caller owns that guarantee.
+            let early = if !self.budget.limits.defer_output_sync && claims_beyond(&intent.known, &valid.known) {
+                files.len() - 1
+            } else {
+                files.len()
+            };
+            data.bundle.write_files(&files[..early])?;
             self.check(data)?;
             let record = MutationIntent {
                 transaction: intent.head.revision,
@@ -3444,8 +3485,9 @@ impl PreparedCreate {
             native.check(0)?;
             native.written();
             native.output.file.set_len(spec.size).map_err(|e| io_error(OutputOperation::Write, e))?;
+            // The new size is the output's own metadata, made durable by its data sync; no name was created since
+            // the parents were synced above, so they need no second sync.
             native.sync()?;
-            native.sync_parents()?;
             native.check(spec.size)?;
             snapshot.head.sequence = 1;
             let commit = MutationCommit { transaction: 0, parent: intent_anchor.clone(), valid: snapshot.head.clone() };

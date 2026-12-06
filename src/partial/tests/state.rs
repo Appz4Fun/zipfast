@@ -484,12 +484,14 @@ fn crash_inside_a_group_reopens_with_only_committed_output_known() {
         ("write:1", 2, 0, 4),
         ("write:2", 2, 0, 8),
         ("output-sync:1", 2, 0, 8),
+        ("commit-written:1", 2, 0, 8),
         ("commit-sync:1", 2, 0, 8),
         ("commit-cas:1", 3, 8, 8),
         ("intent-sync:2", 3, 8, 8),
         ("intent-cas:2", 4, 8, 8),
         ("write:3", 4, 8, 12),
         ("output-sync:2", 4, 8, 16),
+        ("commit-written:2", 4, 8, 16),
         ("commit-sync:2", 4, 8, 16),
         ("commit-cas:2", 5, 16, 16),
     ] {
@@ -548,6 +550,15 @@ fn crash_and_reopen(
     let anchors = Arc::new(DurableStore { path: root.path().join("trusted-anchor"), member: template.member.clone() });
     let anchor = anchors.current(&template.member).unwrap().unwrap();
     assert_eq!(anchor.sequence(), sequence, "{phase}");
+    // `load_held` reads the newest record without the anchor store: it may claim no output beyond the anchored
+    // state's until the pending commit's output was synced (the commit record is written only after that sync).
+    let synced = ["output-sync", "commit-written", "commit-sync", "commit-cas"].iter().any(|p| phase.starts_with(p));
+    let bound = if synced { written as u64 } else { committed };
+    let scan = load_held(&path.join("state"), &path.join("out"), &HeldOptions::default()).unwrap();
+    assert!(scan.skipped.is_empty(), "{phase}: {:?}", scan.skipped);
+    for held in &scan.held {
+        assert!(held.good.iter().all(|r| r.end <= bound), "{phase}: load_held claims {:?} past {bound}", held.good);
+    }
     let state = PartialState::load(&path.join("state"), &anchor, &PartialLimits::default()).unwrap();
     let file = PartialFile::open(
         state,
@@ -841,6 +852,40 @@ fn reopened_extents_rebuild_actual_hashers() {
     let file = f.open(state).unwrap();
     let operation = file.core.operation().unwrap();
     assert_eq!(operation.snapshot.known[0].hasher.clone().finalize(), crc32fast::hash(b"abcd"));
+}
+
+thread_local! {
+    /// Files and directories `sync_file` synced on this thread, in order, as (device, inode, is directory).
+    static SYNCED: std::cell::RefCell<Vec<(u64, u64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+pub(crate) fn record_sync(file: &fs::File) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(m) = file.metadata() {
+        SYNCED.with(|s| s.borrow_mut().push((m.dev(), m.ino(), m.is_dir())));
+    }
+}
+// Catches a genesis that syncs a directory twice (the parents again after the output was sized) or skips the
+// output's data sync before the commit that claims its size.
+#[test]
+fn genesis_syncs_each_directory_once_and_the_output_before_and_after_sizing() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    SYNCED.with(|s| s.borrow_mut().clear());
+    let file = f.create().unwrap();
+    let synced = SYNCED.with(|s| s.take());
+    let output = fs::metadata(f.dir.path().join("out/member.bin")).unwrap();
+    let output_syncs = synced.iter().filter(|&&(dev, ino, _)| (dev, ino) == (output.dev(), output.ino())).count();
+    assert_eq!(output_syncs, 2, "the empty output before its intent is anchored, then sized before the commit");
+    let mut dirs: Vec<(u64, u64)> = synced.iter().filter(|s| s.2).map(|&(dev, ino, _)| (dev, ino)).collect();
+    let total = dirs.len();
+    dirs.sort_unstable();
+    dirs.dedup();
+    assert_eq!(dirs.len(), total, "a directory was synced twice during genesis: {synced:?}");
+    for root in ["out", "state"] {
+        let m = fs::metadata(f.dir.path().join(root)).unwrap();
+        assert!(dirs.contains(&(m.dev(), m.ino())), "{root} was not synced");
+    }
+    drop(file);
 }
 
 thread_local! {
