@@ -688,3 +688,75 @@ fn an_unselected_member_split_across_volumes_is_passed_over_quietly() {
     let s = extract::run(&arc, &Options { mode: Mode::Test, ..opts(&dir) }, |_| {}).unwrap();
     assert_eq!((s.matched, s.files, s.errors.len()), (2, 1, 1), "{:?}", s.errors);
 }
+
+/// One stored BLAKE2sp file cut into volumes of `chunk` data bytes: each part before the last carries its own hash,
+/// the last the whole file's, as RAR 5.0 writes them. `bad_part` gets a wrong hash instead.
+fn blake_volumes(data: &[u8], chunk: usize, bad_part: Option<usize>) -> Vec<Vec<u8>> {
+    let parts: Vec<&[u8]> = data.chunks(chunk).collect();
+    let n = parts.len();
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let last = i + 1 == n;
+            let hash = if bad_part == Some(i) {
+                blake(b"not this part")
+            } else if last {
+                blake(data)
+            } else {
+                blake(part)
+            };
+            let spec = FileSpec { no_crc: true, extra: blake_record(hash), ..FileSpec::new("big.bin", data) };
+            let mut out = SIG.to_vec();
+            out.extend(main_block(n > 1, if i == 0 { None } else { Some(i as u64) }));
+            out.extend(file_block(&spec, part, 0, i > 0, !last));
+            out.extend(end_block(!last));
+            out
+        })
+        .collect()
+}
+
+fn write_volumes(dir: &Path, volumes: &[Vec<u8>]) -> std::path::PathBuf {
+    for (i, v) in volumes.iter().enumerate() {
+        let name = if volumes.len() == 1 { "big.rar".to_string() } else { format!("big.part{}.rar", i + 1) };
+        fs::write(dir.join(name), v).unwrap();
+    }
+    dir.join(if volumes.len() == 1 { "big.rar".to_string() } else { "big.part1.rar".to_string() })
+}
+
+/// A big stored BLAKE2sp file is copied on several threads like a CRC32 one, its hash (and each part's) taken in
+/// order as the pieces come in; one thread gives the same result, and a wrong hash still fails it.
+#[test]
+fn a_big_stored_blake2sp_file_copies_on_several_threads_and_checks_its_hashes() {
+    let data: Vec<u8> = (0..(70 << 20) + 12345u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    // 5 MiB parts copy on several threads too, and their short last part on one
+    for (chunk, case) in [(data.len(), "one volume"), ((48 << 20) + 7, "two volumes"), ((5 << 20) + 3, "15 volumes")] {
+        for (threads, mode) in [(Some(1), Mode::Extract), (Some(4), Mode::Extract), (Some(4), Mode::Test)] {
+            {
+                let dir = tmp("big-blake");
+                let arc = write_volumes(&dir, &blake_volumes(&data, chunk, None));
+                let out = dir.join("out");
+                let s = extract::run(&arc, &Options { mode, threads, ..opts(&out) }, |_| {}).unwrap();
+                assert!(s.errors.is_empty(), "{case} {threads:?} {mode:?}: {:?}", s.errors);
+                if mode == Mode::Extract {
+                    assert!(fs::read(out.join("big.bin")).unwrap() == data, "{case} {threads:?}");
+                }
+            }
+        }
+    }
+    // a wrong whole-file hash, and a wrong hash on the first of two parts, each fail the file and remove it
+    for (chunk, bad) in [
+        (data.len(), Some(0)),
+        ((48 << 20) + 7, Some(0)),
+        ((48 << 20) + 7, Some(1)),
+        ((5 << 20) + 3, Some(6)),
+        ((5 << 20) + 3, Some(14)),
+    ] {
+        let dir = tmp("big-blake-bad");
+        let arc = write_volumes(&dir, &blake_volumes(&data, chunk, bad));
+        let out = dir.join("out");
+        let s = extract::run(&arc, &Options { threads: Some(4), ..opts(&out) }, |_| {}).unwrap();
+        assert_eq!(s.errors.len(), 1, "chunk {chunk} bad {bad:?}");
+        assert!(!out.join("big.bin").exists(), "chunk {chunk} bad {bad:?}");
+    }
+}
