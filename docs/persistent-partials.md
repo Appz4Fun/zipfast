@@ -30,7 +30,8 @@ The output sync itself can move to the caller. With `PartialLimits::defer_output
 
 **Sync order (audited on Linux, 2026-12).** Every durable step, in order, with what each sync is for:
 
-- Genesis: the state pages and the intent record, each synced, then the bundle directory; the empty output (data
+- Genesis: the state pages, each synced, then the bundle directory once for all of them; the intent record and the
+  bundle directory; the empty output (data
   sync) and each directory a name was created in (output parents, state root, bundle); the intent CAS; the output
   sized and data-synced; the commit record and the bundle directory; the commit CAS. A directory created on the way
   is synced in its parent right after its `mkdirat`. Each directory is synced once: sizing the output creates no

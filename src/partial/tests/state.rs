@@ -864,8 +864,8 @@ pub(crate) fn record_sync(file: &fs::File) {
         SYNCED.with(|s| s.borrow_mut().push((m.dev(), m.ino(), m.is_dir())));
     }
 }
-// Catches a genesis that syncs a directory twice (the parents again after the output was sized) or skips the
-// output's data sync before the commit that claims its size.
+// Catches a genesis that syncs a directory more than it needs (the parents again after the output was sized, the
+// bundle once per page) or skips the output's data sync before the commit that claims its size.
 #[test]
 fn genesis_syncs_each_directory_once_and_the_output_before_and_after_sizing() {
     use std::os::unix::fs::MetadataExt;
@@ -876,7 +876,13 @@ fn genesis_syncs_each_directory_once_and_the_output_before_and_after_sizing() {
     let output = fs::metadata(f.dir.path().join("out/member.bin")).unwrap();
     let output_syncs = synced.iter().filter(|&&(dev, ino, _)| (dev, ino) == (output.dev(), output.ino())).count();
     assert_eq!(output_syncs, 2, "the empty output before its intent is anchored, then sized before the commit");
-    let mut dirs: Vec<(u64, u64)> = synced.iter().filter(|s| s.2).map(|&(dev, ino, _)| (dev, ino)).collect();
+    // The bundle directory: once for the page batch, once for the intent record, once with the other parents
+    // before the intent is anchored, once for the commit record.
+    let bundle = fs::read_dir(f.dir.path().join("state")).unwrap().next().unwrap().unwrap().metadata().unwrap();
+    let is_bundle = |&&(dev, ino, _): &&(u64, u64, bool)| (dev, ino) == (bundle.dev(), bundle.ino());
+    assert_eq!(synced.iter().filter(is_bundle).count(), 4, "{synced:?}");
+    let mut dirs: Vec<(u64, u64)> =
+        synced.iter().filter(|s| s.2 && !is_bundle(s)).map(|&(dev, ino, _)| (dev, ino)).collect();
     let total = dirs.len();
     dirs.sort_unstable();
     dirs.dedup();
@@ -1237,6 +1243,7 @@ pub(crate) fn journal_sync(file: &fs::File, names: &[&str], directory: bool) -> 
         }
         JOURNAL_FAULT.set(None);
     }
+    record_sync(file);
     file.sync_all()
 }
 fn prepared_public_fill(f: &Fixture) -> PartialFile {

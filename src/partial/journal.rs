@@ -153,11 +153,15 @@ impl Bundle {
         pages: Vec<(PageKind, Vec<u8>)>,
     ) -> PartialResult<()> {
         let mut refs = self.budget.vector(pages.len())?;
+        let mut files = self.budget.vector(pages.len())?;
         for (kind, bytes) in pages {
             let digest = crate::crypto::sha256(&bytes);
-            self.put(&format!("p-{}", hex(&digest)), &bytes, true)?;
             refs.push(PageRef { kind, digest, len: bytes.len() as u32 });
+            files.push((format!("p-{}", hex(&digest)), bytes, true));
         }
+        // One batch: each page synced, then the bundle directory once for all of them (nothing anchors a page
+        // before the batch returns).
+        self.put_batch(&files)?;
         snapshot.head.pages = refs;
         Ok(())
     }
