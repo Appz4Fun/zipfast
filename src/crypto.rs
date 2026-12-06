@@ -3580,7 +3580,7 @@ mod aes_backend_tests {
     /// CBC over lengths that cover the eight-block groups and every remainder, against the portable rounds.
     #[test]
     fn every_backend_decrypts_cbc_like_the_portable_one() {
-        let data: Vec<u8> = (0..16 * 37u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let data: Vec<u8> = (0..16 * 71u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         for key_len in [16, 24, 32] {
             let key: Vec<u8> = (0..key_len as u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
             let scalar = AesKey::new(&key).unwrap().with_backend(Backend::Scalar);
