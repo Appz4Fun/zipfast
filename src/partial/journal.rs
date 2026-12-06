@@ -153,7 +153,9 @@ impl Bundle {
         pages: Vec<(PageKind, Vec<u8>)>,
     ) -> PartialResult<()> {
         let mut refs = self.budget.vector(pages.len())?;
-        let mut files = self.budget.vector(pages.len())?;
+        // The page bytes move here from `pages` (charged to the genesis like the single puts this replaced).
+        let mut files = Vec::new();
+        files.try_reserve_exact(pages.len()).map_err(|_| malformed())?;
         for (kind, bytes) in pages {
             let digest = crate::crypto::sha256(&bytes);
             refs.push(PageRef { kind, digest, len: bytes.len() as u32 });
