@@ -4591,6 +4591,7 @@ fn check_and_finish(books: &mut Books<'_, '_>, c: &Checks, mut p: Pending) -> Ru
                 out: p.place.take(),
                 meta: c.meta,
                 keep: p.keep.is_some(),
+                rar4: None,
             },
         };
         let Some(batch) = books.batch.as_mut() else {
@@ -5399,9 +5400,10 @@ impl Run<'_, '_, '_> {
             && matches!(h.cut, Some(crate::rar5::HeaderCut::Data { .. }))
     }
 
-    /// Whether `h` can go to the workers whole: a small file standing alone in one volume.
+    /// Whether `h` can go to the workers whole: a small file standing alone in one volume. A RAR 3.x/4.x one only
+    /// when its decoder would be set up plainly ([`Self::rar4_batchable`]).
     fn batchable(&self, vol: &Volume, h: &FileHeader) -> bool {
-        h.format == RarFormat::Rar5
+        (h.format == RarFormat::Rar5 || self.rar4_batchable(h))
             && self.threads > 1
             && !self.reads_past_cut(h)
             && !vol.main.is_solid()
@@ -5413,6 +5415,20 @@ impl Run<'_, '_, '_> {
             && h.unpacked_size <= batch::JOB_MAX
             && h.packed_size <= batch::JOB_MAX
             && (h.method == 0 || h.packed_size > 0)
+    }
+
+    /// Whether a RAR 3.x/4.x file can be decoded on a worker: one whose decoder [`Self::continue_file`] would set up
+    /// with nothing but its version and the strict-end option, and whose outcome is only its checks. Not under
+    /// [`UnverifiedOutput::Emit`] (zero-filled matches, token starts), [`UnsupportedFilters::WriteUnfiltered`]
+    /// (a block written unfiltered is reported apart), a member read for a [`SelectedEntry`], or a symbolic link
+    /// (its data is the link's target).
+    fn rar4_batchable(&self, h: &FileHeader) -> bool {
+        h.format == RarFormat::Rar4
+            && h.rar4.is_some()
+            && self.selection.is_none()
+            && self.opts.unverified_output != UnverifiedOutput::Emit
+            && self.opts.unsupported_filters != UnsupportedFilters::WriteUnfiltered
+            && !h.is_rar4_symlink()
     }
 
     /// Reads `h`'s data and hands it to the workers.
@@ -5445,6 +5461,10 @@ impl Run<'_, '_, '_> {
                 out,
                 meta: self.opts.rar_meta(h),
                 keep: self.opts.keep_broken,
+                rar4: h
+                    .rar4
+                    .filter(|_| h.format == RarFormat::Rar4)
+                    .map(|raw| batch::Rar4Job { version: raw.unpack_version, strict_end: self.opts.seven_zip_strict }),
             },
         };
         let batch = self.batch.get_or_insert_with(|| Batch::new(self.threads, self.cancel.clone()));
