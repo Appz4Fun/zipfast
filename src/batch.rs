@@ -79,6 +79,17 @@ pub(crate) struct JobData {
     pub meta: Meta,
     /// [`crate::extract::Options::keep_broken`]: a file that fails keeps what was written
     pub keep: bool,
+    /// a RAR 3.x/4.x file's decoder settings (a compressed one goes to that decoder); None for RAR 5.0
+    pub rar4: Option<Rar4Job>,
+}
+
+/// How a RAR 3.x/4.x file on a worker is decoded, as the main thread would set its decoder up.
+#[derive(Clone, Copy)]
+pub(crate) struct Rar4Job {
+    /// the member's unpack version, which picks the engine
+    pub version: u8,
+    /// [`crate::extract::Options::seven_zip_strict`]
+    pub strict_end: bool,
 }
 
 /// How a file went.
@@ -296,7 +307,8 @@ fn run_job(
     cancel: Option<&Cancellation>,
 ) -> Outcome {
     let canceled = || cancel.is_some_and(Cancellation::is_canceled);
-    let JobData { packed, method, dictionary, zero_fill, size, size_checked, crc32, blake2sp, out, meta, keep } = data;
+    let JobData { packed, method, dictionary, zero_fill, size, size_checked, crc32, blake2sp, out, meta, keep, rar4 } =
+        data;
     let mut hasher = crate::crc32::Hasher::new();
     let mut blake = blake2sp.map(|_| Blake2sp::new());
     let mut out = match out.map(|place| create_target_detailed(place, Some(size))).transpose() {
@@ -328,6 +340,8 @@ fn run_job(
     let scope = context.scope();
     let decoded = if method == 0 {
         sink(&packed).map_err(|e| decoder_failure(e, scope.clone(), RarPasswordEvidence::NotEncrypted))
+    } else if let Some(job) = rar4 {
+        decode_rar4(&packed, dictionary, size, job, &mut sink, scope.clone())
     } else {
         decode(&packed, dictionary, zero_fill, size, unpacker, &mut sink, scope.clone())
     };
@@ -440,6 +454,27 @@ fn decode(
             if u.take_zero_filled() { Err(Error::Corrupt(crate::rar5::unpack::ZERO_FILLED)) } else { Ok(()) }
         })
         .map_err(|e| decoder_failure_with_size(e, scope, RarPasswordEvidence::NotEncrypted, u.take_size_failure()))
+}
+
+/// A whole RAR 3.x/4.x file through its own decoder, set up as [`crate::extract`] sets one up for a file standing
+/// alone in a volume of an archive that isn't solid (window limit, version, strict end), and finished the same way.
+fn decode_rar4(
+    packed: &[u8],
+    dictionary: u64,
+    size: u64,
+    job: Rar4Job,
+    sink: &mut dyn Sink,
+    scope: RarScope,
+) -> RarResult<()> {
+    use crate::rar5::unpack::rar4::Rar4Decoder;
+    let fault = |e: crate::rar5::unpack::rar4::Rar4DecodeError| e.detailed(scope.clone());
+    let mut decoder =
+        Rar4Decoder::new_with_cancel(dictionary, packed.len() as u64, size, 4 << 20, None).map_err(fault)?;
+    decoder.set_version(job.version).map_err(fault)?;
+    decoder.set_strict_end(job.strict_end);
+    decoder.feed(packed, sink).map_err(fault)?;
+    decoder.finish_logical(sink).map_err(fault)?;
+    Ok(())
 }
 
 /// Pieces the copying threads may get ahead of the BLAKE2sp hashing, which takes them in order, per copying thread.
