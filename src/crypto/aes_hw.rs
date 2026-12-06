@@ -34,6 +34,10 @@ pub(crate) enum Backend {
     /// x86 AES-NI (with SSE2). Only made once it has been found on the processor.
     #[cfg(target_arch = "x86_64")]
     X86AesNi,
+    /// x86 VAES on 256-bit registers (with AVX2 and AES-NI): two blocks per instruction for CBC decryption and the
+    /// CTR keystream, AES-NI for single blocks. Only made once all three have been found on the processor.
+    #[cfg(target_arch = "x86_64")]
+    X86Vaes,
 }
 
 impl Backend {
@@ -44,6 +48,8 @@ impl Backend {
             Backend::ArmAes => "arm-aes",
             #[cfg(target_arch = "x86_64")]
             Backend::X86AesNi => "x86-aes-ni",
+            #[cfg(target_arch = "x86_64")]
+            Backend::X86Vaes => "x86-vaes",
         }
     }
 
@@ -60,13 +66,23 @@ impl Backend {
         if x86::usable() {
             all.push(Backend::X86AesNi);
         }
+        #[cfg(target_arch = "x86_64")]
+        if x86::vaes_usable() {
+            all.push(Backend::X86Vaes);
+        }
         all
     }
 
-    /// The fastest backend this processor can run, unless `ZIPFAST_AES=scalar` asks for the portable one.
+    /// The fastest backend this processor can run, unless `ZIPFAST_AES=scalar` asks for the portable one (or, on
+    /// x86, `ZIPFAST_AES=aes-ni` for AES-NI without VAES).
     fn detect() -> Backend {
-        if std::env::var_os("ZIPFAST_AES").is_some_and(|v| v == "scalar") {
+        let asked = std::env::var_os("ZIPFAST_AES");
+        if asked.as_ref().is_some_and(|v| v == "scalar") {
             return Backend::Scalar;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if x86::vaes_usable() && !asked.as_ref().is_some_and(|v| v == "aes-ni") {
+            return Backend::X86Vaes;
         }
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("aes") {
@@ -88,6 +104,8 @@ impl Backend {
             2 => Backend::ArmAes,
             #[cfg(target_arch = "x86_64")]
             3 => Backend::X86AesNi,
+            #[cfg(target_arch = "x86_64")]
+            4 => Backend::X86Vaes,
             _ => {
                 let b = Backend::detect();
                 let code = match b {
@@ -96,6 +114,8 @@ impl Backend {
                     Backend::ArmAes => 2,
                     #[cfg(target_arch = "x86_64")]
                     Backend::X86AesNi => 3,
+                    #[cfg(target_arch = "x86_64")]
+                    Backend::X86Vaes => 4,
                 };
                 PICKED.store(code, Ordering::Relaxed);
                 b
@@ -254,6 +274,14 @@ pub(crate) mod x86 {
         std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse2")
     }
 
+    /// Whether the processor also has VAES and the AVX2 it is used with.
+    pub(crate) fn vaes_usable() -> bool {
+        usable()
+            && std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("vaes")
+    }
+
     #[inline]
     #[target_feature(enable = "sse2")]
     fn load(bytes: &[u8; 16]) -> __m128i {
@@ -379,5 +407,106 @@ pub(crate) mod x86 {
             let ks = _mm_aesenclast_si128(s, keys[rounds]);
             store(block, _mm_xor_si128(load(block), ks));
         }
+    }
+
+    /// Blocks per VAES group: eight 256-bit registers of two blocks each, enough independent rounds in flight to
+    /// cover the instruction's latency on processors that issue two a cycle.
+    const VAES_BLOCKS: usize = 16;
+
+    /// [`decrypt_cbc`] two blocks per instruction: whole groups of [`VAES_BLOCKS`] blocks on VAES, the rest through
+    /// [`decrypt_cbc`]. `iv` becomes the last ciphertext block.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AES-NI, SSE2, AVX, AVX2 and VAES.
+    #[target_feature(enable = "aes,sse2,avx,avx2,vaes")]
+    pub(crate) unsafe fn decrypt_cbc_vaes(dk: &[[u8; 16]; 15], rounds: usize, iv: &mut [u8; 16], data: &mut [u8]) {
+        const LANES: usize = VAES_BLOCKS / 2;
+        let keys: [__m256i; 15] = std::array::from_fn(|i| _mm256_broadcastsi128_si256(load(&dk[i])));
+        let mut prev = load(iv);
+        let whole = data.len() / (16 * VAES_BLOCKS) * (16 * VAES_BLOCKS);
+        let (head, rest) = data.split_at_mut(whole);
+        for group in head.as_chunks_mut::<{ 16 * VAES_BLOCKS }>().0 {
+            let at = group.as_mut_ptr();
+            // SAFETY: every load and store is of 32 bytes inside this 256-byte group (a chain load starts 16 bytes
+            // into it at the earliest), and the whole group's ciphertext is loaded before any plaintext is stored
+            unsafe {
+                let ct: [__m256i; LANES] = std::array::from_fn(|i| _mm256_loadu_si256(at.add(32 * i).cast()));
+                // each pair of blocks chains from the pair one block earlier: the previous group's last block, then
+                // this group's own ciphertext
+                let chain: [__m256i; LANES] = std::array::from_fn(|i| {
+                    if i == 0 {
+                        _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(prev), _mm256_castsi256_si128(ct[0]))
+                    } else {
+                        _mm256_loadu_si256(at.add(32 * i - 16).cast())
+                    }
+                });
+                let mut s: [__m256i; LANES] = std::array::from_fn(|i| _mm256_xor_si256(ct[i], keys[0]));
+                for k in &keys[1..rounds] {
+                    for x in &mut s {
+                        *x = _mm256_aesdec_epi128(*x, *k);
+                    }
+                }
+                for (i, x) in s.iter().enumerate() {
+                    let plain = _mm256_xor_si256(_mm256_aesdeclast_epi128(*x, keys[rounds]), chain[i]);
+                    _mm256_storeu_si256(at.add(32 * i).cast(), plain);
+                }
+                prev = _mm256_extracti128_si256::<1>(ct[LANES - 1]);
+            }
+        }
+        store(iv, prev);
+        // SAFETY: as the caller promises (AES-NI and SSE2 are among them)
+        unsafe { decrypt_cbc(dk, rounds, iv, rest) };
+    }
+
+    /// [`ctr_xor`] two blocks per instruction: whole groups of [`VAES_BLOCKS`] blocks on VAES, the rest through
+    /// [`ctr_xor`]. `counter` ends at the last counter used.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AES-NI, SSE2, AVX, AVX2 and VAES.
+    #[target_feature(enable = "aes,sse2,avx,avx2,vaes")]
+    pub(crate) unsafe fn ctr_xor_vaes(ek: &[[u8; 16]; 15], rounds: usize, counter: &mut u128, data: &mut [u8]) {
+        const LANES: usize = VAES_BLOCKS / 2;
+        let keys: [__m256i; 15] = std::array::from_fn(|i| _mm256_broadcastsi128_si256(load(&ek[i])));
+        let whole = data.len() / (16 * VAES_BLOCKS) * (16 * VAES_BLOCKS);
+        let (head, rest) = data.split_at_mut(whole);
+        for group in head.as_chunks_mut::<{ 16 * VAES_BLOCKS }>().0 {
+            let low = *counter as u64;
+            let mut s: [__m256i; LANES] = if low <= u64::MAX - VAES_BLOCKS as u64 {
+                // no carry out of the low half in this group: counters + 1 + j made with 64-bit adds
+                let high = (*counter >> 64) as u64 as i64;
+                let first = _mm256_set_epi64x(high, low.wrapping_add(2) as i64, high, low.wrapping_add(1) as i64);
+                std::array::from_fn(|i| _mm256_add_epi64(first, _mm256_set_epi64x(0, 2 * i as i64, 0, 2 * i as i64)))
+            } else {
+                std::array::from_fn(|i| {
+                    let mut pair = [0u8; 32];
+                    pair[..16].copy_from_slice(&counter.wrapping_add(1 + 2 * i as u128).to_le_bytes());
+                    pair[16..].copy_from_slice(&counter.wrapping_add(2 + 2 * i as u128).to_le_bytes());
+                    // SAFETY: an unaligned load of 32 bytes from a 32-byte array
+                    unsafe { _mm256_loadu_si256(pair.as_ptr().cast()) }
+                })
+            };
+            *counter = counter.wrapping_add(VAES_BLOCKS as u128);
+            for x in &mut s {
+                *x = _mm256_xor_si256(*x, keys[0]);
+            }
+            for k in &keys[1..rounds] {
+                for x in &mut s {
+                    *x = _mm256_aesenc_epi128(*x, *k);
+                }
+            }
+            let at = group.as_mut_ptr();
+            for (i, x) in s.iter().enumerate() {
+                let ks = _mm256_aesenclast_epi128(*x, keys[rounds]);
+                // SAFETY: a load and a store of 32 bytes inside this 256-byte group
+                unsafe {
+                    let p = at.add(32 * i).cast::<__m256i>();
+                    _mm256_storeu_si256(p, _mm256_xor_si256(_mm256_loadu_si256(p), ks));
+                }
+            }
+        }
+        // SAFETY: as the caller promises (AES-NI and SSE2 are among them)
+        unsafe { ctr_xor(ek, rounds, counter, rest) };
     }
 }

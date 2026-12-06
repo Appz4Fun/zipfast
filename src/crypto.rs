@@ -45,8 +45,8 @@ pub fn sha1_backend() -> &'static str {
     sha1_hw::Backend::current().name()
 }
 
-/// The name of the AES implementation this process uses: `"arm-aes"`, `"x86-aes-ni"` or `"scalar"`.
-/// `ZIPFAST_AES=scalar`, read once at the first key, forces the portable one.
+/// The name of the AES implementation this process uses: `"arm-aes"`, `"x86-vaes"`, `"x86-aes-ni"` or `"scalar"`.
+/// `ZIPFAST_AES=scalar`, read once at the first key, forces the portable one; `ZIPFAST_AES=aes-ni` AES-NI without VAES.
 #[doc(hidden)]
 pub fn aes_backend() -> &'static str {
     aes_hw::Backend::current().name()
@@ -186,6 +186,9 @@ impl AesKey {
             // SAFETY: an `X86AesNi` is only made once the instructions have been found
             #[cfg(target_arch = "x86_64")]
             aes_hw::Backend::X86AesNi => unsafe { aes_hw::x86::encrypt(&self.enc_rk, self.rounds, block) },
+            // SAFETY: an `X86Vaes` is only made once AES-NI (and VAES) have been found
+            #[cfg(target_arch = "x86_64")]
+            aes_hw::Backend::X86Vaes => unsafe { aes_hw::x86::encrypt(&self.enc_rk, self.rounds, block) },
         }
     }
 
@@ -198,6 +201,9 @@ impl AesKey {
             // SAFETY: an `X86AesNi` is only made once the instructions have been found
             #[cfg(target_arch = "x86_64")]
             aes_hw::Backend::X86AesNi => unsafe { aes_hw::x86::decrypt(&self.dec_rk, self.rounds, block) },
+            // SAFETY: an `X86Vaes` is only made once AES-NI (and VAES) have been found
+            #[cfg(target_arch = "x86_64")]
+            aes_hw::Backend::X86Vaes => unsafe { aes_hw::x86::decrypt(&self.dec_rk, self.rounds, block) },
         }
     }
 
@@ -270,6 +276,11 @@ impl AesKey {
             aes_hw::Backend::X86AesNi => {
                 return unsafe { aes_hw::x86::decrypt_cbc(&self.dec_rk, self.rounds, iv, data) };
             }
+            // SAFETY: an `X86Vaes` is only made once VAES, AVX2 and AES-NI have been found
+            #[cfg(target_arch = "x86_64")]
+            aes_hw::Backend::X86Vaes => {
+                return unsafe { aes_hw::x86::decrypt_cbc_vaes(&self.dec_rk, self.rounds, iv, data) };
+            }
         }
         for chunk in data.as_chunks_mut::<16>().0 {
             let ct = *chunk;
@@ -299,6 +310,11 @@ impl AesKey {
             #[cfg(target_arch = "x86_64")]
             aes_hw::Backend::X86AesNi => {
                 return unsafe { aes_hw::x86::ctr_xor(&self.enc_rk, self.rounds, counter, data) };
+            }
+            // SAFETY: an `X86Vaes` is only made once VAES, AVX2 and AES-NI have been found
+            #[cfg(target_arch = "x86_64")]
+            aes_hw::Backend::X86Vaes => {
+                return unsafe { aes_hw::x86::ctr_xor_vaes(&self.enc_rk, self.rounds, counter, data) };
             }
         }
         for block in data.as_chunks_mut::<16>().0 {
@@ -3570,7 +3586,7 @@ mod aes_backend_tests {
             let scalar = AesKey::new(&key).unwrap().with_backend(Backend::Scalar);
             for backend in Backend::available() {
                 let k = AesKey::new(&key).unwrap().with_backend(backend);
-                for blocks in [0usize, 1, 7, 8, 9, 16, 17, 37] {
+                for blocks in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 37, 48, 64, 71] {
                     let (mut want_iv, mut got_iv) = ([0x11u8; 16], [0x11u8; 16]);
                     let mut want = data[..blocks * 16].to_vec();
                     let mut got = want.clone();
@@ -3708,14 +3724,15 @@ mod winzip_speed_tests {
     /// carry out of the low 64 bits and the 128-bit wrap.
     #[test]
     fn every_aes_backend_runs_the_ctr_keystream_like_the_portable_one() {
-        let data = bytes(16 * 37 + 5, 11);
+        let data = bytes(16 * 71 + 5, 11);
+        let max = u128::from(u64::MAX);
         for key_len in [16, 24, 32] {
             let key = bytes(key_len, key_len as u64);
             let scalar = AesKey::new(&key).unwrap().with_backend(AesBackend::Scalar);
             for backend in AesBackend::available() {
                 let k = AesKey::new(&key).unwrap().with_backend(backend);
-                for start in [0u128, u128::from(u64::MAX) - 3, u128::MAX - 5] {
-                    for len in [0usize, 16, 16 * 7, 16 * 8, 16 * 9, 16 * 17, 16 * 37, 16 * 37 + 5] {
+                for start in [0u128, max - 3, max - 15, max - 16, max - 17, max - 40, u128::MAX - 5, u128::MAX - 20] {
+                    for len in [0usize, 16, 16 * 7, 16 * 8, 16 * 9, 16 * 16, 16 * 17, 16 * 33, 16 * 37, 16 * 71 + 5] {
                         let mut want = data[..len].to_vec();
                         let mut want_counter = start;
                         for block in want.as_chunks_mut::<16>().0 {
