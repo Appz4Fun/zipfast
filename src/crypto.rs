@@ -21,7 +21,9 @@
 //!   the processor has them; the 7zAES and RAR 5.0 KDFs use the same rounds
 //! - RAR 5.0 PBKDF2-HMAC-SHA256 key derivation, `PasswordCheck` verification, tweaked CRC32, and `-hp` header decryption
 //! - RAR 4.x (`SetKey30`) SHA-1 key/IV derivation and `-hp` header decryption
-//! - ZIP traditional PKWARE stream cipher (ZipCrypto) and WinZip AES (`0x9901`) PBKDF2-HMAC-SHA1 decryption
+//! - ZIP traditional PKWARE stream cipher (ZipCrypto) and WinZip AES (`0x9901`) PBKDF2-HMAC-SHA1 decryption, with
+//!   the ARMv8 SHA1 instructions or x86 SHA-NI where the processor has them (`ZIPFAST_SHA1=scalar` forces the
+//!   portable rounds), an eight-block CTR keystream, and the HMAC run alongside the decryption
 
 /// AES-128 (10 rounds), AES-192 (12 rounds), or AES-256 (14 rounds) expanded round keys.
 #[derive(Clone, Copy)]
@@ -34,6 +36,14 @@ pub struct AesKey {
 }
 
 mod aes_hw;
+mod sha1_hw;
+
+/// The name of the SHA-1 implementation this process uses: `"arm-sha1"`, `"x86-sha-ni"` or `"scalar"`.
+/// `ZIPFAST_SHA1=scalar`, read once at the first hash, forces the portable one.
+#[doc(hidden)]
+pub fn sha1_backend() -> &'static str {
+    sha1_hw::Backend::current().name()
+}
 
 /// The name of the AES implementation this process uses: `"arm-aes"`, `"x86-aes-ni"` or `"scalar"`.
 /// `ZIPFAST_AES=scalar`, read once at the first key, forces the portable one.
@@ -271,6 +281,34 @@ impl AesKey {
             *iv = ct;
         }
     }
+
+    /// XORs the whole 16-byte blocks of `data` with the WinZip CTR keystream: block `j` with the encryption of
+    /// `counter + 1 + j` as a 128-bit little-endian number (wrapping). `counter` ends at the last counter used; a
+    /// trailing partial block is left alone.
+    pub(crate) fn ctr_xor_blocks(&self, counter: &mut u128, data: &mut [u8]) {
+        let whole = data.len() / 16 * 16;
+        let data = &mut data[..whole];
+        match self.backend {
+            aes_hw::Backend::Scalar => {}
+            // SAFETY: an `ArmAes` is only made once the instructions have been found
+            #[cfg(target_arch = "aarch64")]
+            aes_hw::Backend::ArmAes => {
+                return unsafe { aes_hw::arm::ctr_xor(&self.enc_rk, self.rounds, counter, data) };
+            }
+            // SAFETY: an `X86AesNi` is only made once the instructions have been found
+            #[cfg(target_arch = "x86_64")]
+            aes_hw::Backend::X86AesNi => {
+                return unsafe { aes_hw::x86::ctr_xor(&self.enc_rk, self.rounds, counter, data) };
+            }
+        }
+        for block in data.as_chunks_mut::<16>().0 {
+            *counter = counter.wrapping_add(1);
+            let ks = self.encrypt_scalar(&counter.to_le_bytes());
+            for (b, k) in block.iter_mut().zip(ks) {
+                *b ^= k;
+            }
+        }
+    }
 }
 
 /// Decrypts AES-CBC ciphertext (`key` is 16, 24, or 32 bytes; `iv` is 16 bytes).
@@ -501,18 +539,17 @@ pub fn decrypt_winzip_ctr(key: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
 
 // Calls before the last must end at a whole counter block.
 fn winzip_ctr_xor(cipher: &AesKey, counter: &mut [u8; 16], bytes: &mut [u8]) {
-    for chunk in bytes.chunks_mut(16) {
-        for b in counter.iter_mut() {
-            *b = b.wrapping_add(1);
-            if *b != 0 {
-                break;
-            }
-        }
-        let ks = cipher.encrypt_block(counter);
-        for (byte, key) in chunk.iter_mut().zip(ks) {
+    let mut c = u128::from_le_bytes(*counter);
+    cipher.ctr_xor_blocks(&mut c, bytes);
+    let whole = bytes.len() / 16 * 16;
+    if whole < bytes.len() {
+        c = c.wrapping_add(1);
+        let ks = cipher.encrypt_block(&c.to_le_bytes());
+        for (byte, key) in bytes[whole..].iter_mut().zip(ks) {
             *byte ^= key;
         }
     }
+    *counter = c.to_le_bytes();
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,43 +1440,136 @@ impl Sha1 {
     }
 
     fn compress(state: &mut [u32; 5], chunk: &[u8; 64]) {
-        Self::compress_tail(state, chunk);
+        Self::compress_blocks(state, std::slice::from_ref(chunk));
     }
 
-    /// One compression; returns the last 16 expanded message words (`w[64..80]`).
+    /// Runs `blocks` through the compression function this process uses (the hardware rounds where there are).
+    fn compress_blocks(state: &mut [u32; 5], blocks: &[[u8; 64]]) {
+        #[cfg(test)]
+        SHA1_COMPRESSIONS.set(SHA1_COMPRESSIONS.get() + blocks.len() as u64);
+        sha1_hw::Backend::current().compress(state, blocks, Self::compress_portable);
+    }
+
+    /// The portable compression: a rolling 16-word schedule, which ends holding the last 16 expanded words, and each
+    /// group of 20 rounds in its own loop, so the compiler can unroll them.
+    fn rounds_portable(state: &mut [u32; 5], chunk: &[u8; 64]) -> [u32; 16] {
+        let mut w = [0u32; 16];
+        for (word, bytes) in w.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        // eighty rounds written out (the index is a constant in each), the five words renamed rather than moved
+        macro_rules! round {
+            ($i:literal, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $k:expr, |$x:ident, $y:ident, $z:ident| $f:expr) => {
+                let wi = if $i < 16 {
+                    w[$i & 15]
+                } else {
+                    let next = (w[($i + 13) & 15] ^ w[($i + 8) & 15] ^ w[($i + 2) & 15] ^ w[$i & 15]).rotate_left(1);
+                    w[$i & 15] = next;
+                    next
+                };
+                let ($x, $y, $z) = ($b, $c, $d);
+                $e = $e.wrapping_add($a.rotate_left(5)).wrapping_add($f).wrapping_add($k).wrapping_add(wi);
+                $b = $b.rotate_left(30);
+            };
+        }
+        round!(0, a, b, c, d, e, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(1, e, a, b, c, d, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(2, d, e, a, b, c, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(3, c, d, e, a, b, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(4, b, c, d, e, a, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(5, a, b, c, d, e, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(6, e, a, b, c, d, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(7, d, e, a, b, c, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(8, c, d, e, a, b, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(9, b, c, d, e, a, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(10, a, b, c, d, e, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(11, e, a, b, c, d, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(12, d, e, a, b, c, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(13, c, d, e, a, b, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(14, b, c, d, e, a, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(15, a, b, c, d, e, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(16, e, a, b, c, d, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(17, d, e, a, b, c, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(18, c, d, e, a, b, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(19, b, c, d, e, a, 0x5a82_7999u32, |x, y, z| z ^ (x & (y ^ z)));
+        round!(20, a, b, c, d, e, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(21, e, a, b, c, d, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(22, d, e, a, b, c, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(23, c, d, e, a, b, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(24, b, c, d, e, a, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(25, a, b, c, d, e, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(26, e, a, b, c, d, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(27, d, e, a, b, c, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(28, c, d, e, a, b, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(29, b, c, d, e, a, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(30, a, b, c, d, e, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(31, e, a, b, c, d, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(32, d, e, a, b, c, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(33, c, d, e, a, b, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(34, b, c, d, e, a, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(35, a, b, c, d, e, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(36, e, a, b, c, d, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(37, d, e, a, b, c, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(38, c, d, e, a, b, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(39, b, c, d, e, a, 0x6ed9_eba1u32, |x, y, z| x ^ y ^ z);
+        round!(40, a, b, c, d, e, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(41, e, a, b, c, d, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(42, d, e, a, b, c, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(43, c, d, e, a, b, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(44, b, c, d, e, a, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(45, a, b, c, d, e, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(46, e, a, b, c, d, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(47, d, e, a, b, c, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(48, c, d, e, a, b, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(49, b, c, d, e, a, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(50, a, b, c, d, e, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(51, e, a, b, c, d, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(52, d, e, a, b, c, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(53, c, d, e, a, b, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(54, b, c, d, e, a, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(55, a, b, c, d, e, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(56, e, a, b, c, d, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(57, d, e, a, b, c, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(58, c, d, e, a, b, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(59, b, c, d, e, a, 0x8f1b_bcdcu32, |x, y, z| (x & y) | (z & (x | y)));
+        round!(60, a, b, c, d, e, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(61, e, a, b, c, d, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(62, d, e, a, b, c, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(63, c, d, e, a, b, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(64, b, c, d, e, a, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(65, a, b, c, d, e, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(66, e, a, b, c, d, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(67, d, e, a, b, c, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(68, c, d, e, a, b, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(69, b, c, d, e, a, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(70, a, b, c, d, e, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(71, e, a, b, c, d, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(72, d, e, a, b, c, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(73, c, d, e, a, b, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(74, b, c, d, e, a, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(75, a, b, c, d, e, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(76, e, a, b, c, d, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(77, d, e, a, b, c, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(78, c, d, e, a, b, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        round!(79, b, c, d, e, a, 0xca62_c1d6u32, |x, y, z| x ^ y ^ z);
+        for (s, v) in state.iter_mut().zip([a, b, c, d, e]) {
+            *s = s.wrapping_add(v);
+        }
+        // word 64 + j was written to slot j
+        w
+    }
+
+    /// One compression in portable Rust; returns the last 16 expanded message words (`w[64..80]`), which RAR 3.x's
+    /// key derivation writes back over its input (so it never takes the hardware rounds).
     fn compress_tail(state: &mut [u32; 5], chunk: &[u8; 64]) -> [u32; 16] {
         #[cfg(test)]
         SHA1_COMPRESSIONS.set(SHA1_COMPRESSIONS.get() + 1);
-        let mut w = [0u32; 80];
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = *state;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32),
-                _ => (b ^ c ^ d, 0xca62_c1d6u32),
-            };
-            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        let mut tail = [0u32; 16];
-        tail.copy_from_slice(&w[64..80]);
-        tail
+        Self::rounds_portable(state, chunk)
+    }
+
+    fn compress_portable(state: &mut [u32; 5], chunk: &[u8; 64]) {
+        Self::rounds_portable(state, chunk);
     }
 
     /// [`update_controlled`](Self::update_controlled) the way RAR 3.x's SHA-1 feeds its key derivation: a block
@@ -1483,7 +1613,19 @@ impl Sha1 {
         Ok(())
     }
 
-    fn update(&mut self, data: &[u8]) {
+    fn update(&mut self, mut data: &[u8]) {
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.update_controlled(&data[..take], &mut UnrestrictedKdf).expect("unrestricted SHA1");
+            data = &data[take..];
+        }
+        if self.buf_len == 0 {
+            // whole blocks in one call, so the hardware rounds keep the state in registers between them
+            let (blocks, _) = data.as_chunks::<64>();
+            Self::compress_blocks(&mut self.state, blocks);
+            self.total_len += (blocks.len() * 64) as u64;
+            data = &data[blocks.len() * 64..];
+        }
         self.update_controlled(data, &mut UnrestrictedKdf).expect("unrestricted SHA1");
     }
     fn update_controlled<C: KdfControl + ?Sized>(
@@ -1870,7 +2012,8 @@ fn hmac_sha1(ipad: &[u8; 64], opad: &[u8; 64], data: &[u8]) -> [u8; 20] {
 
 pub(crate) struct HmacSha1 {
     inner: Sha1,
-    outer: Sha1,
+    /// The outer hash after the outer key block: only its chaining value, since nothing more is buffered there.
+    outer: [u32; 5],
 }
 
 impl HmacSha1 {
@@ -1893,7 +2036,12 @@ impl HmacSha1 {
         inner.update(&inner_pad);
         let mut outer = Sha1::new();
         outer.update(&outer_pad);
-        Self { inner, outer }
+        Self { inner, outer: outer.state }
+    }
+
+    /// The outer hash as it stands after the outer key block.
+    fn outer(&self) -> Sha1 {
+        Sha1 { state: self.outer, buf: [0; 64], buf_len: 0, total_len: 64 }
     }
 
     pub(crate) fn update(&mut self, bytes: &[u8]) -> Option<()> {
@@ -1903,7 +2051,7 @@ impl HmacSha1 {
     }
 
     pub(crate) fn finish(&self) -> [u8; 20] {
-        let mut outer = self.outer.clone();
+        let mut outer = self.outer();
         outer.update(&self.inner.finalize_bytes());
         outer.finalize_bytes()
     }
@@ -1911,9 +2059,152 @@ impl HmacSha1 {
     fn mac(&self, bytes: &[u8]) -> [u8; 20] {
         let mut inner = self.inner.clone();
         inner.update(bytes);
-        let mut outer = self.outer.clone();
+        let mut outer = self.outer();
         outer.update(&inner.finalize_bytes());
         outer.finalize_bytes()
+    }
+
+    /// [`mac`](Self::mac) of a 20-byte message, as each PBKDF2 round after the first hashes: one padded block on
+    /// each side, built in place, from the keyed states.
+    fn mac20(&self, bytes: &[u8; 20]) -> [u8; 20] {
+        debug_assert!(self.inner.buf_len == 0 && self.inner.total_len == 64);
+        // the key block, then 20 bytes: 84 bytes in all
+        let mut block = [0u8; 64];
+        block[20] = 0x80;
+        block[56..].copy_from_slice(&(84u64 * 8).to_be_bytes());
+        let mut half = |mut state: [u32; 5], message: &[u8; 20]| {
+            block[..20].copy_from_slice(message);
+            Sha1::compress(&mut state, &block);
+            let mut out = [0u8; 20];
+            for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+                *bytes = word.to_be_bytes();
+            }
+            out
+        };
+        let inner = half(self.inner.state, bytes);
+        half(self.outer, &inner)
+    }
+}
+
+/// HMAC-SHA1 over a stream of ciphertext, run on a second thread for a big member so it overlaps the reading,
+/// decrypting and decoding the caller does. Each piece is copied into one of a few recycled buffers (at most
+/// [`HMAC_PIPE_BYTES`] in all) before the caller goes on to decrypt it in place, so the code is always of the
+/// ciphertext. The caller decides whether it may use a thread (and charges the buffers to its budget); without one,
+/// or where no thread can be had, it hashes inline.
+pub(crate) struct HmacSha1Pipe {
+    /// Bytes taken in so far, for the length check HMAC-SHA1 makes.
+    total: u64,
+    mode: PipeMode,
+}
+
+enum PipeMode {
+    Inline(HmacSha1),
+    Thread {
+        pieces: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+        returned: std::sync::mpsc::Receiver<Vec<u8>>,
+        made: usize,
+        hasher: Option<std::thread::JoinHandle<[u8; 20]>>,
+    },
+    /// The thread has finished with this code.
+    Done([u8; 20]),
+}
+
+/// The most bytes one handed-off piece holds.
+pub(crate) const HMAC_PIPE_PIECE: usize = 32 << 10;
+/// How many piece buffers a pipe makes at most. One is enough to overlap: the caller reads (and spools) the next
+/// piece while the thread hashes this one, and takes the buffer back only to copy that piece in.
+const HMAC_PIPE_BUFFERS: usize = 2;
+/// The most a threaded pipe allocates for its pieces, for the caller's budget.
+pub(crate) const HMAC_PIPE_BYTES: u64 = (HMAC_PIPE_BUFFERS * HMAC_PIPE_PIECE) as u64;
+/// A member with fewer bytes of ciphertext than this isn't worth a thread.
+pub(crate) const HMAC_PIPE_MIN: u64 = 1 << 20;
+
+/// Whether a member of `expected` bytes of ciphertext is worth hashing on a second thread here.
+pub(crate) fn hmac_pipe_worth(expected: u64) -> bool {
+    expected >= HMAC_PIPE_MIN && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+}
+
+impl HmacSha1Pipe {
+    /// An HMAC keyed with `key`, on a second thread if `threaded` (and one can be started).
+    pub(crate) fn new(key: &[u8], threaded: bool) -> Self {
+        let hmac = HmacSha1::new(key);
+        if !threaded {
+            return Self { total: 0, mode: PipeMode::Inline(hmac) };
+        }
+        let (pieces, incoming) = std::sync::mpsc::sync_channel::<Vec<u8>>(HMAC_PIPE_BUFFERS);
+        let (give_back, returned) = std::sync::mpsc::channel::<Vec<u8>>();
+        let spawned = std::thread::Builder::new().name("zipfast-hmac".into()).spawn(move || {
+            let mut hmac = hmac;
+            for piece in incoming {
+                hmac.update(&piece).expect("length checked before the piece was sent");
+                let _ = give_back.send(piece);
+            }
+            hmac.finish()
+        });
+        match spawned {
+            Ok(hasher) => Self {
+                total: 0,
+                mode: PipeMode::Thread { pieces: Some(pieces), returned, made: 0, hasher: Some(hasher) },
+            },
+            // no thread to be had: hash inline
+            Err(_) => Self { total: 0, mode: PipeMode::Inline(HmacSha1::new(key)) },
+        }
+    }
+
+    /// Takes in `bytes`; None when the message would be longer than HMAC-SHA1 can count.
+    pub(crate) fn update(&mut self, bytes: &[u8]) -> Option<()> {
+        let total = self.total.checked_add(bytes.len() as u64)?;
+        total.checked_add(64)?.checked_mul(8)?;
+        self.total = total;
+        match &mut self.mode {
+            PipeMode::Inline(hmac) => hmac.update(bytes),
+            PipeMode::Thread { pieces, returned, made, .. } => {
+                let sender = pieces.as_ref().expect("pieces are only closed when finishing");
+                for chunk in bytes.chunks(HMAC_PIPE_PIECE) {
+                    let mut buffer = match returned.try_recv() {
+                        Ok(buffer) => buffer,
+                        Err(_) if *made < HMAC_PIPE_BUFFERS => {
+                            *made += 1;
+                            Vec::with_capacity(HMAC_PIPE_PIECE)
+                        }
+                        Err(_) => returned.recv().expect("the hashing thread gives every buffer back"),
+                    };
+                    buffer.clear();
+                    buffer.extend_from_slice(chunk);
+                    sender.send(buffer).expect("the hashing thread takes pieces until they are closed");
+                }
+                Some(())
+            }
+            PipeMode::Done(_) => panic!("HMAC pipe updated after it finished"),
+        }
+    }
+
+    /// The authentication code over everything taken in (waiting for the hashing thread to catch up).
+    pub(crate) fn finish(&mut self) -> [u8; 20] {
+        match &mut self.mode {
+            PipeMode::Inline(hmac) => hmac.finish(),
+            PipeMode::Done(code) => *code,
+            PipeMode::Thread { pieces, hasher, .. } => {
+                drop(pieces.take());
+                let code = match hasher.take().expect("finished once").join() {
+                    Ok(code) => code,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                };
+                self.mode = PipeMode::Done(code);
+                code
+            }
+        }
+    }
+}
+
+impl Drop for HmacSha1Pipe {
+    fn drop(&mut self) {
+        if let PipeMode::Thread { pieces, hasher, .. } = &mut self.mode {
+            drop(pieces.take());
+            if let Some(hasher) = hasher.take() {
+                let _ = hasher.join();
+            }
+        }
     }
 }
 
@@ -1933,7 +2224,7 @@ fn derive_winzip_fixed(password: &[u8], salt: &[u8], key_len: usize) -> Option<[
         let mut u = keyed.mac(&salt_block[..salt.len() + 4]);
         let mut combined = u;
         for _ in 1..1000 {
-            u = keyed.mac(&u);
+            u = keyed.mac20(&u);
             for (byte, next) in combined.iter_mut().zip(u) {
                 *byte ^= next;
             }
@@ -1979,7 +2270,7 @@ pub(crate) fn derive_winzip_cancellable<E>(
             if round % 64 == 0 {
                 poll()?;
             }
-            u = keyed.mac(&u);
+            u = keyed.mac20(&u);
             for (byte, next) in combined.iter_mut().zip(u) {
                 *byte ^= next;
             }
@@ -2001,7 +2292,33 @@ impl WinZipCtr {
     pub(crate) fn new(key: &[u8]) -> Option<Self> {
         Some(Self { cipher: AesKey::new(key)?, counter: [0; 16], block: [0; 16], used: 16 })
     }
-    pub(crate) fn apply(&mut self, bytes: &mut [u8]) -> Option<()> {
+    pub(crate) fn apply(&mut self, mut bytes: &mut [u8]) -> Option<()> {
+        // what is left of the current keystream block
+        let take = (16 - self.used).min(bytes.len());
+        for (byte, key) in bytes[..take].iter_mut().zip(&self.block[self.used..]) {
+            *byte ^= key;
+        }
+        self.used += take;
+        bytes = &mut bytes[take..];
+        let counter = u128::from_le_bytes(self.counter);
+        let blocks = bytes.len().div_ceil(16) as u128;
+        if blocks > 0 && counter.checked_add(blocks).is_some() {
+            // whole blocks eight at a time, then the start of one more
+            let mut c = counter;
+            self.cipher.ctr_xor_blocks(&mut c, bytes);
+            let whole = bytes.len() / 16 * 16;
+            if whole < bytes.len() {
+                c += 1;
+                self.block = self.cipher.encrypt_block(&c.to_le_bytes());
+                for (byte, key) in bytes[whole..].iter_mut().zip(self.block) {
+                    *byte ^= key;
+                }
+                self.used = bytes.len() - whole;
+            }
+            self.counter = c.to_le_bytes();
+            return Some(());
+        }
+        // near the end of the counter: one byte at a time, failing where the counter would wrap
         for byte in bytes {
             if self.used == 16 {
                 if self.counter == [255; 16] {
@@ -2024,10 +2341,7 @@ impl WinZipCtr {
 }
 
 pub(crate) struct WinZipAesEncryptor {
-    key: AesKey,
-    counter: [u8; 16],
-    stream: [u8; 16],
-    used: usize,
+    ctr: WinZipCtr,
     hmac: HmacSha1,
     verifier: [u8; 2],
 }
@@ -2036,10 +2350,7 @@ impl WinZipAesEncryptor {
     pub(crate) fn new(password: &[u8], salt: &[u8], key_len: usize) -> Option<Self> {
         let derived = derive_winzip_fixed(password, salt, key_len)?;
         Some(Self {
-            key: AesKey::new(&derived[..key_len])?,
-            counter: [0; 16],
-            stream: [0; 16],
-            used: 16,
+            ctr: WinZipCtr::new(&derived[..key_len])?,
             hmac: HmacSha1::new(&derived[key_len..2 * key_len]),
             verifier: derived[2 * key_len..2 * key_len + 2].try_into().ok()?,
         })
@@ -2061,27 +2372,7 @@ impl WinZipAesEncryptor {
     }
 
     fn xor(&mut self, bytes: &mut [u8]) -> Option<()> {
-        for byte in bytes.iter_mut() {
-            if self.used == self.stream.len() {
-                let mut carry = true;
-                for counter in &mut self.counter {
-                    let (next, overflow) = counter.overflowing_add(1);
-                    *counter = next;
-                    if !overflow {
-                        carry = false;
-                        break;
-                    }
-                }
-                if carry {
-                    return None;
-                }
-                self.stream = self.key.encrypt_block(&self.counter);
-                self.used = 0;
-            }
-            *byte ^= self.stream[self.used];
-            self.used += 1;
-        }
-        Some(())
+        self.ctr.apply(bytes)
     }
 
     pub(crate) fn tag(&self) -> [u8; 10] {
@@ -2174,8 +2465,11 @@ pub fn decrypt_winzip_aes(password: &str, strength: u8, data: &[u8], full_packed
     decrypt_winzip_ctr(&derived[..key_len], ct)
 }
 
-/// Authenticates a complete member before modifying its ciphertext in place.
-/// The returned range excludes the salt, verifier and authentication tag.
+/// Authenticates and decrypts a complete member in place, in one pass: the HMAC of each piece of ciphertext is taken
+/// just before that piece is decrypted (on another thread for a big member, so the two overlap). The returned range,
+/// the plaintext, excludes the salt, verifier and authentication tag. On a wrong password, a tag that doesn't match
+/// or an error from `check`, `data` is given back as it came (the CTR keystream is XORed back over whatever was
+/// decrypted), so no plaintext is left behind for a member that wasn't authenticated.
 pub(crate) fn decrypt_winzip_aes_in_place<E>(
     password: &str,
     strength: u8,
@@ -2201,22 +2495,103 @@ pub(crate) fn decrypt_winzip_aes_in_place<E>(
         return Ok(None);
     }
     let mut hmac = HmacSha1::new(&derived[key_len..2 * key_len]);
-    for chunk in data[range.clone()].chunks(64 << 10) {
-        check()?;
-        if hmac.update(chunk).is_none() {
-            return Ok(None);
-        }
-    }
-    if !bool::from(hmac.finish()[..10].ct_eq(&data[range.end..])) {
+    if (range.len() as u64).checked_mul(8).and_then(|bits| bits.checked_add(64 * 8)).is_none() {
         return Ok(None);
     }
     let Some(cipher) = AesKey::new(&derived[..key_len]) else { return Ok(None) };
-    let mut counter = [0; 16];
-    for chunk in data[range.clone()].chunks_mut(64 << 10) {
-        check()?;
-        winzip_ctr_xor(&cipher, &mut counter, chunk);
+    let (body, tail) = data.split_at_mut(range.end);
+    let body = &mut body[range.start..];
+    let (done, result) = hmac_then_ctr(&mut hmac, &cipher, body, &mut check);
+    let authentic = result.is_ok() && bool::from(hmac.finish()[..10].ct_eq(tail));
+    if !authentic {
+        // the keystream XORed over the same bytes again gives the ciphertext back
+        winzip_ctr_xor(&cipher, &mut [0; 16], &mut body[..done]);
+        result?;
+        return Ok(None);
     }
     Ok(Some(range))
+}
+
+/// Pieces the HMAC and the decryption take at a time: a multiple of the AES block, small enough to stay in cache
+/// between the two.
+const AES_PIECE: usize = 64 << 10;
+/// A member at least this big decrypts on a second thread while the HMAC runs on this one.
+const AES_OVERLAP_MIN: usize = 4 << 20;
+
+/// Takes the HMAC of each piece of `body` and then decrypts it with the WinZip CTR keystream from counter 1, calling
+/// `check` before each piece. Returns how many bytes from the start were decrypted (all of them, unless `check`
+/// failed) with `check`'s result.
+fn hmac_then_ctr<E>(
+    hmac: &mut HmacSha1,
+    cipher: &AesKey,
+    body: &mut [u8],
+    check: &mut impl FnMut() -> Result<(), E>,
+) -> (usize, Result<(), E>) {
+    let overlap = body.len() >= AES_OVERLAP_MIN && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    if !overlap {
+        return hmac_then_ctr_inline(hmac, cipher, body, check);
+    }
+    // Each piece is hashed here and then handed (with its unique borrow) to the decrypting thread, so a piece is
+    // never hashed after it has been decrypted, and the two run side by side on different pieces.
+    let mut sent = 0;
+    let mut result = Ok(());
+    let mut threaded = true;
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<&mut [u8]>(8);
+        let decrypting = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let mut counter = 0u128;
+            for piece in rx {
+                winzip_ctr_xor_from(cipher, &mut counter, piece);
+            }
+        });
+        if decrypting.is_err() {
+            // no thread to be had: nothing was touched yet, so it all goes on this thread instead
+            threaded = false;
+            return;
+        }
+        for piece in body.chunks_mut(AES_PIECE) {
+            if let Err(e) = check() {
+                result = Err(e);
+                break;
+            }
+            hmac.update(piece).expect("length checked by the caller");
+            sent += piece.len();
+            tx.send(piece).expect("the decrypting thread takes every piece until the sender is dropped");
+        }
+        // dropping the sender ends the thread's loop; the scope waits for it
+        drop(tx);
+    });
+    if !threaded {
+        return hmac_then_ctr_inline(hmac, cipher, body, check);
+    }
+    (sent, result)
+}
+
+/// [`hmac_then_ctr`] all on this thread.
+fn hmac_then_ctr_inline<E>(
+    hmac: &mut HmacSha1,
+    cipher: &AesKey,
+    body: &mut [u8],
+    check: &mut impl FnMut() -> Result<(), E>,
+) -> (usize, Result<(), E>) {
+    let mut counter = 0u128;
+    let mut done = 0;
+    for piece in body.chunks_mut(AES_PIECE) {
+        if let Err(e) = check() {
+            return (done, Err(e));
+        }
+        hmac.update(piece).expect("length checked by the caller");
+        winzip_ctr_xor_from(cipher, &mut counter, piece);
+        done += piece.len();
+    }
+    (done, Ok(()))
+}
+
+/// [`winzip_ctr_xor`] with the counter as a number: every piece but the last a whole number of blocks.
+fn winzip_ctr_xor_from(cipher: &AesKey, counter: &mut u128, piece: &mut [u8]) {
+    let mut bytes = counter.to_le_bytes();
+    winzip_ctr_xor(cipher, &mut bytes, piece);
+    *counter = u128::from_le_bytes(bytes);
 }
 
 /// The salt and password verifier a WinZip AES member of `strength` starts with, in bytes (None for an unknown
@@ -2645,7 +3020,7 @@ mod tests {
     #[test]
     fn incremental_winzip_aes_rejects_counter_and_hmac_length_overflow() {
         let mut cipher = WinZipAesEncryptor::new(b"password", &[1; 8], 16).unwrap();
-        cipher.counter = [255; 16];
+        cipher.ctr.counter = [255; 16];
         assert!(cipher.encrypt(&mut [1]).is_none());
         let mut cipher = WinZipAesEncryptor::new(b"password", &[1; 8], 16).unwrap();
         cipher.hmac.inner.total_len = u64::MAX / 8;
@@ -2697,7 +3072,9 @@ mod tests {
         cipher.encrypt(&mut payload).unwrap();
         encrypted.extend(payload);
         encrypted.extend(cipher.tag());
-        for stop in 1..=5 {
+        // one check before the key, then one before each of the two pieces; a cancelled member is given back as
+        // it came, whichever piece it stopped at
+        for stop in 1..=3 {
             let mut data = encrypted.clone();
             let mut checks = 0;
             let result = decrypt_winzip_aes_in_place("password", 3, &mut data, || {
@@ -2706,9 +3083,7 @@ mod tests {
             });
             assert_eq!(result, Err("cancelled"));
             assert_eq!(checks, stop);
-            if stop <= 4 {
-                assert_eq!(data, encrypted);
-            }
+            assert_eq!(data, encrypted);
         }
         let mut data = encrypted;
         let range = decrypt_winzip_aes_in_place("password", 3, &mut data, || Ok::<_, ()>(())).unwrap().unwrap();
@@ -3221,6 +3596,245 @@ mod aes_backend_tests {
             let mut data = vec![0xabu8; 16 * 9 + 5];
             k.decrypt_cbc_in_place(&mut [0; 16], &mut data);
             assert_eq!(&data[16 * 9..], &[0xab; 5], "{backend:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod winzip_speed_tests {
+    use super::aes_hw::Backend as AesBackend;
+    use super::sha1_hw::Backend as ShaBackend;
+    use super::*;
+
+    fn bytes(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn sha1_with(backend: ShaBackend, data: &[u8]) -> [u32; 5] {
+        let mut state = Sha1::new().state;
+        backend.compress(&mut state, data.as_chunks::<64>().0, Sha1::compress_portable);
+        state
+    }
+
+    /// FIPS 180-4 vectors (one and two blocks, and a million `a`s), on every backend this processor has.
+    #[test]
+    fn every_sha1_backend_matches_the_fips_vectors() {
+        fn padded(message: &[u8]) -> Vec<u8> {
+            let mut m = message.to_vec();
+            m.push(0x80);
+            while m.len() % 64 != 56 {
+                m.push(0);
+            }
+            m.extend((message.len() as u64 * 8).to_be_bytes());
+            m
+        }
+        let million = vec![b'a'; 1_000_000];
+        let cases: [(&[u8], [u32; 5]); 3] = [
+            (b"abc", [0xa999_3e36, 0x4706_816a, 0xba3e_2571, 0x7850_c26c, 0x9cd0_d89d]),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                [0x8498_3e44, 0x1c3b_d26e, 0xbaae_4aa1, 0xf951_29e5, 0xe546_70f1],
+            ),
+            (&million, [0x34aa_973c, 0xd4c4_daa4, 0xf61e_eb2b, 0xdbad_2731, 0x6534_016f]),
+        ];
+        for backend in ShaBackend::available() {
+            for (message, want) in cases {
+                assert_eq!(sha1_with(backend, &padded(message)), want, "{backend:?}, {} bytes", message.len());
+            }
+        }
+    }
+
+    #[test]
+    fn the_hardware_sha1_is_picked_where_the_processor_has_it() {
+        if std::env::var_os("ZIPFAST_SHA1").is_some() {
+            return;
+        }
+        let best = *ShaBackend::available().last().unwrap();
+        assert_eq!(ShaBackend::current(), best);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(best == ShaBackend::ArmSha1, std::arch::is_aarch64_feature_detected!("sha2"));
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(best == ShaBackend::X86ShaNi, std::arch::is_x86_feature_detected!("sha"));
+        eprintln!("SHA-1 backend: {}", sha1_backend());
+    }
+
+    #[test]
+    fn every_sha1_backend_compresses_runs_of_blocks_like_the_portable_one() {
+        let data = bytes(64 * 40, 3);
+        for backend in ShaBackend::available() {
+            for blocks in [0, 1, 2, 7, 40] {
+                let want = sha1_with(ShaBackend::Scalar, &data[..64 * blocks]);
+                assert_eq!(sha1_with(backend, &data[..64 * blocks]), want, "{backend:?}, {blocks} blocks");
+            }
+        }
+    }
+
+    #[test]
+    fn sha1_update_in_any_pieces_matches_one_call() {
+        let data = bytes(5000, 9);
+        let mut whole = Sha1::new();
+        whole.update(&data);
+        let want = whole.finalize_bytes();
+        for cut in [1, 3, 63, 64, 65, 127, 200, 4096] {
+            let mut h = Sha1::new();
+            for piece in data.chunks(cut) {
+                h.update(piece);
+            }
+            assert_eq!(h.finalize_bytes(), want, "{cut}");
+            assert_eq!(h.total_len, data.len() as u64);
+        }
+    }
+
+    #[test]
+    fn mac20_is_the_hmac_of_twenty_bytes() {
+        for key in [&b"k"[..], &[7; 64], &[9; 100]] {
+            let keyed = HmacSha1::new(key);
+            for seed in 0..20 {
+                let message: [u8; 20] = bytes(20, seed).try_into().unwrap();
+                assert_eq!(keyed.mac20(&message), keyed.mac(&message));
+            }
+        }
+    }
+
+    /// The eight-block keystream against the portable one block at a time, over every remainder and across a
+    /// carry out of the low 64 bits and the 128-bit wrap.
+    #[test]
+    fn every_aes_backend_runs_the_ctr_keystream_like_the_portable_one() {
+        let data = bytes(16 * 37 + 5, 11);
+        for key_len in [16, 24, 32] {
+            let key = bytes(key_len, key_len as u64);
+            let scalar = AesKey::new(&key).unwrap().with_backend(AesBackend::Scalar);
+            for backend in AesBackend::available() {
+                let k = AesKey::new(&key).unwrap().with_backend(backend);
+                for start in [0u128, u128::from(u64::MAX) - 3, u128::MAX - 5] {
+                    for len in [0usize, 16, 16 * 7, 16 * 8, 16 * 9, 16 * 17, 16 * 37, 16 * 37 + 5] {
+                        let mut want = data[..len].to_vec();
+                        let mut want_counter = start;
+                        for block in want.as_chunks_mut::<16>().0 {
+                            want_counter = want_counter.wrapping_add(1);
+                            let ks = scalar.encrypt_block(&want_counter.to_le_bytes());
+                            block.iter_mut().zip(ks).for_each(|(b, k)| *b ^= k);
+                        }
+                        let mut got = data[..len].to_vec();
+                        let mut counter = start;
+                        k.ctr_xor_blocks(&mut counter, &mut got);
+                        assert_eq!(got, want, "{backend:?} key {key_len} start {start} len {len}");
+                        assert_eq!(counter, want_counter);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn winzip_ctr_in_any_pieces_matches_one_call() {
+        let key = [5u8; 32];
+        let data = bytes(3000, 1);
+        let want = decrypt_winzip_ctr(&key, &data).unwrap();
+        for cut in [1, 5, 15, 16, 17, 100, 128, 129, 1000] {
+            let mut ctr = WinZipCtr::new(&key).unwrap();
+            let mut got = data.clone();
+            for piece in got.chunks_mut(cut) {
+                ctr.apply(piece).unwrap();
+            }
+            assert_eq!(got, want, "{cut}");
+        }
+    }
+
+    #[test]
+    fn winzip_ctr_fails_where_the_counter_would_wrap() {
+        let key = [5u8; 16];
+        let reference = AesKey::new(&key).unwrap();
+        // two blocks of counter left: 32 bytes go, the 33rd doesn't
+        let mut ctr = WinZipCtr::new(&key).unwrap();
+        ctr.counter = (u128::MAX - 2).to_le_bytes();
+        let mut data = [0u8; 32];
+        ctr.apply(&mut data).unwrap();
+        assert_eq!(data[..16], reference.encrypt_block(&(u128::MAX - 1).to_le_bytes()));
+        assert_eq!(data[16..], reference.encrypt_block(&u128::MAX.to_le_bytes()));
+        assert!(ctr.apply(&mut [0]).is_none());
+        // and a bulk call that would run past the end fails too
+        let mut ctr = WinZipCtr::new(&key).unwrap();
+        ctr.counter = (u128::MAX - 2).to_le_bytes();
+        assert!(ctr.apply(&mut [0; 48]).is_none());
+    }
+
+    /// The pipe gives the same code as the plain HMAC, on its thread or inline, however the bytes are split.
+    #[test]
+    fn the_hmac_pipe_matches_the_plain_hmac() {
+        let data = bytes(3 * HMAC_PIPE_PIECE + 12345, 4);
+        let mut plain = HmacSha1::new(b"pipe key");
+        plain.update(&data).unwrap();
+        let want = plain.finish();
+        for threaded in [false, true] {
+            for cut in [1000, HMAC_PIPE_PIECE - 1, HMAC_PIPE_PIECE, HMAC_PIPE_PIECE + 1, data.len()] {
+                let mut pipe = HmacSha1Pipe::new(b"pipe key", threaded);
+                for piece in data.chunks(cut) {
+                    pipe.update(piece).unwrap();
+                }
+                assert_eq!(pipe.finish(), want, "threaded {threaded} cut {cut}");
+                assert_eq!(pipe.finish(), want, "a second finish gives the same code");
+            }
+            // dropped part way, the thread is let go
+            let mut pipe = HmacSha1Pipe::new(b"pipe key", threaded);
+            pipe.update(&data).unwrap();
+            drop(pipe);
+        }
+        let mut pipe = HmacSha1Pipe::new(b"pipe key", true);
+        pipe.total = u64::MAX / 8 - 64;
+        assert!(pipe.update(&[1]).is_none());
+        assert_eq!(pipe.total, u64::MAX / 8 - 64);
+    }
+
+    fn member(plain: &[u8]) -> Vec<u8> {
+        let mut cipher = WinZipAesEncryptor::new(b"password", &[3; 16], 32).unwrap();
+        let mut encrypted = vec![3; 16];
+        encrypted.extend(cipher.verifier());
+        let mut payload = plain.to_vec();
+        cipher.encrypt(&mut payload).unwrap();
+        encrypted.extend(payload);
+        encrypted.extend(cipher.tag());
+        encrypted
+    }
+
+    /// A member big enough to decrypt on a second thread while the HMAC runs: decrypted when it's whole, given back
+    /// untouched when its tag or any byte is wrong or it is cancelled part way.
+    #[test]
+    fn a_big_member_decrypts_alongside_its_hmac_and_is_restored_on_failure() {
+        let plain = bytes(AES_OVERLAP_MIN + 3 * AES_PIECE + 7, 21);
+        let encrypted = member(&plain);
+        let mut data = encrypted.clone();
+        let range = decrypt_winzip_aes_in_place("password", 3, &mut data, || Ok::<_, ()>(())).unwrap().unwrap();
+        assert_eq!(data[range.clone()], plain);
+        assert_eq!(data[..range.start], encrypted[..range.start]);
+        assert_eq!(data[range.end..], encrypted[range.end..]);
+
+        for at in [range.start, range.start + AES_OVERLAP_MIN / 2, range.end - 1, encrypted.len() - 1] {
+            let mut damaged = encrypted.clone();
+            damaged[at] ^= 0x40;
+            let before = damaged.clone();
+            assert_eq!(decrypt_winzip_aes_in_place("password", 3, &mut damaged, || Ok::<_, ()>(())), Ok(None));
+            assert_eq!(damaged, before, "byte {at}");
+        }
+
+        let pieces = (range.len()).div_ceil(AES_PIECE);
+        for stop in [2, 3, pieces / 2, pieces + 1] {
+            let mut data = encrypted.clone();
+            let mut checks = 0;
+            let result = decrypt_winzip_aes_in_place("password", 3, &mut data, || {
+                checks += 1;
+                if checks == stop { Err("cancelled") } else { Ok(()) }
+            });
+            assert_eq!(result, Err("cancelled"), "stop {stop}");
+            assert_eq!(data, encrypted, "stop {stop}");
         }
     }
 }

@@ -248,8 +248,15 @@ impl<'a> OwnedCiphertext<'a> {
         scratch: &mut [u8],
         cancel: &Cancellation,
     ) -> ZipReadResult<Self> {
-        Self::copy_view(ledger.view(), Some(directory), source, len, scratch, cancel)
+        Self::copy_view(ledger.view(), Some(directory), source, len, scratch, cancel, &mut |_| Ok(()))
     }
+    /// The reader capacity (one allocation attempt) [`Self::copy_view`] will charge to hold `len` bytes in memory:
+    /// `len` when it is held in memory, 0 when it goes to a spool or is empty.
+    pub(super) fn memory_charge(view: LedgerView<'_>, len: u64) -> u64 {
+        if len <= view.with_state(|s| s.encrypted.limits.ciphertext_memory_bytes) { len } else { 0 }
+    }
+    /// Copies `len` bytes of `source` into memory or a private spool. `observe` sees every byte, in order, as it is
+    /// stored (the WinZip AES HMAC is taken there, so authenticating takes no second read of the spool).
     #[allow(clippy::result_large_err)] // Fixed inline terminal evidence.
     pub(super) fn copy_view(
         view: LedgerView<'a>,
@@ -258,6 +265,7 @@ impl<'a> OwnedCiphertext<'a> {
         len: u64,
         scratch: &mut [u8],
         cancel: &Cancellation,
+        observe: &mut dyn FnMut(&[u8]) -> Result<(), ReadFault>,
     ) -> ZipReadResult<Self> {
         let ledger = view;
         let threshold = ledger.with_state(|s| s.encrypted.limits.ciphertext_memory_bytes);
@@ -276,7 +284,13 @@ impl<'a> OwnedCiphertext<'a> {
             }
             let mut owned = Self::Memory(FixedCiphertext { bytes, position: 0, ledger: view, capacity: len });
             let result = match &mut owned {
-                Self::Memory(m) => read_exact(view, source, &mut m.bytes, IoStage::Source, cancel),
+                // observed a window at a time, with cancellation checked between, as a spool's chunks are
+                Self::Memory(m) => read_exact(view, source, &mut m.bytes, IoStage::Source, cancel).and_then(|()| {
+                    m.bytes.chunks(io::WINDOW).try_for_each(|piece| {
+                        io::canceled(Some(cancel))?;
+                        observe(piece)
+                    })
+                }),
                 #[cfg(unix)]
                 _ => unreachable!(),
             };
@@ -301,6 +315,7 @@ impl<'a> OwnedCiphertext<'a> {
                 while position < len {
                     let count = scratch.len().min((len - position).min(io::WINDOW as u64) as usize);
                     read_exact(view, source, &mut scratch[..count], IoStage::Source, cancel)?;
+                    observe(&scratch[..count])?;
                     let mut written = 0;
                     while written < count {
                         written += io::write(

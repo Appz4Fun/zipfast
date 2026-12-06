@@ -142,7 +142,8 @@ fn independent_vectors_memory_disk_and_every_ctr_split() {
             }
             authenticated.finish(Ok(())).unwrap();
             assert_eq!(actual, plain);
-            let expected = frame.len() as u128 + if len as u64 > threshold { 3 * len as u128 } else { 0 };
+            // a spooled member: copied in (written, with its HMAC taken there), then read back once to decrypt
+            let expected = frame.len() as u128 + if len as u64 > threshold { 2 * len as u128 } else { 0 };
             ledger.with_state(|s| {
                 assert_eq!(s.encrypted.usage.io_bytes, expected);
                 assert_eq!(s.encrypted.usage.work_bytes, 2 * len as u128);
@@ -903,4 +904,66 @@ fn allocator_denied_source_admission_keeps_sink_diagnostic_cleanup_and_later_sou
         assert!(matches!(error.sink_fault(), Some(ZipSinkFault::Cancelled)));
         assert!(matches!(error.diagnostic_fault(), Some(ZipSinkFault::Allocation { capacity: 7 })));
     }
+}
+
+/// The threaded HMAC's piece buffers are charged to the reader's capacity and given back when it is dropped; with no
+/// room for them, or a member too small to be worth a thread, it hashes inline and charges nothing (not even an
+/// allocation attempt).
+#[test]
+fn the_hmac_pipe_charges_its_buffers_only_when_there_is_room() {
+    let (ledger, _stamp) = super::spool::ledger(65536);
+    let view = ledger.view();
+    let usage = || view.with_state(|s| (s.encrypted.usage.reader_capacity, s.encrypted.usage.allocation_attempts));
+    let threads = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    let (capacity, attempts) = usage();
+    let data = vec![7u8; 3 << 20];
+    let want = {
+        let mut plain = crate::crypto::HmacSha1Pipe::new(b"key", false);
+        plain.update(&data).unwrap();
+        plain.finish()
+    };
+    {
+        let mut pipe = cipher::ChargedPipe::new(view, b"key", data.len() as u64, 0);
+        if threads {
+            assert_eq!(usage(), (capacity + crate::crypto::HMAC_PIPE_BYTES, attempts + 1));
+        }
+        pipe.update(&data).unwrap();
+        assert_eq!(pipe.finish(), want);
+    }
+    assert_eq!(usage().0, capacity, "given back");
+    let attempts = usage().1;
+    // too small to be worth a thread
+    drop(cipher::ChargedPipe::new(view, b"key", 1000, 0));
+    assert_eq!(usage(), (capacity, attempts));
+    // no room left under the limit
+    view.with_state(|s| s.encrypted.limits.reader_capacity = capacity + crate::crypto::HMAC_PIPE_BYTES - 1);
+    let mut pipe = cipher::ChargedPipe::new(view, b"key", data.len() as u64, 0);
+    assert_eq!(usage(), (capacity, attempts));
+    pipe.update(&data).unwrap();
+    assert_eq!(pipe.finish(), want);
+    drop(pipe);
+    // room for the pipe and the in-memory copy still to come (and an attempt for each) takes the pipe
+    let snapshot = 1 << 20;
+    let limit = |attempts: u64| {
+        view.with_state(|s| {
+            s.encrypted.limits.reader_capacity = capacity + crate::crypto::HMAC_PIPE_BYTES + snapshot;
+            s.encrypted.limits.allocation_attempts = attempts + 2;
+        })
+    };
+    limit(attempts);
+    let pipe = cipher::ChargedPipe::new(view, b"key", data.len() as u64, snapshot);
+    if threads {
+        assert_eq!(usage(), (capacity + crate::crypto::HMAC_PIPE_BYTES, attempts + 1));
+    }
+    drop(pipe);
+    let attempts = usage().1;
+    // one byte short of room for the copy, or one attempt short: the copy keeps what it needs, the pipe runs inline
+    limit(attempts);
+    view.with_state(|s| s.encrypted.limits.reader_capacity -= 1);
+    drop(cipher::ChargedPipe::new(view, b"key", data.len() as u64, snapshot));
+    assert_eq!(usage(), (capacity, attempts));
+    limit(attempts);
+    view.with_state(|s| s.encrypted.limits.allocation_attempts -= 1);
+    drop(cipher::ChargedPipe::new(view, b"key", data.len() as u64, snapshot));
+    assert_eq!(usage(), (capacity, attempts));
 }

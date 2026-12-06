@@ -18,7 +18,8 @@
 //!
 //! Both take the encryption round keys `ek[0..=n]` and the equivalent-inverse-cipher keys `dk`, where `dk[0] = ek[n]`,
 //! `dk[i] = InvMixColumns(ek[n - i])` for `0 < i < n` and `dk[n] = ek[0]` (FIPS 197 section 5.3.5). CBC decryption
-//! has no chain between blocks, so it runs eight blocks at once to keep the AES units busy.
+//! has no chain between blocks, so it runs eight blocks at once to keep the AES units busy; so does WinZip's CTR
+//! keystream, where every block's counter is known up front.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -195,6 +196,53 @@ pub(crate) mod arm {
             vst1q_u8(iv.as_mut_ptr(), prev);
         }
     }
+
+    /// XORs whole 16-byte blocks of `data` with the WinZip CTR keystream: block `j` is XORed with the encryption of
+    /// `counter + 1 + j` as a 128-bit little-endian number. `counter` ends at the last counter used.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have the AES instructions.
+    #[target_feature(enable = "aes")]
+    pub(crate) unsafe fn ctr_xor(ek: &[[u8; 16]; 15], rounds: usize, counter: &mut u128, data: &mut [u8]) {
+        const LANES: usize = 8;
+        // SAFETY: as the caller promises; every load and store is of 16 bytes inside a key, a counter or a whole
+        // block of `data`
+        unsafe {
+            let mut keys = [vdupq_n_u8(0); 15];
+            for (k, bytes) in keys.iter_mut().zip(&ek[..=rounds]) {
+                *k = vld1q_u8(bytes.as_ptr());
+            }
+            let blocks = data.as_chunks_mut::<16>().0;
+            let (groups, rest) = blocks.as_chunks_mut::<LANES>();
+            for group in groups {
+                let mut s: [uint8x16_t; LANES] = std::array::from_fn(|i| {
+                    let c = counter.wrapping_add(1 + i as u128).to_le_bytes();
+                    vld1q_u8(c.as_ptr())
+                });
+                *counter = counter.wrapping_add(LANES as u128);
+                for k in &keys[..rounds - 1] {
+                    for x in &mut s {
+                        *x = vaesmcq_u8(vaeseq_u8(*x, *k));
+                    }
+                }
+                for (block, x) in group.iter_mut().zip(s) {
+                    let ks = veorq_u8(vaeseq_u8(x, keys[rounds - 1]), keys[rounds]);
+                    vst1q_u8(block.as_mut_ptr(), veorq_u8(vld1q_u8(block.as_ptr()), ks));
+                }
+            }
+            for block in rest {
+                *counter = counter.wrapping_add(1);
+                let c = counter.to_le_bytes();
+                let mut s = vld1q_u8(c.as_ptr());
+                for k in &keys[..rounds - 1] {
+                    s = vaesmcq_u8(vaeseq_u8(s, *k));
+                }
+                let ks = veorq_u8(vaeseq_u8(s, keys[rounds - 1]), keys[rounds]);
+                vst1q_u8(block.as_mut_ptr(), veorq_u8(vld1q_u8(block.as_ptr()), ks));
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -293,5 +341,43 @@ pub(crate) mod x86 {
             prev = ct;
         }
         store(iv, prev);
+    }
+
+    /// XORs whole 16-byte blocks of `data` with the WinZip CTR keystream: block `j` is XORed with the encryption of
+    /// `counter + 1 + j` as a 128-bit little-endian number. `counter` ends at the last counter used.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AES-NI and SSE2.
+    #[target_feature(enable = "aes,sse2")]
+    pub(crate) unsafe fn ctr_xor(ek: &[[u8; 16]; 15], rounds: usize, counter: &mut u128, data: &mut [u8]) {
+        const LANES: usize = 8;
+        let keys: [__m128i; 15] = std::array::from_fn(|i| load(&ek[i]));
+        let blocks = data.as_chunks_mut::<16>().0;
+        let (groups, rest) = blocks.as_chunks_mut::<LANES>();
+        for group in groups {
+            let mut s: [__m128i; LANES] = std::array::from_fn(|i| {
+                _mm_xor_si128(load(&counter.wrapping_add(1 + i as u128).to_le_bytes()), keys[0])
+            });
+            *counter = counter.wrapping_add(LANES as u128);
+            for k in &keys[1..rounds] {
+                for x in &mut s {
+                    *x = _mm_aesenc_si128(*x, *k);
+                }
+            }
+            for (block, x) in group.iter_mut().zip(s) {
+                let ks = _mm_aesenclast_si128(x, keys[rounds]);
+                store(block, _mm_xor_si128(load(block), ks));
+            }
+        }
+        for block in rest {
+            *counter = counter.wrapping_add(1);
+            let mut s = _mm_xor_si128(load(&counter.to_le_bytes()), keys[0]);
+            for k in &keys[1..rounds] {
+                s = _mm_aesenc_si128(s, *k);
+            }
+            let ks = _mm_aesenclast_si128(s, keys[rounds]);
+            store(block, _mm_xor_si128(load(block), ks));
+        }
     }
 }
